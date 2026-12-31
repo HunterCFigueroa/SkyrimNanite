@@ -59,6 +59,7 @@ SeasonSwaps::SeasonSwaps(std::string_view season, std::string_view settings) {
     const std::string_view name = season == "win" ? "winter" : season == "spr" ? "spring" :
                                   season == "sum" ? "summer" : season == "aut" ? "autumn" : "";
     if (name.empty()) return;
+    grass_ = on(setting(settings, name, "grass"), true);
     for (size_t i = 0; i < sections.size(); ++i) {
         on_[i] = sections[i].setting.empty() || on(setting(settings, name, sections[i].setting), true);
         generatedOn_[i] = !on(setting(settings, "winter", sections[i].skip), false);

@@ -20,6 +20,35 @@ float GroundNoiseBrightness(std::span<const uint8_t> rgba, uint32_t side) {
     for (size_t i = 0; i < n; ++i) sum += rgba[i * 4];
     return GroundNoiseMultiplier(float(sum / (255. * n)));
 }
+std::optional<float> MedianGroundTileRatio(std::span<const GroundBlockLuminance> blocks, size_t* usedBlocks) {
+    std::vector<float> ratios;
+    ratios.reserve(blocks.size());
+    for (const auto& b : blocks) {
+        // Skip void/black blocks and snowy/partly-snowy blocks (Skyrim reduces noise darkening on snow).
+        if (!std::isfinite(b.tileLuma) || !std::isfinite(b.nearLuma)) continue;
+        if (b.nearLuma <= 0.03f || b.nearLuma >= 0.30f || b.tileLuma <= 0.03f || b.tileLuma >= 0.50f) continue;
+        ratios.push_back(b.tileLuma / b.nearLuma);
+    }
+    if (usedBlocks) *usedBlocks = ratios.size();
+    if (ratios.empty()) return std::nullopt;
+    std::sort(ratios.begin(), ratios.end());
+    const size_t mid = ratios.size() / 2;
+    return (ratios.size() & 1u) ? ratios[mid] : 0.5f * (ratios[mid - 1] + ratios[mid]);
+}
+GroundNoiseDecision DecideGroundNoise(bool onlyDarkNoise, bool gameGround, float brightness,
+                                      std::optional<float> tileToNearRatio) {
+    if (!onlyDarkNoise) return GroundNoiseDecision::Normalize;
+    if (gameGround) return GroundNoiseDecision::KeepGameGround;
+    if (!(std::isfinite(brightness) && brightness > 0.f && brightness < kGroundNoiseDark))
+        return GroundNoiseDecision::AlreadyBright;
+    if (tileToNearRatio && std::isfinite(*tileToNearRatio) && *tileToNearRatio > 0.f) {
+        const float rawErr = std::abs(std::log(*tileToNearRatio * brightness));
+        const float evenErr = std::abs(std::log(*tileToNearRatio));
+        // Only replace the game's noise when evening meaningfully improves distant-to-near parity.
+        if (evenErr + 0.05f >= rawErr) return GroundNoiseDecision::KeepTunedGround;
+    }
+    return GroundNoiseDecision::Normalize;
+}
 std::vector<uint8_t> NormalizeGroundNoise(std::span<const uint8_t> rgba, uint32_t side) {
     const size_t n = size_t(side) * side;
     if (!std::has_single_bit(side) || side > 4096 || rgba.size() < n * 4) throw std::invalid_argument("Invalid ground noise");

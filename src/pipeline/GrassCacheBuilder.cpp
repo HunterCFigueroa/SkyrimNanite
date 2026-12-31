@@ -74,38 +74,154 @@ std::vector<fs::path> cellFiles(const fs::path &dir, std::string_view worldspace
     return files;
 }
 
-// Rank models by the unthinned population, but retain only the packed tufts
-// needed for the final pass. Mesh IDs depend on global rank and material count.
+// Sum coverage over a clipped 3x3 patch. Keep comparisons in integer units
+// so e.g. two live layers at 10% + 20% tie one buried layer at 30%.
+constexpr int fullPaint = 2 * 255;
+struct PaintPatch {
+    std::array<int, 8> weights{};
+    int vertices{};
+};
+
+PaintPatch patchWeights(const world::GrassQuadrant &q, int x, int y)
+{
+    PaintPatch patch;
+    for (int j = std::max(y - 1, 0); j <= std::min(y + 1, 16); ++j)
+        for (int i = std::max(x - 1, 0); i <= std::min(x + 1, 16); ++i)
+        {
+            int base = fullPaint;
+            for (size_t k = 1; k < patch.weights.size(); ++k)
+                if (!q.paint[k].empty())
+                {
+                    // Odd tenths round up by half a byte step (26, 77, 128, 179, 230).
+                    // Restore those ties in doubled units before deriving base coverage.
+                    const auto byte = q.paint[k][17 * j + i];
+                    const int w = 2 * byte - (byte % 51 == 26);
+                    patch.weights[k] += w;
+                    base -= w;
+                }
+            patch.weights[0] += std::max(0, base);
+            ++patch.vertices;
+        }
+    return patch;
+}
+
+// Empty means buried. All returned paths belong to the caller or the immutable scan.
+std::string_view seasonalModel(const world::SeasonalGrass &rules, std::string_view path,
+                               const std::array<float, 3> &pos)
+{
+    const auto &land = *rules.land;
+    const int x = int(std::floor(pos[0] / 4096.f)), y = int(std::floor(pos[1] / 4096.f));
+    const auto tile = land.tiles.find({x, y});
+    if (tile == land.tiles.end()) return path;
+    const float u = pos[0] / 128.f - 32.f * x, v = pos[1] / 128.f - 32.f * y;
+    const auto &q = (*tile->second)[(u >= 16) + 2 * (v >= 16)];
+    const auto [weights, vertices] = patchWeights(q, int(std::round(u < 16 ? u : u - 16)), int(std::round(v < 16 ? v : v - 16)));
+    int buried = 0, live = 0, best = 0;
+    bool known = false, habitat = false;
+    const std::vector<uint32_t> *original = nullptr, *choices = nullptr;
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+        const auto weight = weights[i];
+        if (weight <= 0 || !q.layers[i]) continue;
+        const auto source = land.grasses.find(q.layers[i]);
+        if (source == land.grasses.end()) continue;
+        const auto swap = rules.swaps.find(q.layers[i]);
+        const auto &target = swap == rules.swaps.end() ? source->second : land.grasses.at(swap->second);
+        known = true;
+        if (!target.empty() && 10 * weight > fullPaint * vertices) habitat = true;
+        for (auto id : source->second)
+        {
+            const auto model = land.models.find(id);
+            if (model == land.models.end() || model->second.path != path) continue;
+            if (target.empty()) buried += weight;
+            else {
+                live += weight;
+                // The strongest surviving source supplies the replacement palette.
+                if (weight > best) {
+                    best = weight;
+                    original = &source->second;
+                    choices = &target;
+                }
+            }
+            break;
+        }
+    }
+    if (buried > live) return {};
+    if (!choices) return !known || habitat ? path : std::string_view{};
+    if (choices == original) return path; // No LTEX swap on the winning layer.
+    // Skyrim places each GNAM entry independently. Thin once for the entire palette,
+    // then use separate hash bits to draw a species, even if the old mesh survives.
+    const auto densitySum = [&](const auto& palette) {
+        unsigned sum = 0;
+        for (auto id : palette)
+            if (auto m = land.models.find(id); m != land.models.end()) sum += m->second.density;
+        return sum;
+    };
+    const auto total = densitySum(*choices);
+    if (!total && std::ranges::none_of(*choices, [&](auto id) { return land.models.contains(id); }))
+        return path; // Missing records cannot establish a replacement.
+    if (!total) return {}; // All possible replacements have zero density.
+    const auto sourceTotal = densitySum(*original);
+    const auto hash = XXH64(pos.data(), sizeof(float) * 3, 0);
+    if (total < sourceTotal && (hash >> 32) * sourceTotal >= (uint64_t(total) << 32)) return {};
+    auto draw = uint32_t(hash) % total;
+    for (auto id : *choices)
+    {
+        const auto m = land.models.find(id);
+        if (m == land.models.end()) continue;
+        const auto density = m->second.density;
+        if (draw < density) return m->second.path;
+        draw -= density;
+    }
+    return path;
+}
+
+// Mesh IDs depend on global rank and material count.
 struct PendingCell
 {
     struct Shape
     {
         std::string path;
-        size_t rawCount, end;
+        size_t population, end;
     };
     int32_t x{}, y{};
+    size_t rawCount{};
     std::vector<Shape> shapes;
     std::vector<SgrsGrassInstance> tufts;
 };
 
 void readCell(const fs::path &p, const GrassCookOptions &opts, PendingCell &out)
 {
+    const bool seasonal = opts.ground && opts.ground->Active();
+    const bool filter = seasonal && seasonOf(p) != opts.season;
+    std::map<std::string, std::vector<SgrsGrassInstance>, std::less<>> groups;
     world::VisitCgidSamples(p, opts.thinningStride, out.x, out.y,
         [&](const std::string &name, size_t raw, std::span<const world::CgidGrassSample> kept) {
-            const auto first = out.tufts.size();
-            out.tufts.resize(first + kept.size());
-            auto at = first;
+            out.rawCount += raw;
+            const auto path = assetPath(name, "meshes\\");
             for (const auto &v : kept)
             {
+                auto *tufts = &out.tufts;
+                if (filter) {
+                    const auto picked = seasonalModel(*opts.ground, path, v.pos);
+                    if (picked.empty()) continue;
+                    auto it = groups.find(picked);
+                    if (it == groups.end()) it = groups.try_emplace(std::string(picked)).first;
+                    tufts = &it->second;
+                }
                 // CGID stores the first row (cos, -sin) of a mesh-to-world rotation.
                 const float yaw = std::atan2(-v.yawY, v.yawX);
                 const float scale = std::clamp(1.f + v.scaleVariation, .35f, 2.2f) * opts.scaleBoost;
-                auto &tuft = out.tufts[at++];
+                auto &tuft = tufts->emplace_back();
                 std::ranges::copy(v.pos, tuft.pos);
                 tuft.packed = PackGrassInstanceMeta(0, yaw, scale, v.brightness);
             }
-            out.shapes.push_back({assetPath(name, "meshes\\"), raw, out.tufts.size()});
+            if (!filter) out.shapes.push_back({path, seasonal ? kept.size() : raw, out.tufts.size()});
         });
+    for (const auto &[path, tufts] : groups) {
+        out.tufts.append_range(tufts);
+        out.shapes.push_back({path, tufts.size(), out.tufts.size()});
+    }
 }
 
 uint32_t offset(size_t n)
@@ -231,13 +347,17 @@ std::string WinterGrassNotice(const GrassCookStats &stats)
     for (const auto &[name, count] : stats.seasons)
         if (name != "win") other += count;
     if (!other) return {};
-    return std::format("Winter grass uses non-winter .cgid files in {} {}. Generate a winter grass cache "
-                       "and rebuild for matching grass.", other, other == 1 ? "cell" : "cells");
+    return std::format("No .WIN.cgid in {} {}. {} With NGIO alone, nearby grass may stay green. "
+                       "Use Grass Cache Helper NG with a winter cache for matching nearby grass.",
+                       other, other == 1 ? "cell" : "cells",
+                       stats.seasonalGround ? "Seasonal ground rules filter and swap distant grass where available."
+                                            : "Distant grass uses non-winter cache files.");
 }
 
 bool SameGrassCells(const fs::path &grassDir, std::string_view worldspaceName, const world::VirtualFileSystem &vfs,
                     const GrassCookOptions &opts, std::string_view baseSeason)
 {
+    if (opts.ground && opts.ground->Active()) return false;
     return opts.season == baseSeason ||
            cellFiles(grassDir, worldspaceName, vfs, opts.maxCells, opts.season) ==
                cellFiles(grassDir, worldspaceName, vfs, opts.maxCells, baseSeason);
@@ -263,6 +383,7 @@ void BuildDistantGrassCache(const fs::path &grassDir, std::string_view worldspac
     const auto files = cellFiles(grassDir, worldspaceName, vfs, opts.maxCells, opts.season);
     SgrsGrassCache cache;
     GrassCookStats stats;
+    stats.seasonalGround = opts.ground && opts.ground->Active();
     std::map<std::string, uint64_t> frequencies;
     std::vector<PendingCell> cells(files.size());
     std::vector<std::string> errors(files.size());
@@ -289,11 +410,9 @@ void BuildDistantGrassCache(const fs::path &grassDir, std::string_view worldspac
     cells.resize(good);
     for (const auto &cell : cells)
     {
+        stats.rawInstances += cell.rawCount;
         for (const auto &shape : cell.shapes)
-        {
-            stats.rawInstances += shape.rawCount;
-            frequencies[shape.path] += shape.rawCount;
-        }
+            if (shape.population) frequencies[shape.path] += shape.population;
     }
     std::vector<std::pair<std::string, uint64_t>> ranked(frequencies.begin(), frequencies.end());
     std::ranges::sort(ranked, [](const auto &a, const auto &b) {
@@ -499,8 +618,10 @@ class IndexReader
 };
 std::string grassSettings(std::string_view worldspace, const GrassCookOptions &opts)
 {
-    return std::format("{}|{}|{}|{}|{}|{}", grassRecipe, world::NormalizeVirtualPath(worldspace), opts.thinningStride,
-                       std::bit_cast<uint32_t>(opts.scaleBoost), opts.maxCells, opts.season);
+    auto key = std::format("{}|{}|{}|{}|{}|{}", grassRecipe, world::NormalizeVirtualPath(worldspace), opts.thinningStride,
+                           std::bit_cast<uint32_t>(opts.scaleBoost), opts.maxCells, opts.season);
+    if (opts.ground && opts.ground->Active()) key += std::format("|ground-2|{}", opts.ground->inputs);
+    return key;
 }
 uint64_t fileDigest(const fs::path &file)
 {
@@ -585,6 +706,7 @@ try
     std::memcpy(expected.data(), r.bytes.data(), size);
     r.bytes.remove_prefix(size);
     GrassCookStats stats;
+    stats.seasonalGround = opts.ground && opts.ground->Active();
     stats.rawInstances = r.number();
     stats.retainedTufts = r.number();
     stats.referencedNifs = size_t(r.number());

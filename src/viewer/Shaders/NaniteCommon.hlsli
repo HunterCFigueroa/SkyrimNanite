@@ -322,6 +322,13 @@ float NearLandWeight(float3 worldPos)
     return 1.0f - smoothstep(20480.0f, 22528.0f, length(worldPos.xy - CameraPos.xy));
 }
 
+// Finer needles moves both the regular and grazing-angle taps one mip closer.
+// The software coverage test and the material pass must sample the same mip.
+float NeedleFootprint(uint options, float standard)
+{
+    return (options & 8u) != 0u ? standard * 0.5f : standard;
+}
+
 float NearDetailWeight(float3 worldPos)
 {
     // Cover the corners of the normal active grid even from the edge of

@@ -71,11 +71,15 @@ struct Plan {
     std::vector<std::string> excludeWorlds;
     bool discover{}, allWorlds{}, visited{}, automatic{true};
     bool virtualTerrain{};
+    bool winterUpdatePending{}; // UI only. SoS still has to write first-launch inputs.
     std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
     std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
 };
 // detail stays Auto here. The builder decides it from the video memory.
 Plan MakePlan(const Game& game, const Settings& settings);
+const wchar_t* BuilderIntroduction(const Plan& plan, bool again, bool visits);
+// Independent of the active season. The generated list can appear after the bake in the same session.
+std::string WinterRestartNotice(const Plan& plan, const fs::path& tamriel);
 
 // The build stores only worlds that still qualify for a first visit. Form IDs are
 // for this load order. Visits match by owning plugin, local ID and EditorID.

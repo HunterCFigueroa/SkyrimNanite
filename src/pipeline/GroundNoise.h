@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -20,4 +21,22 @@ inline constexpr float kGroundNoiseDark = .92f;
 // made together with its dark noise. origin is the file or archive that a tile comes from.
 bool PaintedByGame(const std::filesystem::path& origin);
 float GroundNoiseBrightness(std::span<const uint8_t> rgba, uint32_t side);
+struct GroundBlockLuminance {
+    float tileLuma{};
+    float nearLuma{};
+};
+// Median distant-tile / near-landscape brightness ratio across non-snow, non-black blocks.
+std::optional<float> MedianGroundTileRatio(std::span<const GroundBlockLuminance> blocks,
+                                           size_t* usedBlocks = nullptr);
+enum class GroundNoiseDecision {
+    Normalize,
+    KeepGameGround,
+    KeepTunedGround,
+    AlreadyBright,
+};
+// Under --dark-ground-noise, normalize dark noise only when evening improves distant-to-near
+// brightness parity. Preserves vanilla ground and xLODGen tiles already brightened to offset dark noise
+// (e.g., LoreRim + HD Terrain Noise), while fixing untuned xLODGen + dark noise (e.g., Nolvus + Vivid).
+GroundNoiseDecision DecideGroundNoise(bool onlyDarkNoise, bool gameGround, float brightness,
+                                      std::optional<float> tileToNearRatio = std::nullopt);
 } // namespace snan::pipeline

@@ -100,18 +100,23 @@ struct SurfaceMasks {
         }
     }
 
-    pipeline::AtlasViews Upload(ID3D11Device* device) const {
+    pipeline::AtlasViews Upload(ID3D11Device* device, const pipeline::AtlasUpload* normals = nullptr) const {
         pipeline::AtlasViews views;
-        auto* p = pixels.data();
-        for (unsigned bank = 0; bank * pipeline::kAtlasBankSize < slices; ++bank) {
-            const auto count = std::min(pipeline::kAtlasBankSize, slices - bank * pipeline::kAtlasBankSize);
+        if (!slices) return views;
+        for (unsigned bank = 0; bank < views.size(); ++bank) {
+            const auto first = std::min(slices, bank * pipeline::kAtlasBankSize);
+            const auto order = normals && normals->Remapped() ? normals->FileOrder(bank) : std::span<const uint32_t>{};
+            const auto count = order.empty() ? std::min(pipeline::kAtlasBankSize, slices - first) : unsigned(order.size());
+            if (!count) continue;
             std::vector<D3D11_SUBRESOURCE_DATA> data;
-            for (unsigned i = 0; i < count; ++i)
+            for (unsigned i = 0; i < count; ++i) {
+                const auto* p = pixels.data() + (order.empty() ? first + i : order[i]) * (pixels.size() / slices);
                 for (unsigned s = size; s; s >>= 1) {
                     const auto blocks = (s + 3) / 4;
                     data.push_back({p, blocks * 8, 0});
                     p += blocks * blocks * 8;
                 }
+            }
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = desc.Height = size;
             desc.ArraySize = count;

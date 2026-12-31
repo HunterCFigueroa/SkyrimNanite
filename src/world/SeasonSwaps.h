@@ -34,12 +34,14 @@ public:
     [[nodiscard]] uint32_t Apply(uint32_t base) const;
     [[nodiscard]] bool InWorld(std::string_view editorId) const; // Seasons only change the listed worldspaces.
     [[nodiscard]] bool Empty() const noexcept { return swaps_.empty(); }
+    [[nodiscard]] bool GrassEnabled() const noexcept { return grass_; }
     [[nodiscard]] static bool UsesGeneratedList(std::string_view settings);
     uint32_t rules{}, unresolved{};
 
 private:
     std::unordered_map<uint32_t, uint32_t> swaps_;
     std::vector<std::string> worlds_;
+    bool grass_{};
     std::array<bool, size_t(SeasonKind::Other)> on_{}, generatedOn_{};
 };
 }

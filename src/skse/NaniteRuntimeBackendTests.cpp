@@ -1,6 +1,7 @@
 #include "NaniteRuntimeBackend.h"
 #include "CellWaterHeight.h"
 #include "PhotoControls.h"
+#include "SeasonTracker.h"
 #include "ParentUpdates.h"
 #include "viewer/ReplayFrame.h"
 #include "viewer/StandaloneD3D11.h"
@@ -2548,9 +2549,12 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
 
     // A season is a folder with its own manifests. Meshes and unchanged textures stay with the world.
     CHECK_FALSE(backend.SetSeason(60, "win")); // Not baked yet, so it uses the usual world.
+    CHECK(backend.SeasonFolder().empty());
+    CHECK(backend.CachedSeasons(60).empty());
     CHECK(backend.SeasonNotice().contains("unseasoned Tamriel"));
     fs::create_directory(cache / "win");
     std::ofstream(cache / "win/season.txt") << "Missing MainFormSwap_WIN.ini. Non-winter .cgid files.";
+    CHECK(backend.CachedSeasons(60).empty()); // A folder alone is not a cache.
     for (const auto& e : fs::directory_iterator(cache))
         if (e.is_regular_file() && e.path().extension() != ".satl") fs::copy_file(e.path(), cache / "win" / e.path().filename());
     for (const auto* name : {"diffuse.satl", "normal.satl"})
@@ -2558,6 +2562,9 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
             CHECK(pipeline::SnanTextureAtlas::Load(cache / name).SaveShared(cache / "win" / name) == 0);
     inside();
     CHECK(backend.SetSeason(60, "win"));
+    CHECK(backend.SeasonFolder() == "win");
+    CHECK(backend.CachedSeasons(60) == "win");
+    CHECK(backend.CachedSeasons(42).empty());
     CHECK(backend.SeasonNotice().contains("MainFormSwap_WIN.ini"));
     CHECK(backend.SeasonNotice().contains(".cgid"));
     CHECK(backend.SeasonNotice().contains("xLODGen"));
@@ -2571,6 +2578,8 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     change(60, WorldChange::ReturnFromInterior);
     active(10); // Same season: kept.
     CHECK(backend.SetSeason(60, "sum")); // No data for summer: back to the usual world.
+    CHECK(backend.SeasonFolder().empty());
+    CHECK(backend.CachedSeasons(60) == "win");
     CHECK(backend.SeasonNotice().empty()); // No summer or spring swaps were planned.
     CHECK_FALSE(backend.SetSeason(60, "spr"));
     CHECK(backend.SeasonNotice().empty());
@@ -2578,13 +2587,34 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     CHECK(backend.SeasonNotice().empty());
     change(60, WorldChange::Replace);
     active(11);
+    // Exercise the panel's same-exterior path. No intervening interior or save load.
+    SeasonSession seasons;
+    seasons.Follow(SeasonTracker::Summer);
+    const auto selectSeason = [&](unsigned action, unsigned uploads) {
+        seasons.pending = action;
+        REQUIRE(seasons.Consume(SeasonTracker::Winter, true));
+        if (backend.SetSeason(60, SeasonTracker::Folder(seasons.Target(true))))
+            change(60, WorldChange::Replace);
+        active(uploads);
+    };
+    selectSeason(SeasonSession::Apply, 12);
+    CHECK(backend.SeasonFolder() == "win");
+    selectSeason(SeasonSession::Base, 13);
+    CHECK(backend.SeasonFolder().empty());
+    selectSeason(SeasonTracker::Winter, 14);
+    CHECK(backend.SeasonFolder() == "win");
+    selectSeason(SeasonTracker::Winter, 14); // Re-selecting the active folder keeps the upload.
+    selectSeason(SeasonSession::Auto, 15);
+    CHECK(backend.SeasonFolder().empty());
+    selectSeason(SeasonSession::Base, 15);
+    selectSeason(SeasonSession::Auto, 15); // Uncached summer also uses the base dataset.
     inside();
     std::ofstream(source, std::ios::binary | std::ios::app) << "stale";
     change(60, WorldChange::ReturnFromInterior);
     waitFor([&] { return backend.Renderer().Summary().instanceCount == 0; });
     CHECK_FALSE(backend.IsDatasetReady());
     CHECK_FALSE(backend.GetParentCatalog());
-    CHECK(backend.CompletedUploads() == 11);
+    CHECK(backend.CompletedUploads() == 15);
     backend.OnShutdown();
     CheckBackendDebugMessages(device.Get());
 }

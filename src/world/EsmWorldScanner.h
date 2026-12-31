@@ -20,6 +20,7 @@ namespace snan::world {
 struct ParentCatalog;
 struct QuestTreePlan;
 struct LandSurface;
+struct SeasonalGrass;
 enum class FormType : uint32_t { Static, Tree, MovableStatic, Activator, Door, Furniture, Container };
 // Normalized virtual NIF path. Shared by the scanner and older SWLD readers.
 bool IsAmbientFlightMesh(std::string_view path) noexcept;
@@ -249,6 +250,23 @@ ScannedWorldspace ScanWorldspace(const std::vector<std::filesystem::path>& plugi
                                  std::span<const SwapFile> swapFiles = {},
                                  const SeasonFiles* season = nullptr);
 
+// Compact near-ground landscape albedo summary for a handful of interior 4x4 terrain
+// blocks, used by --dark-ground-noise to detect xLODGen tiles already brightened for dark noise.
+struct GroundAlbedoSample {
+    struct Layer {
+        uint32_t diffuseIndex{};
+        float weight{};      // Sum of normalized cell area weights across sampled cells.
+        float r{}, g{}, b{}; // Sum of (normalizedCellAreaWeight * cellMeanVclrRGB) across sampled cells.
+    };
+    struct Block {
+        int32_t bx{}, by{};
+        uint32_t cells{};
+        std::vector<Layer> layers;
+    };
+    std::vector<std::string> diffusePaths; // Normalized "textures\\..."
+    std::vector<Block> blocks;
+};
+
 // The same scan in two steps: the plugins are read once, and every season finishes from there.
 struct ScanOutputs {
     std::vector<CityBuilding>* cityBuildings{};
@@ -257,6 +275,8 @@ struct ScanOutputs {
     QuestTreePlan* quest{};
     EmittanceCatalog* emittance{};
     LandSurface* landSurface{};
+    GroundAlbedoSample* groundSample{};
+    SeasonalGrass* seasonalGrass{};
 };
 struct WorldScanOptions : ScanOutputs { // Here a pointer only asks for that part.
     bool landscapeTextures{}, collectTerrainStatics{}, collectStaticLights{};

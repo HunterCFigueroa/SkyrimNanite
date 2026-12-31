@@ -1,4 +1,5 @@
 #include "EsmWorldScanner.h"
+#include "SeasonalGrass.h"
 #include "LandSurface.h"
 #include "Mo2Profile.h"
 #include "BsaReader.h"
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -198,11 +200,52 @@ int32_t gridCoord(float position) {
 
 constexpr int samplesPerCell = 4096 / TerrainSpacing;
 static_assert(samplesPerCell == 16);
+struct CellAlbedo {
+    std::vector<std::pair<uint32_t, float>> ltexWeights;
+    std::array<float, 3> vclr{1.f, 1.f, 1.f};
+};
+constexpr int32_t floorBlock4(int32_t c) noexcept { return static_cast<int32_t>(static_cast<uint32_t>(c) & ~3u); }
+std::shared_ptr<CellAlbedo> summarizeLandTile(const LandTile& tile) {
+    std::unordered_map<uint32_t, float> weights;
+    for (const auto& q : tile.quads) {
+        std::array<float, 8> slotSum{};
+        for (size_t v = 0; v < 289; ++v) {
+            std::array<float, 8> eff{};
+            eff[0] = 1.f;
+            for (size_t sl = 1; sl < 8; ++sl) {
+                if (!q.layers[sl]) continue;
+                const float wk = q.weights[v][sl] / 255.f;
+                for (size_t prev = 0; prev < sl; ++prev) eff[prev] *= (1.f - wk);
+                eff[sl] = wk;
+            }
+            for (size_t sl = 0; sl < 8; ++sl) slotSum[sl] += eff[sl];
+        }
+        for (size_t sl = 0; sl < 8; ++sl) {
+            if (q.layers[sl] && slotSum[sl] > 0.f)
+                weights[q.layers[sl]] += (slotSum[sl] / 289.f) * 0.25f;
+        }
+    }
+    if (weights.empty()) return {};
+    auto out = std::make_shared<CellAlbedo>();
+    out->ltexWeights.assign(weights.begin(), weights.end());
+    std::ranges::sort(out->ltexWeights, {}, &std::pair<uint32_t, float>::first);
+    double sr = 0, sg = 0, sb = 0;
+    for (const auto& s : tile.samples) {
+        sr += s.color[0];
+        sg += s.color[1];
+        sb += s.color[2];
+    }
+    const double inv = 1.0 / (255.0 * double(tile.samples.size()));
+    out->vclr = {float(sr * inv), float(sg * inv), float(sb * inv)};
+    return out;
+}
 struct Land {
     uint32_t cell{};
     uint64_t order{};
     std::array<uint16_t, (samplesPerCell + 1) * (samplesPerCell + 1)> samples{};
     std::shared_ptr<LandTile> detail; // Shared between the seasons of one scan, never changed after the read.
+    std::shared_ptr<GrassTile> painting;
+    std::shared_ptr<CellAlbedo> albedo; // Compact near-ground sample for --dark-ground-noise blocks.
     // The record as it is in the plugin, until settleLands(). Most are compressed, and most get replaced.
     std::vector<uint8_t> stored;
     bool compressed{};
@@ -423,7 +466,7 @@ private:
     struct Item { Bytes data; size_t at; };
     static bool read(uint32_t id) {
         switch (id) {
-        case tag("MATO"): case tag("CELL"): case tag("WRLD"): case tag("TXST"): case tag("LTEX"): case tag("DOBJ"):
+        case tag("GRAS"): case tag("MATO"): case tag("CELL"): case tag("WRLD"): case tag("TXST"): case tag("LTEX"): case tag("DOBJ"):
         case tag("LIGH"): case tag("LCTN"): case tag("REGN"): case tag("WTHR"): case tag("REFR"): case tag("ACHR"): return true;
         default: return modelType(id).has_value();
         }
@@ -693,6 +736,10 @@ struct Scanner : LoadOrder {
     Unpacked* unpacked{}; // Of the plugin being read.
     TerrainHeightfield* terrain{};
     LandSurface* landSurface{};
+    GroundAlbedoSample* groundSample{};
+    std::shared_ptr<GrassLandscape> grassLand;
+    SeasonalGrass* seasonalGrass{};
+    std::vector<std::vector<Slot>> pluginMasters;
     std::unordered_map<uint32_t, uint32_t> landTextures;
     std::unordered_map<uint32_t, std::string> landDiffuse;
     struct LandInputs {
@@ -899,11 +946,23 @@ struct Scanner : LoadOrder {
         if (!valid || !fields) defaultSnowHd = false;
         else if (found) defaultSnowHd = selectedHd;
     }
+    static bool strictFormIn(uint32_t local, const std::vector<Slot>& fileMasters) {
+        const uint32_t index = local >> 24;
+        return index < fileMasters.size() && (local & 0xffffffu) != 0 &&
+               (!fileMasters[index].light || !(local & 0xfff000u));
+    }
+    static uint32_t resolveIn(uint32_t id, const std::vector<Slot>& fileMasters, uint32_t skyrimSlot) {
+        if (!id || (skyrimSlot == 0 && id < 0x800u)) return id;
+        const auto index = id >> 24;
+        const auto& slot = index < fileMasters.size() ? fileMasters[index] : fileMasters.back();
+        return slot.prefix | (id & (slot.light ? 0xfffu : 0xffffffu));
+    }
     // BTXT provides layer zero. ATXT selects a painted layer and VTXT is
     // a sparse list of (17*y+x, two unused bytes, coverage). Missing base
     // textures leave native terrain visible. Invalid optional painting only
     // affects LAND detail, never the shadow horizon from a usable VHGT.
-    void readLandDetail(Bytes bytes, LandTile& tile) const {
+    static void readLandDetailWith(Bytes bytes, LandTile& tile, const std::vector<Slot>& fileMasters,
+                                   uint32_t skyrimSlot, GrassTile* grass = nullptr) {
         bool normals = false, colors = false, valid = true;
         std::array<std::array<bool, 8>, 4> seen{};
         size_t quadrant = 0, layer = 0;
@@ -911,11 +970,13 @@ struct Scanner : LoadOrder {
             if (id == tag("VTXT")) {
                 if (!layer || data.size() % 8 || data.size() > 289 * 8) { valid = false; return; }
                 auto& q = tile.quads[quadrant];
+                if (grass) (*grass)[quadrant].paint[layer].resize(289);
                 for (size_t i = 0; i < data.size(); i += 8) {
                     const auto vertex = field<uint16_t>(data, i);
                     const float weight = field<float>(data, i + 4);
                     if (vertex >= 289 || !std::isfinite(weight)) { valid = false; break; }
                     q.weights[vertex][layer] = uint8_t(std::lround(255.f * std::clamp(weight, 0.f, 1.f)));
+                    if (grass) (*grass)[quadrant].paint[layer][vertex] = q.weights[vertex][layer];
                 }
                 layer = 0;
                 return;
@@ -928,7 +989,8 @@ struct Scanner : LoadOrder {
                 if (quadrant >= 4 || slot >= 8 || seen[quadrant][slot]) { valid = false; return; }
                 seen[quadrant][slot] = true;
                 const auto form = field<uint32_t>(data);
-                tile.quads[quadrant].layers[slot] = strictForm(form) ? resolve(form) : 0;
+                tile.quads[quadrant].layers[slot] =
+                    strictFormIn(form, fileMasters) ? resolveIn(form, fileMasters, skyrimSlot) : 0;
                 layer = slot;
             } else if (id == tag("VNML") || id == tag("VCLR")) {
                 const bool normal = id == tag("VNML");
@@ -943,6 +1005,7 @@ struct Scanner : LoadOrder {
             }
         });
         if (!valid) tile.quads = {};
+        if (grass) for (size_t i = 0; i < 4; ++i) (*grass)[i].layers = tile.quads[i].layers;
     }
     void readLight(uint32_t local, uint32_t flags, Bytes bytes) {
         const auto key = resolve(local);
@@ -1008,14 +1071,32 @@ struct Scanner : LoadOrder {
             readDefaults(local, flags, bytes);
             return;
         }
-        if (landSurface && (id == tag("LTEX") || id == tag("TXST"))) {
+        if (grassLand && id == tag("GRAS")) {
+            const auto key = resolve(local);
+            grassLand->models.erase(key);
+            if (!strictForm(local) || (flags & (0x20 | 0x800))) return;
+            GrassLandscape::Model model;
+            subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
+                if (sub == tag("MODL")) model.path = modelPath(v);
+                if (sub == tag("DATA") && !v.empty()) model.density = v[0];
+            });
+            if (!model.path.empty()) grassLand->models.emplace(key, std::move(model));
+            return;
+        }
+        if ((landSurface || groundSample || grassLand) && (id == tag("LTEX") || id == tag("TXST"))) {
             const auto key = resolve(local);
             const bool ltex = id == tag("LTEX");
-            if (ltex && collectSeasons) {
+            if (ltex && (landSurface || grassLand) && collectSeasons) {
                 landNames.erase(key);
-                if (!(flags & 0x20)) subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
-                    if (sub == tag("EDID")) landNames[key] = lowerText(str(v));
-                });
+                if (grassLand) grassLand->grasses.erase(key);
+                if (strictForm(local) && !(flags & (0x20 | 0x800))) {
+                    if (grassLand) grassLand->grasses.try_emplace(key);
+                    subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
+                        if (sub == tag("EDID")) landNames[key] = lowerText(str(v));
+                        if (grassLand && sub == tag("GNAM") && v.size() == 4 && strictForm(field<uint32_t>(v)))
+                            grassLand->grasses[key].push_back(resolve(field<uint32_t>(v)));
+                    });
+                }
             }
             if (ltex) landTextures.erase(key);
             else {
@@ -1027,18 +1108,25 @@ struct Scanner : LoadOrder {
             if (strictForm(local) && !(flags & (0x20 | 0x800))) {
                 uint32_t count = 0, target = 0, normals = 0;
                 std::string diffuse, normal;
-                subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
-                    if (ltex && sub == tag("TNAM")) {
-                        ++count;
-                        if (v.size() == 4 && strictForm(field<uint32_t>(v))) target = resolve(field<uint32_t>(v));
-                    } else if (!ltex && sub == tag("TX00")) {
-                        ++count;
-                        textureName(v, diffuse);
-                    } else if (landInputs && !ltex && sub == tag("TX01")) {
-                        ++normals;
-                        textureName(v, normal);
-                    }
-                });
+                try {
+                    subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
+                        if (ltex && sub == tag("TNAM")) {
+                            ++count;
+                            if (v.size() == 4 && strictForm(field<uint32_t>(v))) target = resolve(field<uint32_t>(v));
+                        } else if (!ltex && sub == tag("TX00")) {
+                            ++count;
+                            textureName(v, diffuse);
+                        } else if (landInputs && !ltex && sub == tag("TX01")) {
+                            ++normals;
+                            textureName(v, normal);
+                        }
+                    });
+                } catch (const std::runtime_error&) {
+                    if (landSurface) throw;
+                    count = 0;
+                    target = 0;
+                    diffuse.clear();
+                }
                 if (count == 1 && target) landTextures.emplace(key, target);
                 if (count == 1 && !diffuse.empty()) landDiffuse.emplace(key, std::move(diffuse));
                 if (landInputs && normals == 1 && !normal.empty())
@@ -1115,7 +1203,8 @@ struct Scanner : LoadOrder {
                 land.detail = std::make_shared<LandTile>();
                 const auto data = payload(bytes, flags);
                 if (!readLand(data, land)) return;
-                readLandDetail(data, *land.detail);
+                if (grassLand) land.painting = std::make_shared<GrassTile>();
+                readLandDetailWith(data, *land.detail, masters, skyrim, land.painting.get());
             } else {
                 land.stored.assign(bytes.begin(), bytes.end());
                 land.compressed = (flags & 0x40000) != 0;
@@ -1638,8 +1727,10 @@ struct Scanner : LoadOrder {
             child.group = static_cast<int32_t>(form);
             if (form == 0) {
                 if (!modelType(label) && label != tag("MATO") && label != tag("CELL") &&
-                    label != tag("WRLD") && !((cityBuildings || landscapeTextures || landSurface) && label == tag("TXST")) &&
-                    !(landSurface && label == tag("LTEX")) &&
+                    label != tag("WRLD") &&
+                    !((cityBuildings || landscapeTextures || landSurface || groundSample) && label == tag("TXST")) &&
+                    !((landSurface || groundSample || grassLand) && label == tag("LTEX")) &&
+                    !(grassLand && label == tag("GRAS")) &&
                     !(landscapeTextures && label == tag("DOBJ")) &&
                     !(collectStaticLights && label == tag("LIGH")) &&
                     !(!swapFiles.empty() && (label == tag("LCTN") || label == tag("REGN"))) &&
@@ -1671,6 +1762,7 @@ struct Scanner : LoadOrder {
         }
         const auto slot = masters.back();
         if (collectSeasons) mastersOf[name].assign(masters.begin(), masters.end() - 1);
+        if (pluginNumber < pluginMasters.size()) pluginMasters[pluginNumber] = masters;
         // Keep runtime indices intact for dependent plugins while suppressing generated LOD records.
         if (std::ranges::find(omittedRecords, name) == omittedRecords.end()) {
             if (parents && IsParentOwnerName(name)) {
@@ -2182,7 +2274,105 @@ struct Scanner : LoadOrder {
                             output.samples.data() + offset + y * output.width);
         }
         *terrain = std::move(output);
+        // Sample before finishSurface() consumes and resets land->detail.
+        if (groundSample) finishGroundSample(sorted);
         if (landSurface) finishSurface(sorted);
+    }
+    static std::vector<LandCoord> selectGroundBlocks(const std::map<LandCoord, size_t>& blockCounts,
+                                                     std::vector<int32_t>& xs, std::vector<int32_t>& ys) {
+        std::vector<LandCoord> chosen;
+        if (blockCounts.empty() || xs.empty()) return chosen;
+        std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
+        std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
+        const int64_t medX = xs[xs.size() / 2], medY = ys[ys.size() / 2];
+        struct Ranked {
+            LandCoord coord;
+            size_t count;
+            int64_t dist2;
+        };
+        std::vector<Ranked> ranked;
+        ranked.reserve(blockCounts.size());
+        for (const auto& [coord, count] : blockCounts) {
+            const int64_t dx = int64_t(coord.first) + 2 - medX;
+            const int64_t dy = int64_t(coord.second) + 2 - medY;
+            ranked.push_back({coord, count, dx * dx + dy * dy});
+        }
+        auto tier = [](size_t n) { return n >= 12 ? 0 : n >= 4 ? 1 : 2; };
+        std::ranges::sort(ranked, [&](const Ranked& a, const Ranked& b) {
+            if (tier(a.count) != tier(b.count)) return tier(a.count) < tier(b.count);
+            if (a.dist2 != b.dist2) return a.dist2 < b.dist2;
+            return a.coord < b.coord;
+        });
+        constexpr size_t kMaxBlocks = 24;
+        const size_t keep = std::min(kMaxBlocks, ranked.size());
+        chosen.reserve(keep);
+        for (size_t i = 0; i < keep; ++i)
+            chosen.push_back(ranked[i].coord);
+        return chosen;
+    }
+    void finishGroundSample(const std::vector<Land*>& sorted) {
+        std::map<LandCoord, const Land*> winners;
+        std::map<LandCoord, size_t> blockCounts;
+        std::vector<int32_t> xs, ys;
+        xs.reserve(sorted.size());
+        ys.reserve(sorted.size());
+        for (const auto* land : sorted) {
+            const auto& c = terrainCells.at(land->cell);
+            winners[{c.x, c.y}] = land;
+        }
+        for (const auto& [coord, _] : winners) {
+            xs.push_back(coord.first);
+            ys.push_back(coord.second);
+            ++blockCounts[{floorBlock4(coord.first), floorBlock4(coord.second)}];
+        }
+        const auto rankedBlocks = selectGroundBlocks(blockCounts, xs, ys);
+        const std::set<LandCoord> selected(rankedBlocks.begin(), rankedBlocks.end());
+        std::unordered_map<std::string, uint32_t> pathToIndex;
+        std::map<LandCoord, GroundAlbedoSample::Block> outBlocks;
+        for (const auto& [coord, land] : winners) {
+            const LandCoord bcoord{floorBlock4(coord.first), floorBlock4(coord.second)};
+            if (!selected.contains(bcoord)) continue;
+            std::shared_ptr<CellAlbedo> cellAlbedo = land->albedo;
+            if (!cellAlbedo && land->detail) cellAlbedo = summarizeLandTile(*land->detail);
+            if (!cellAlbedo || cellAlbedo->ltexWeights.empty()) continue;
+            std::vector<std::pair<uint32_t, float>> resolved;
+            float wtot = 0.f;
+            for (const auto& [ltex, weight] : cellAlbedo->ltexWeights) {
+                const auto lt = landTextures.find(ltex);
+                if (lt == landTextures.end()) continue;
+                const auto df = landDiffuse.find(lt->second);
+                if (df == landDiffuse.end()) continue;
+                auto [it, inserted] = pathToIndex.emplace(df->second, uint32_t(groundSample->diffusePaths.size()));
+                if (inserted) groundSample->diffusePaths.push_back(df->second);
+                resolved.emplace_back(it->second, weight);
+                wtot += weight;
+            }
+            if (wtot < 0.5f) continue;
+            auto& block = outBlocks[bcoord];
+            block.bx = bcoord.first;
+            block.by = bcoord.second;
+            ++block.cells;
+            const float inv = 1.f / wtot;
+            for (const auto& [idx, weight] : resolved) {
+                const float w = weight * inv;
+                auto it = std::ranges::find(block.layers, idx, &GroundAlbedoSample::Layer::diffuseIndex);
+                if (it == block.layers.end()) {
+                    block.layers.push_back({idx, w, w * cellAlbedo->vclr[0], w * cellAlbedo->vclr[1],
+                                            w * cellAlbedo->vclr[2]});
+                } else {
+                    it->weight += w;
+                    it->r += w * cellAlbedo->vclr[0];
+                    it->g += w * cellAlbedo->vclr[1];
+                    it->b += w * cellAlbedo->vclr[2];
+                }
+            }
+        }
+        groundSample->blocks.reserve(outBlocks.size());
+        for (const auto& bcoord : rankedBlocks) {
+            const auto it = outBlocks.find(bcoord);
+            if (it != outBlocks.end() && it->second.cells > 0)
+                groundSample->blocks.push_back(std::move(it->second));
+        }
     }
     void finishSurface(const std::vector<Land*>& sorted) {
         // Match the shadow grid's last-writer rule. Propagate each winner
@@ -2583,18 +2773,58 @@ struct Scanner : LoadOrder {
     void settleLands(const std::vector<fs::path>& plugins) {
         std::vector<std::pair<const uint32_t, Land>*> stored;
         for (auto& land : lands) if (!land.second.stored.empty()) stored.push_back(&land);
+        std::set<LandCoord> selectedBlocks;
+        if (groundSample && !landSurface && !stored.empty()) {
+            std::map<LandCoord, size_t> blockCounts;
+            std::vector<int32_t> xs, ys;
+            xs.reserve(stored.size());
+            ys.reserve(stored.size());
+            for (const auto* entry : stored) {
+                const auto it = terrainCells.find(entry->second.cell);
+                if (it == terrainCells.end()) continue;
+                xs.push_back(it->second.x);
+                ys.push_back(it->second.y);
+                ++blockCounts[{floorBlock4(it->second.x), floorBlock4(it->second.y)}];
+            }
+            const auto rankedBlocks = selectGroundBlocks(blockCounts, xs, ys);
+            selectedBlocks.insert(rankedBlocks.begin(), rankedBlocks.end());
+        }
         std::vector<uint8_t> good(stored.size());
         ParallelFor(stored.size(), std::thread::hardware_concurrency(), [&](size_t i) {
             auto& land = stored[i]->second;
             thread_local std::vector<uint8_t> unpacked;
             try {
-                good[i] = readLand(unpack(land.stored, land.compressed, unpacked, tag("LAND"), stored[i]->first), land);
+                const auto data = unpack(land.stored, land.compressed, unpacked, tag("LAND"), stored[i]->first);
+                good[i] = readLand(data, land);
+                if (good[i] && (grassLand || !selectedBlocks.empty()) && land.plugin < pluginMasters.size() &&
+                    !pluginMasters[land.plugin].empty()) {
+                    const auto it = terrainCells.find(land.cell);
+                    const bool sample = it != terrainCells.end() &&
+                        selectedBlocks.contains({floorBlock4(it->second.x), floorBlock4(it->second.y)});
+                    if (it != terrainCells.end() && (grassLand || sample)) {
+                        LandTile tmp{};
+                        if (grassLand) land.painting = std::make_shared<GrassTile>();
+                        readLandDetailWith(data, tmp, pluginMasters[land.plugin], skyrim, land.painting.get());
+                        if (sample) land.albedo = summarizeLandTile(tmp);
+                    }
+                }
             } catch (const std::exception& e) {
                 throw std::runtime_error(utf8(plugins[land.plugin]) + ": " + e.what());
             }
             std::vector<uint8_t>().swap(land.stored);
         });
+        std::vector<std::vector<Slot>>().swap(pluginMasters);
         for (size_t i = 0; i < stored.size(); ++i) if (!good[i]) lands.erase(uint32_t(stored[i]->first));
+        if (grassLand) {
+            std::vector<Land*> painted;
+            for (auto& [key, land] : lands)
+                if (land.painting && terrainCells.contains(land.cell)) painted.push_back(&land);
+            std::ranges::sort(painted, {}, &Land::order);
+            for (auto* land : painted) {
+                const auto& c = terrainCells.at(land->cell);
+                grassLand->tiles[{c.x, c.y}] = std::move(land->painting);
+            }
+        }
     }
     void settleNames() {
         auto names = std::make_shared<Names>();
@@ -2654,7 +2884,8 @@ struct Scanner : LoadOrder {
         hash(seasonFiles->season);
         hash(settings);
         const auto& names = forms->season;
-        const auto known = [&](uint32_t id) { return bases.contains(id) || landNames.contains(id); };
+        const auto isLand = [&](uint32_t id) { return landNames.contains(id) || (grassLand && grassLand->grasses.contains(id)); };
+        const auto known = [&](uint32_t id) { return bases.contains(id) || isLand(id); };
         const auto global = [](Slot slot, uint32_t id) { return slot.prefix | (id & (slot.light ? 0xfffu : 0xffffffu)); };
         const auto find = [&](std::string_view text) -> uint32_t {
             const auto mark = text.find('~');
@@ -2678,7 +2909,7 @@ struct Scanner : LoadOrder {
         };
         const auto kindOf = [&](uint32_t id) {
             const auto it = bases.find(id);
-            if (it == bases.end()) return landNames.contains(id) ? SeasonKind::Land : SeasonKind::Other;
+            if (it == bases.end()) return isLand(id) ? SeasonKind::Land : SeasonKind::Other;
             switch (it->second.type) {
             case FormType::Static: return SeasonKind::Static;
             case FormType::Tree: return SeasonKind::Tree;
@@ -2778,6 +3009,14 @@ struct Scanner : LoadOrder {
     void finish() {
         const auto rules = readSwaps();
         readSeason();
+        if (seasonalGrass && grassLand && season.GrassEnabled() && seasonal(result.worldspaceFormId)) {
+            seasonalGrass->land = grassLand;
+            seasonalGrass->inputs = result.loadOrderHash;
+            for (const auto& [id, list] : grassLand->grasses) {
+                const auto target = season.Apply(id);
+                if (id != target && grassLand->grasses.contains(target)) seasonalGrass->swaps.emplace(id, target);
+            }
+        }
         result.plainSnowProjector = defaultSnowHd && plainSnowHd;
         if (defaultSnowHd && singlePassSnowHd) result.snowProjectorTint = singlePassSnowColor;
         else result.snowProjectorTint.reset();
@@ -2887,8 +3126,14 @@ WorldScan::WorldScan(const std::vector<fs::path>& plugins, uint32_t worldspaceFo
     scanner.cityBuildings = options.cityBuildings;
     scanner.quest = options.quest;
     scanner.landSurface = one ? options.landSurface : nullptr;
+    scanner.groundSample = one ? options.groundSample : nullptr;
     if (scanner.landSurface && options.landMaterials) scanner.landInputs.emplace();
-    scanner.terrain = !one ? nullptr : !options.terrain && options.landSurface ? &impl_->heights : options.terrain;
+    if (one && options.seasons && options.seasonalGrass) scanner.grassLand = std::make_shared<GrassLandscape>();
+    if ((scanner.groundSample || scanner.grassLand) && !scanner.landSurface) scanner.pluginMasters.resize(plugins.size());
+    scanner.terrain = !one ? nullptr
+                           : !options.terrain && (options.landSurface || options.groundSample || scanner.grassLand)
+                                 ? &impl_->heights
+                                 : options.terrain;
     scanner.collectTerrainStatics = scanner.terrain && options.collectTerrainStatics;
     scanner.collectStaticLights = one && options.collectStaticLights;
     scanner.parents = one ? options.parents : nullptr;
@@ -2919,7 +3164,8 @@ ScannedWorldspace WorldScan::Finish(const ScanOutputs& out, const SeasonFiles* s
     if (const auto& scanner = impl_->scanner;
         !!out.cityBuildings != !!scanner.cityBuildings || !!out.quest != !!scanner.quest ||
         (scanner.parents && !out.parents) || (scanner.landSurface && !out.landSurface) ||
-        (scanner.emittance && !out.emittance) || (season && season->Active() && !scanner.collectSeasons))
+        (scanner.emittance && !out.emittance) || (!scanner.groundSample && out.groundSample) ||
+        (season && season->Active() && !scanner.collectSeasons))
         throw std::logic_error("A scan can only finish what it collected");
     // Finishing moves the records out. All but the last use work on a copy.
     std::optional<Scanner> copy;
@@ -2929,6 +3175,10 @@ ScannedWorldspace WorldScan::Finish(const ScanOutputs& out, const SeasonFiles* s
     if (scanner.cityBuildings) (scanner.cityBuildings = out.cityBuildings)->clear();
     if (scanner.quest) *(scanner.quest = out.quest) = {};
     if (scanner.landSurface) *(scanner.landSurface = out.landSurface) = {};
+    scanner.groundSample = out.groundSample;
+    scanner.seasonalGrass = out.seasonalGrass;
+    if (scanner.seasonalGrass) *scanner.seasonalGrass = {};
+    if (scanner.groundSample) *scanner.groundSample = {};
     if (scanner.terrain) *(scanner.terrain = out.terrain ? out.terrain : &heights) = {};
     if (scanner.parents) *(scanner.parents = out.parents) = {};
     if (scanner.emittance) *(scanner.emittance = out.emittance) = {};

@@ -312,11 +312,16 @@ OpaqueSurface Resolve(float4 position : SV_Position)
         float2 snowUvDdy = snowUvDdyBase;
         const float solidSnowFactor = SnowCover::ApplySnowBase(
             n, snowUv, snowUvDdx, snowUvDdy, alt, 0.0f, worldPos, snowEnv, 1.0f, waterDist, viewDist, 0.0f, 0.0f);
-#elif SNAN_SNOW_BASE_STYLE == 1
+#elif SNAN_SNOW_BASE_STYLE == 1 || SNAN_SNOW_BASE_STYLE == 3
         float2 snowUvDdx = snowUvDdxBase;
         float2 snowUvDdy = snowUvDdyBase;
+#if SNAN_SNOW_BASE_STYLE == 3
+        const float solidSnowFactor = SnowCover::ApplySnowBase(
+            n, snowUv, alt, snowUvDdx, snowUvDdy, 0.0f, worldPos, 1.0f, waterDist, viewDist, 0.0f, 0.0f);
+#else
         const float solidSnowFactor = SnowCover::ApplySnowBase(
             n, snowUv, alt, snowUvDdx, snowUvDdy, 0.0f, worldPos, 1.0f, waterDist, viewDist, 0.0f);
+#endif
 #else
         const float solidSnowFactor = SnowCover::ApplySnowBase(
             n, snowUv, alt, 0.0f, worldPos, 1.0f, waterDist, viewDist);
@@ -507,7 +512,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
         // CS DistantTree/live trees instead of crushing backlit pines toward black.
         const float wrap = saturate((cosine + 0.5f) / 1.5f);
         const float back = saturate(-cosine);
-        direct = 0.70f * saturate(cosine) + 0.30f * wrap + 0.22f * back;
+        // Keep the host's snow and colour conversion. Occlude incoming light
+        // separately, retaining some transmission even in a shaded crown.
+        ambient *= p.crown.y;
+        direct = (0.70f * saturate(cosine) + 0.30f * wrap) * p.crown.x
+               + 0.22f * back * lerp(0.35f, 1.0f, p.crown.x);
     }
     float3 radiance = albedo * (ambient + sun * direct) + NaniteEmission.Load(int3(position.xy, 0)).rgb;
 #ifdef SNAN_TERRAIN_PAGES

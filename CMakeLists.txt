@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.4.0
+    VERSION 0.4.1
     LANGUAGES C CXX
 )
 
@@ -535,6 +535,10 @@ if(SNAN_BUILD_TESTS)
     # Suites that can make D3D11 devices get software devices without the debug layer, from CTest or by hand.
     # Dozens of hardware debug devices in one run have crashed the NVIDIA driver (0x116).
     # SNAN_HARDWARE_TESTS=OFF (default) compiles out hardware-device opt-in completely.
+    set(SNAN_STAGE1_WARP_SHARDS 4 CACHE STRING "Number of parallel non-perf WARP CTest shards for Stage1_D3D11NaniteGpu (1 disables sharding)")
+    if(NOT SNAN_STAGE1_WARP_SHARDS MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "SNAN_STAGE1_WARP_SHARDS must be a positive integer, got '${SNAN_STAGE1_WARP_SHARDS}'")
+    endif()
     function(snan_d3d11_tests target)
         target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDevice.h" "${CMAKE_CURRENT_SOURCE_DIR}/tests/D3D11TestMain.cpp")
         target_link_libraries(${target} PRIVATE Catch2::Catch2 d3d11)
@@ -555,6 +559,8 @@ if(SNAN_BUILD_TESTS)
             target_compile_options(SkyrimNaniteStage0Tests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
         add_test(NAME Stage0_DagBuilder COMMAND SkyrimNaniteStage0Tests)
+        # Wall-clock corpus budget (REQUIRE(totalMs < 5000)) must not compete with parallel WARP shards.
+        set_tests_properties(Stage0_DagBuilder PROPERTIES RUN_SERIAL TRUE COST 1000)
     endif()
 
     if(SNAN_BUILD_STAGE1)
@@ -564,8 +570,28 @@ if(SNAN_BUILD_TESTS)
         if(MSVC)
             target_compile_options(SkyrimNaniteStage1Tests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
-        add_test(NAME Stage1_D3D11NaniteGpu COMMAND SkyrimNaniteStage1Tests)
-        snan_d3d11_tests(SkyrimNaniteStage1Tests Stage1_D3D11NaniteGpu)
+        if(SNAN_HARDWARE_TESTS OR SNAN_STAGE1_WARP_SHARDS LESS_EQUAL 1)
+            add_test(NAME Stage1_D3D11NaniteGpu COMMAND SkyrimNaniteStage1Tests)
+            snan_d3d11_tests(SkyrimNaniteStage1Tests Stage1_D3D11NaniteGpu)
+        else()
+            set(_snan_stage1_shard_tests Stage1_D3D11NaniteGpu_Perf)
+            add_test(NAME Stage1_D3D11NaniteGpu_Perf
+                COMMAND SkyrimNaniteStage1Tests "[perf]")
+            set_tests_properties(Stage1_D3D11NaniteGpu_Perf PROPERTIES COST 100)
+            math(EXPR _snan_stage1_last_shard "${SNAN_STAGE1_WARP_SHARDS} - 1")
+            foreach(_snan_shard RANGE 0 ${_snan_stage1_last_shard})
+                set(_snan_test_name "Stage1_D3D11NaniteGpu_Shard${_snan_shard}")
+                add_test(NAME ${_snan_test_name}
+                    COMMAND SkyrimNaniteStage1Tests
+                        "~[perf]"
+                        --order rand --rng-seed 1
+                        --shard-count ${SNAN_STAGE1_WARP_SHARDS}
+                        --shard-index ${_snan_shard})
+                set_tests_properties(${_snan_test_name} PROPERTIES COST 50)
+                list(APPEND _snan_stage1_shard_tests ${_snan_test_name})
+            endforeach()
+            snan_d3d11_tests(SkyrimNaniteStage1Tests ${_snan_stage1_shard_tests})
+        endif()
 
         add_executable(SkyrimNaniteShadowTests tests/ShadowCascadeBatcherTests.cpp)
         target_link_libraries(SkyrimNaniteShadowTests PRIVATE SkyrimNaniteViewerLib)
@@ -588,6 +614,8 @@ if(SNAN_BUILD_TESTS)
         endif()
         add_test(NAME Stage2a_WorldSynthetic COMMAND SkyrimNaniteWorldTests "[synthetic]")
         add_test(NAME Stage2a_WorldTamriel COMMAND SkyrimNaniteWorldTests "[corpus]")
+        # Wall-clock Tamriel parse budget (CHECK(s.parseMs < 3000)) runs uncontested before WARP shards.
+        set_tests_properties(Stage2a_WorldTamriel PROPERTIES RUN_SERIAL TRUE COST 1000)
         add_test(NAME Stage2a_WorldCgid COMMAND SkyrimNaniteWorldTests "[cgid]")
     endif()
 
@@ -603,6 +631,8 @@ if(SNAN_BUILD_TESTS)
         endif()
         add_test(NAME Stage2c_PipelineSynthetic COMMAND SkyrimNanitePipelineTests "[synthetic],[tree-corpus],[city-panels]")
         snan_d3d11_tests(SkyrimNanitePipelineTests Stage2c_PipelineSynthetic)
+        # Warm reuse wall-clock budget (CHECK(warm.wallTimeMs < 1000)) runs uncontested before WARP shards.
+        set_tests_properties(Stage2c_PipelineSynthetic PROPERTIES RUN_SERIAL TRUE COST 1000)
     endif()
 
     if(SNAN_BUILD_PLUGIN)

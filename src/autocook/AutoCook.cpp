@@ -418,9 +418,32 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     });
     if (!game.prefs.empty()) plan.snow = SimpleSnow(ReadText(game.prefs));
     const auto plugins = game.data / L"SKSE" / L"Plugins";
-    if (settings.seasons && isFile(plugins / L"po3_SeasonsOfSkyrim.dll"))
-        plan.seasons = SeasonsToBake(ReadText(plugins / L"po3_SeasonsOfSkyrim.ini"), game.data / L"Seasons");
+    if (settings.seasons && isFile(plugins / L"po3_SeasonsOfSkyrim.dll")) {
+        const auto ini = plugins / L"po3_SeasonsOfSkyrim.ini";
+        const auto text = ReadText(ini);
+        plan.seasons = SeasonsToBake(text, game.data / L"Seasons");
+        plan.winterUpdatePending = std::ranges::contains(plan.worlds, "Tamriel") &&
+            std::ranges::contains(plan.seasons, "win") && world::SeasonSwaps::UsesGeneratedList(text) &&
+            (!isFile(ini) || !isFile(game.data / L"Seasons/MainFormSwap_WIN.ini"));
+    }
     return plan;
+}
+
+const wchar_t* BuilderIntroduction(const Plan& plan, bool again, bool visits) {
+    if (visits) return L"Building distant scenery for the new lands you visited. Skyrim starts when it is done.";
+    if (plan.winterUpdatePending)
+        return L"Seasons of Skyrim writes its winter snow list on first launch. Next time you start Skyrim, "
+               L"SkyrimNanite will reuse this build for a winter update.";
+    if (again) return L"Your mods, load order or settings changed. Unchanged models and textures are used again. Skyrim starts when it is done.";
+    return L"SkyrimNanite draws far away trees, buildings and grass from your own mods. This happens once, "
+           L"then Skyrim starts. Shift+Home or Ctrl+Shift+N opens the settings in the game.";
+}
+
+std::string WinterRestartNotice(const Plan& plan, const fs::path& tamriel) {
+    if (!std::ranges::contains(plan.seasons, "win")) return {};
+    const auto baked = ReadText(tamriel / "win/season.txt");
+    if (!plan.winterUpdatePending && !baked.contains("MainFormSwap_WIN.ini")) return {};
+    return "Restart Skyrim once for full winter snow on distant rocks and buildings.";
 }
 
 namespace {
@@ -615,6 +638,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     for (const auto& name : names) key.Text(name);
     if (!plan.seasons.empty()) {
         key.Text("season-notices-1"); // Existing seasonal builds lack winter provenance.
+        key.Text("seasonal-grass-2"); // Refresh fallback grass without invalidating non-seasonal builds.
         // The whole file, since most of it decides what is swapped. The plugin rewrites it unchanged.
         eachLine(ReadText(plugins / L"po3_SeasonsOfSkyrim.ini"), [&](std::string_view line) {
             if (line.front() != '#' && line.front() != ';') key.Text(lower(line));

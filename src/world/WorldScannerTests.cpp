@@ -5,6 +5,7 @@
 #include "EnableParents.h"
 #include "FxCatalog.h"
 #include "LandSurface.h"
+#include "SeasonalGrass.h"
 #include "VirtualTerrain.h"
 #include "Mo2Profile.h"
 #include "ParentTestCases.h"
@@ -1332,6 +1333,51 @@ void checkSeason(const SeasonResult& actual, const SeasonResult& expected) {
     CHECK(actual.land.tiles == expected.land.tiles);
     CHECK(actual.land.diffuse == expected.land.diffuse);
 }
+}
+
+TEST_CASE("Seasonal grass resolves winning GNAM and byte LAND paint without surfaces or diffuse maps", "[synthetic][seasons]") {
+    TempDir tmp;
+    const std::vector<fs::path> files{tmp.path / "Skyrim.esm", tmp.path / "Patch.esp"};
+    const auto land = record("LAND", 0x811, 0x40000, join({
+        sub("VHGT", join({pod(9.f), Blob(33 * 33 + 3)})),
+        sub("BTXT", join({pod(0x820u), {3, 0, 255, 255}})),
+        sub("ATXT", join({pod(0x821u), {3, 0, 0, 0}})),
+        sub("VTXT", join({pod(uint16_t(18)), Blob(2), pod(.603f)}))}));
+    const auto grid = join({record("CELL", 0x810, 0, sub("XCLC", join({pod(-1), pod(2), pod(0u)}))),
+                            children(0x810, 9, land)});
+    save(files[0], join({tes4(1, {}),
+        top("GRAS", record("GRAS", 0x830, 0, join({sub("MODL", zstr("GRASS/Test.NIF")), sub("DATA", Blob{36})}))),
+        top("LTEX", join({record("LTEX", 0x820, 0, sub("EDID", zstr("Old"))),
+                          record("LTEX", 0x821, 0, sub("EDID", zstr("DeepSnow")))})),
+        top("WRLD", join({record("WRLD", 0x3c, 0, sub("EDID", zstr("Tamriel"))),
+            group(pod(0x3cu), 1, group(pod(0u), 4, group(pod(0u), 5, grid)))}))}));
+    save(files[1], join({tes4(0, {"Skyrim.esm"}),
+        top("LTEX", record("LTEX", 0x820, 0, join({sub("EDID", zstr("LTundra01NoGrass")), sub("GNAM", pod(0x830u))})))}));
+    const auto ini = tmp.path / "settings.ini";
+    const SeasonFiles winter{"win", {{"A_WIN.ini", tmp.path / "A_WIN.ini"}}, {}, ini};
+    std::ofstream(tmp.path / "A_WIN.ini") << "[LandTextures]\nLTundra01NoGrass|DeepSnow\n";
+    std::ofstream(ini) << "[Winter]\nGrass = true\n";
+    SeasonalGrass grass;
+    WorldScanOptions options;
+    options.seasonalGrass = &grass;
+    options.seasons = true;
+    WorldScan scan(files, 0x3c, {}, options);
+    const auto result = scan.Finish(options, &winter);
+    REQUIRE(grass.Active());
+    CHECK(grass.inputs == result.loadOrderHash);
+    CHECK(grass.swaps.at(0x820) == 0x821);
+    CHECK(grass.land->grasses.at(0x820) == std::vector<uint32_t>{0x830});
+    CHECK(grass.land->grasses.at(0x821).empty());
+    CHECK(grass.land->models.at(0x830).path == "meshes\\grass\\test.nif");
+    CHECK(grass.land->models.at(0x830).density == 36);
+    const auto& q = grass.land->tiles.at({-1, 2})->at(3);
+    CHECK(q.layers[0] == 0x820);
+    CHECK(q.layers[1] == 0x821);
+    CHECK(q.paint[1].at(18) == 154);
+    std::ofstream(ini) << "[Winter]\nGrass = false\n";
+    const auto off = scan.Finish(options, &winter, true);
+    CHECK(off.loadOrderHash != result.loadOrderHash);
+    CHECK_FALSE(grass.Active());
 }
 
 TEST_CASE("WorldScan finishes independent seasons in either order and concurrently", "[synthetic][seasons]") {
@@ -4522,6 +4568,124 @@ TEST_CASE("Creation Club light master (flags=0x81) TREE REFRs in grp=9 scan clea
     const auto scan = ScanWorldspace({esm}, 0x3cu);
     CHECK(scan.stats.trees == 2u);
     CHECK(scan.instances.size() == 2u);
+}
+
+TEST_CASE("GroundAlbedoSample aggregates weighted LAND layers and VCLR per 4x4 block", "[synthetic][ground-noise]") {
+    TempDir tmp;
+    const auto esm = tmp.path / "ground-sample.esm";
+    auto txst = [](uint32_t id, std::string_view diffuse) {
+        return record("TXST", id, 0, sub("TX00", zstr(diffuse)));
+    };
+    auto ltex = [](uint32_t id, uint32_t txstId) {
+        return record("LTEX", id, 0, sub("TNAM", pod(txstId)));
+    };
+    // Minimal valid VHGT (4-byte float offset + 1089 int8 deltas + 3 padding bytes).
+    Blob vhgt(4 + 1089 + 3, 0);
+    // Uniform VCLR = (128, 255, 64) across all 1089 vertices.
+    Blob vclr(1089 * 3);
+    for (size_t i = 0; i < 1089; ++i) {
+        vclr[i * 3 + 0] = 128;
+        vclr[i * 3 + 1] = 255;
+        vclr[i * 3 + 2] = 64;
+    }
+    // 4 quadrants: all use base LTEX 0x710 (grass); quadrant 0 paints ATXT 0x711 (dirt) at 50% on all 289 vertices.
+    Blob btxts;
+    for (uint8_t q = 0; q < 4; ++q) {
+        Blob b = join({pod(0x710u), pod(q), Blob{0, 0, 0}});
+        btxts = join({btxts, sub("BTXT", b)});
+    }
+    Blob atxt = sub("ATXT", join({pod(0x711u), pod(uint8_t(0)), pod(uint8_t(0)), pod(uint16_t(0))}));
+    Blob vtxtPayload;
+    for (uint16_t v = 0; v < 289; ++v)
+        vtxtPayload = join({vtxtPayload, pod(v), pod(uint16_t(0)), pod(0.5f)});
+    const Blob land = record("LAND", 0x901, 0,
+                             join({sub("VHGT", vhgt), sub("VCLR", vclr), btxts, atxt, sub("VTXT", vtxtPayload)}));
+    // Place cell at (-1, 0), which belongs to 4x4 block (-4, 0) via floor division.
+    const Blob cell = record("CELL", 0x810, 0, sub("XCLC", join({pod(-1), pod(0)})));
+    save(esm, join({tes4(1, {}),
+                    top("TXST", join({txst(0x700, "landscape\\grass01.dds"), txst(0x701, "landscape\\dirt01.dds")})),
+                    top("LTEX", join({ltex(0x710, 0x700), ltex(0x711, 0x701)})),
+                    wrld({}, join({cell, children(0x810, 9, land)}))}));
+
+    GroundAlbedoSample sample;
+    WorldScanOptions opts;
+    opts.groundSample = &sample;
+    WorldScan scan({esm}, 0x3cu, {}, opts);
+    ScanOutputs out;
+    out.groundSample = &sample;
+    (void)scan.Finish(out, nullptr, true);
+
+    REQUIRE(sample.blocks.size() == 1u);
+    const auto& blk = sample.blocks[0];
+    CHECK(blk.bx == -4);
+    CHECK(blk.by == 0);
+    CHECK(blk.cells == 1u);
+    REQUIRE(blk.layers.size() == 2u);
+    auto findLayer = [&](std::string_view suffix) -> const GroundAlbedoSample::Layer* {
+        for (const auto& l : blk.layers)
+            if (sample.diffusePaths[l.diffuseIndex].ends_with(suffix)) return &l;
+        return nullptr;
+    };
+    const auto* grass = findLayer("grass01.dds");
+    const auto* dirt = findLayer("dirt01.dds");
+    REQUIRE(grass != nullptr);
+    REQUIRE(dirt != nullptr);
+    // Grass covers 7/8 of the cell (0.875) and dirt covers 1/8 (0.125), scaled by VCLR (128/255, 1.0, 64/255).
+    CHECK(std::abs(grass->weight - 0.875f) < 1e-3f);
+    CHECK(std::abs(grass->r - 0.875f * (128.f / 255.f)) < 1e-3f);
+    CHECK(std::abs(grass->g - 0.875f) < 1e-3f);
+    CHECK(std::abs(grass->b - 0.875f * (64.f / 255.f)) < 1e-3f);
+    CHECK(std::abs(dirt->weight - 0.125f) < 1e-3f);
+    CHECK(std::abs(dirt->r - 0.125f * (128.f / 255.f)) < 1e-3f);
+    CHECK(std::abs(dirt->g - 0.125f) < 1e-3f);
+    CHECK(std::abs(dirt->b - 0.125f * (64.f / 255.f)) < 1e-3f);
+
+    // M1 regression guard: combining landSurface + groundSample with last=false then last=true
+    // must populate both outputs without finishSurface resetting land->detail prematurely.
+    LandSurface surface1, surface2;
+    GroundAlbedoSample sample1, sample2;
+    WorldScanOptions bothOpts;
+    bothOpts.landSurface = &surface1;
+    bothOpts.groundSample = &sample1;
+    WorldScan bothScan({esm}, 0x3cu, {}, bothOpts);
+    ScanOutputs firstOut;
+    firstOut.landSurface = &surface1;
+    firstOut.groundSample = &sample1;
+    (void)bothScan.Finish(firstOut, nullptr, false);
+    REQUIRE(surface1.tiles.size() == 1u);
+    REQUIRE(sample1.blocks.size() == 1u);
+    CHECK(sample1.blocks[0].cells == 1u);
+
+    ScanOutputs secondOut;
+    secondOut.landSurface = &surface2;
+    secondOut.groundSample = &sample2;
+    (void)bothScan.Finish(secondOut, nullptr, true);
+    REQUIRE(surface2.tiles.size() == 1u);
+    REQUIRE(sample2.blocks.size() == 1u);
+    CHECK(sample2.blocks[0].cells == 1u);
+
+    // M2 regression guard: truncated LTEX and truncated TXST records must not abort a default
+    // --dark-ground-noise scan (landSurface == nullptr) while valid records still aggregate.
+    const auto badEsm = tmp.path / "ground-sample-malformed.esm";
+    // Truncated subrecord headers (declare length 20 with only 2 bytes present).
+    const Blob badSub = join({Blob{'T', 'N', 'A', 'M'}, pod(uint16_t(20)), Blob{1, 2}});
+    const Blob badTxSub = join({Blob{'T', 'X', '0', '0'}, pod(uint16_t(20)), Blob{'a', 'b'}});
+    const Blob badTxst = record("TXST", 0x709, 0, badTxSub);
+    const Blob badLtex = record("LTEX", 0x719, 0, badSub);
+    save(badEsm, join({tes4(1, {}),
+                       top("TXST", join({txst(0x700, "landscape\\grass01.dds"), txst(0x701, "landscape\\dirt01.dds"),
+                                         badTxst})),
+                       top("LTEX", join({ltex(0x710, 0x700), ltex(0x711, 0x701), badLtex})),
+                       wrld({}, join({cell, children(0x810, 9, land)}))}));
+    GroundAlbedoSample badSample;
+    WorldScanOptions badOpts;
+    badOpts.groundSample = &badSample;
+    WorldScan badScan({badEsm}, 0x3cu, {}, badOpts);
+    ScanOutputs badOut;
+    badOut.groundSample = &badSample;
+    (void)badScan.Finish(badOut, nullptr, true);
+    REQUIRE(badSample.blocks.size() == 1u);
+    CHECK(badSample.blocks[0].cells == 1u);
 }
 
 TEST_CASE("Summarize installed Tamriel grass cache", "[.][cgid-full]") {

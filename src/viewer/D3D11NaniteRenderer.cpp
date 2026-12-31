@@ -50,6 +50,186 @@ namespace snan::viewer
             }
         }
 
+        using ShaderBytecodePtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+        bool HashShaderFile(const std::filesystem::path& p, std::uint64_t& outHash, std::uint64_t& outSize)
+        {
+            std::ifstream in(p, std::ios::binary);
+            if (!in) return false;
+            std::uint64_t h = 14695981039346656037ull;
+            std::uint64_t total = 0;
+            char buf[8192];
+            while (in.good()) {
+                in.read(buf, sizeof(buf));
+                const auto n = in.gcount();
+                total += static_cast<std::uint64_t>(n);
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<std::uint8_t>(buf[i]);
+                    h *= 1099511628211ull;
+                }
+            }
+            outHash = h;
+            outSize = total;
+            return !in.bad();
+        }
+
+        // Hash all shader/header files in a flat shader directory. Returns false only if reading
+        // a shader file fails. Leaves outFingerprint empty when caching should be bypassed
+        // (e.g., if subdirectories exist or the directory cannot be iterated).
+        bool ScanShaderDirectory(const std::filesystem::path& dir, bool includeTerrain,
+                                 std::unordered_map<std::wstring, std::uint64_t>& outHashes,
+                                 std::string& outFingerprint, std::string* outError)
+        {
+            outHashes.clear();
+            outFingerprint.clear();
+            struct Entry {
+                std::wstring name;
+                std::uint64_t hash{};
+                std::uint64_t size{};
+            };
+            std::vector<Entry> manifest;
+            std::error_code ec;
+            bool flat = true;
+            std::filesystem::directory_iterator it(dir, ec);
+            if (ec) {
+                flat = false;
+            } else {
+                for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                    if (ec) {
+                        flat = false;
+                        break;
+                    }
+                    const bool isDir = it->is_directory(ec);
+                    if (ec) {
+                        flat = false;
+                        ec.clear();
+                        continue;
+                    }
+                    if (isDir) {
+                        flat = false;
+                        continue;
+                    }
+                    const bool isFile = it->is_regular_file(ec);
+                    if (ec) {
+                        flat = false;
+                        ec.clear();
+                        continue;
+                    }
+                    if (!isFile) continue;
+                    const auto ext = it->path().extension().wstring();
+                    if (ext != L".hlsl" && ext != L".hlsli") continue;
+                    const std::wstring name = it->path().filename().wstring();
+                    const bool terrainShader = name == L"VirtualTerrain.hlsl" || name == L"VirtualTerrainMaterial.hlsli";
+                    if (terrainShader && !includeTerrain) continue;
+                    std::uint64_t h = 0;
+                    std::uint64_t sz = 0;
+                    if (!HashShaderFile(it->path(), h, sz)) {
+                        const auto u8 = it->path().u8string();
+                        SetError(outError, "Failed to read shader file: " + std::string(reinterpret_cast<const char*>(u8.data()), u8.size()));
+                        return false;
+                    }
+                    outHashes.emplace(name, h);
+                    if (!terrainShader) manifest.push_back({name, h, sz});
+                }
+            }
+            if (flat && !manifest.empty()) {
+                std::sort(manifest.begin(), manifest.end(),
+                          [](const Entry& a, const Entry& b) { return a.name < b.name; });
+                for (const auto& e : manifest) {
+                    const auto nameBytes = e.name.size() * sizeof(wchar_t);
+                    outFingerprint.append(reinterpret_cast<const char*>(e.name.data()), nameBytes);
+                    outFingerprint.push_back('\0');
+                    outFingerprint.append(reinterpret_cast<const char*>(&e.hash), sizeof(e.hash));
+                    outFingerprint.append(reinterpret_cast<const char*>(&e.size), sizeof(e.size));
+                }
+            }
+            return true;
+        }
+
+        struct ShaderBytecodeKey {
+            std::string dirFingerprint;
+            std::wstring file;
+            std::string source;
+            std::string entry;
+            std::string target;
+            std::vector<std::pair<std::string, std::string>> macros;
+            UINT flags{};
+            bool operator==(const ShaderBytecodeKey&) const = default;
+        };
+
+        struct ShaderBytecodeKeyHash {
+            std::size_t operator()(const ShaderBytecodeKey& k) const noexcept
+            {
+                auto mix = [](std::size_t& h, std::size_t v) noexcept {
+                    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                };
+                std::size_t h = std::hash<std::string>{}(k.dirFingerprint);
+                mix(h, std::hash<std::wstring>{}(k.file));
+                mix(h, std::hash<std::string>{}(k.source));
+                mix(h, std::hash<std::string>{}(k.entry));
+                mix(h, std::hash<std::string>{}(k.target));
+                mix(h, std::hash<UINT>{}(k.flags));
+                for (const auto& [name, val] : k.macros) {
+                    mix(h, std::hash<std::string>{}(name));
+                    mix(h, std::hash<std::string>{}(val));
+                }
+                return h;
+            }
+        };
+
+        // Process-local in-memory DXBC cache keyed on exact shader directory content hashes.
+        // Stores plain byte vectors (no COM pointers) so DLL unload has zero D3D lifetime hazards.
+        class ShaderBytecodeCache {
+        public:
+            ShaderBytecodePtr Find(const ShaderBytecodeKey& key)
+            {
+                std::lock_guard lock(m_mutex);
+                const auto it = m_entries.find(key);
+                return it != m_entries.end() ? it->second : nullptr;
+            }
+
+            void Store(ShaderBytecodeKey key, ShaderBytecodePtr bytes)
+            {
+                if (!bytes || bytes->empty()) return;
+                std::lock_guard lock(m_mutex);
+                constexpr std::size_t kMaxEntries = 1024u;
+                if (m_entries.size() >= kMaxEntries && !m_entries.contains(key))
+                    m_entries.clear();
+                m_entries.emplace(std::move(key), std::move(bytes));
+            }
+
+        private:
+            std::mutex m_mutex;
+            std::unordered_map<ShaderBytecodeKey, ShaderBytecodePtr, ShaderBytecodeKeyHash> m_entries;
+        };
+
+        ShaderBytecodeCache& GetShaderBytecodeCache()
+        {
+            static ShaderBytecodeCache cache;
+            return cache;
+        }
+
+        ShaderBytecodeKey MakeShaderCacheKey(const std::string& dirFingerprint, const wchar_t* file,
+                                             std::string_view source, const char* entry, const char* target,
+                                             const std::vector<std::pair<const char*, const char*>>& macros,
+                                             UINT flags)
+        {
+            ShaderBytecodeKey k;
+            if (source.empty()) {
+                k.dirFingerprint = dirFingerprint;
+                k.file = file ? file : L"";
+            } else {
+                k.source.assign(source);
+            }
+            k.entry = entry ? entry : "";
+            k.target = target ? target : "";
+            k.macros.reserve(macros.size());
+            for (const auto& [name, val] : macros)
+                k.macros.emplace_back(name ? name : "", val ? val : "");
+            k.flags = flags;
+            return k;
+        }
+
         // Public interface IDs from NVIDIA/nvapi nvapi_interface.h. Keep the
         // extension local to this thread and this one CreateComputeShader.
         // No global slot changes on a game device shared with other plugins.
@@ -940,51 +1120,28 @@ namespace snan::viewer
 
     bool D3D11NaniteRenderer::CompileShaders(std::string* outError)
     {
-        auto hashFile = [](const std::filesystem::path& p, std::uint64_t& outHash) -> bool {
-            std::ifstream in(p, std::ios::binary);
-            if (!in) return false;
-            std::uint64_t h = 14695981039346656037ull;
-            char buf[8192];
-            while (in.good()) {
-                in.read(buf, sizeof(buf));
-                const auto n = in.gcount();
-                for (std::streamsize i = 0; i < n; ++i) {
-                    h ^= static_cast<std::uint8_t>(buf[i]);
-                    h *= 1099511628211ull;
-                }
-            }
-            outHash = h;
-            return !in.bad();
-        };
-
         std::unordered_map<std::wstring, std::uint64_t> newHashes;
+        std::string dirFingerprint;
+        if (!ScanShaderDirectory(m_shaderDir, m_virtualTerrain != nullptr, newHashes, dirFingerprint, outError))
+            return false;
+
         bool headersChanged = m_shaderHashes.empty();
-        {
-            std::error_code ec;
-            for (const auto& entry : std::filesystem::directory_iterator(m_shaderDir, ec)) {
-                if (ec || !entry.is_regular_file()) continue;
-                const auto ext = entry.path().extension().wstring();
-                if (ext != L".hlsl" && ext != L".hlsli") continue;
-                const std::wstring name = entry.path().filename().wstring();
-                const bool terrainShader = name == L"VirtualTerrain.hlsl" || name == L"VirtualTerrainMaterial.hlsli";
-                if (terrainShader && !m_virtualTerrain) continue;
-                std::uint64_t h = 0;
-                if (!hashFile(entry.path(), h)) {
-                    SetError(outError, "Failed to read shader file: " + WideToUtf8(entry.path().wstring().c_str()));
-                    return false;
-                }
-                newHashes.emplace(name, h);
-                if (ext == L".hlsli" && !terrainShader) {
+        if (!headersChanged) {
+            for (const auto& [name, h] : newHashes) {
+                if (name.ends_with(L".hlsli") && name != L"VirtualTerrainMaterial.hlsli") {
                     const auto it = m_shaderHashes.find(name);
-                    if (it == m_shaderHashes.end() || it->second != h) headersChanged = true;
-                }
-            }
-            if (!headersChanged) {
-                for (const auto& [name, _] : m_shaderHashes) {
-                    if (name.ends_with(L".hlsli") && name != L"VirtualTerrainMaterial.hlsli" && !newHashes.contains(name)) {
+                    if (it == m_shaderHashes.end() || it->second != h) {
                         headersChanged = true;
                         break;
                     }
+                }
+            }
+        }
+        if (!headersChanged) {
+            for (const auto& [name, _] : m_shaderHashes) {
+                if (name.ends_with(L".hlsli") && name != L"VirtualTerrainMaterial.hlsli" && !newHashes.contains(name)) {
+                    headersChanged = true;
+                    break;
                 }
             }
         }
@@ -1000,7 +1157,9 @@ namespace snan::viewer
             ComPtr<ID3D11ComputeShader>* dstCs{};
             ComPtr<ID3D11VertexShader>* dstVs{};
             ComPtr<ID3D11PixelShader>* dstPs{};
-            ComPtr<ID3DBlob> blob;
+            ShaderBytecodePtr bytecode;
+            ShaderBytecodeKey cacheKey;
+            bool canCache{};
             std::string error;
         };
 
@@ -1227,39 +1386,58 @@ namespace snan::viewer
             return true;
         }
 
-        // Compile only the dirty HLSL jobs; parallelize across a small worker pool when multiple variants changed.
+        // Compile only dirty HLSL jobs that miss the content-hashed in-memory DXBC cache.
         const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        auto& bytecodeCache = GetShaderBytecodeCache();
+        std::vector<std::size_t> missedJobs;
+        missedJobs.reserve(jobs.size());
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            auto& j = jobs[i];
+            j.canCache = !j.source.empty() || (!dirFingerprint.empty() && j.file && newHashes.contains(j.file));
+            if (j.canCache) {
+                j.cacheKey = MakeShaderCacheKey(dirFingerprint, j.file, j.source, j.entry, j.target, j.macros, flags);
+                j.bytecode = bytecodeCache.Find(j.cacheKey);
+            }
+            if (!j.bytecode) missedJobs.push_back(i);
+        }
+
         std::atomic<std::size_t> nextJob{0};
         const std::size_t workerCount = std::min<std::size_t>(
-            jobs.size(), std::max<std::size_t>(1u, std::min<std::size_t>(8u, std::thread::hardware_concurrency())));
+            missedJobs.size(), std::max<std::size_t>(1u, std::min<std::size_t>(8u, std::thread::hardware_concurrency())));
         auto worker = [&]() {
             for (;;) {
-                const std::size_t idx = nextJob.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= jobs.size()) break;
-                auto& j = jobs[idx];
+                const std::size_t missIdx = nextJob.fetch_add(1u, std::memory_order_relaxed);
+                if (missIdx >= missedJobs.size()) break;
+                auto& j = jobs[missedJobs[missIdx]];
                 const std::wstring path = (m_shaderDir / j.file).wstring();
                 std::vector<D3D_SHADER_MACRO> d3dMacros;
                 d3dMacros.reserve(j.macros.size() + 1);
                 for (const auto& [k, v] : j.macros) d3dMacros.push_back({k, v});
                 d3dMacros.push_back({nullptr, nullptr});
+                ComPtr<ID3DBlob> blob;
                 ComPtr<ID3DBlob> errors;
                 const HRESULT hr = j.source.empty() ?
                     D3DCompileFromFile(path.c_str(), d3dMacros.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, j.entry, j.target, flags, 0,
-                                       j.blob.ReleaseAndGetAddressOf(), errors.GetAddressOf()) :
+                                       blob.ReleaseAndGetAddressOf(), errors.GetAddressOf()) :
                     D3DCompile(j.source.data(), j.source.size(), nullptr, d3dMacros.data(), nullptr, j.entry, j.target, flags, 0,
-                               j.blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                               blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
                 if (FAILED(hr)) {
                     j.error = "Shader compilation failed: " + WideToUtf8(path.c_str()) + " [" + j.entry + " / " + j.target + "] " + HrToString(hr);
                     if (errors) {
                         j.error += "\n";
                         j.error.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
                     }
+                } else {
+                    const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+                    auto bytes = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+                    if (j.canCache) bytecodeCache.Store(j.cacheKey, bytes);
+                    j.bytecode = std::move(bytes);
                 }
             }
         };
-        if (workerCount <= 1u) {
+        if (workerCount == 1u) {
             worker();
-        } else {
+        } else if (workerCount > 1u) {
             std::vector<std::thread> pool;
             pool.reserve(workerCount - 1u);
             for (std::size_t i = 1; i < workerCount; ++i) pool.emplace_back(worker);
@@ -1281,11 +1459,11 @@ namespace snan::viewer
             const auto& j = jobs[i];
             HRESULT hr = S_OK;
             if (j.kind == ShaderKind::CS)
-                hr = m_device->CreateComputeShader(j.blob->GetBufferPointer(), j.blob->GetBufferSize(), nullptr, createdCs[i].GetAddressOf());
+                hr = m_device->CreateComputeShader(j.bytecode->data(), j.bytecode->size(), nullptr, createdCs[i].GetAddressOf());
             else if (j.kind == ShaderKind::VS)
-                hr = m_device->CreateVertexShader(j.blob->GetBufferPointer(), j.blob->GetBufferSize(), nullptr, createdVs[i].GetAddressOf());
+                hr = m_device->CreateVertexShader(j.bytecode->data(), j.bytecode->size(), nullptr, createdVs[i].GetAddressOf());
             else
-                hr = m_device->CreatePixelShader(j.blob->GetBufferPointer(), j.blob->GetBufferSize(), nullptr, createdPs[i].GetAddressOf());
+                hr = m_device->CreatePixelShader(j.bytecode->data(), j.bytecode->size(), nullptr, createdPs[i].GetAddressOf());
             if (FAILED(hr)) {
                 SetError(outError, std::string("CreateShader failed for ") + j.entry + ": " + HrToString(hr));
                 return false;
@@ -4439,13 +4617,28 @@ namespace snan::viewer
                 std::fprintf(stderr, "[SkyrimNanite] Masked SW raster shader '%S' (%s) failed (hr=0x%08X); falling back to HW.\n",
                     file, entry, static_cast<unsigned>(hr));
             };
+            std::unordered_map<std::wstring, std::uint64_t> maskedHashes;
+            std::string maskedFingerprint;
+            if (!ScanShaderDirectory(m_shaderDir, false, maskedHashes, maskedFingerprint, nullptr)) {
+                maskedHashes.clear();
+                maskedFingerprint.clear();
+            }
+            auto& bytecodeCache = GetShaderBytecodeCache();
             auto compile = [&](const wchar_t* file, const char* entry, const char* target,
                                const std::vector<std::pair<const char*, const char*>>& macros,
-                               ComPtr<ID3DBlob>& blob) -> bool {
+                               ShaderBytecodePtr& outBytes) -> bool {
+                outBytes.reset();
+                const bool canCache = !maskedFingerprint.empty() && file && maskedHashes.contains(file);
+                ShaderBytecodeKey key;
+                if (canCache) {
+                    key = MakeShaderCacheKey(maskedFingerprint, file, {}, entry, target, macros, flags);
+                    if ((outBytes = bytecodeCache.Find(key))) return true;
+                }
                 std::vector<D3D_SHADER_MACRO> d3dMacros;
                 d3dMacros.reserve(macros.size() + 1);
                 for (const auto& [k, v] : macros) d3dMacros.push_back({ k, v });
                 d3dMacros.push_back({ nullptr, nullptr });
+                ComPtr<ID3DBlob> blob;
                 ComPtr<ID3DBlob> errors;
                 const HRESULT hr = D3DCompileFromFile((m_shaderDir / file).c_str(), d3dMacros.data(),
                     D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target, flags, 0,
@@ -4455,6 +4648,10 @@ namespace snan::viewer
                     if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
                     return false;
                 }
+                const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+                auto bytes = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+                if (canCache) bytecodeCache.Store(std::move(key), bytes);
+                outBytes = std::move(bytes);
                 return true;
             };
             auto addCsCommon = [&](std::vector<std::pair<const char*, const char*>>& macros) {
@@ -4467,14 +4664,14 @@ namespace snan::viewer
 
             ComPtr<ID3D11ComputeShader> hybridCull, swDepth, swPayload;
             ComPtr<ID3D11PixelShader> visResolve[3], streamVisResolve[3], inspectResolve[2];
-            ComPtr<ID3DBlob> blob;
+            ShaderBytecodePtr blob;
             std::vector<std::pair<const char*, const char*>> macros;
 
             addCsCommon(macros);
             macros.emplace_back("NANITE_HYBRID", "1");
             if (!compile(L"NaniteCullCS.hlsl", "ClusterCullCS", "cs_5_0", macros, blob))
                 return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, hybridCull.GetAddressOf()); FAILED(hr)) {
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, hybridCull.GetAddressOf()); FAILED(hr)) {
                 logFailure(L"NaniteCullCS.hlsl", "ClusterCullCS", hr);
                 return false;
             }
@@ -4483,7 +4680,7 @@ namespace snan::viewer
             addCsCommon(macros);
             if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
                 return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, swDepth.GetAddressOf()); FAILED(hr)) {
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, swDepth.GetAddressOf()); FAILED(hr)) {
                 logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
                 return false;
             }
@@ -4491,7 +4688,7 @@ namespace snan::viewer
             macros.emplace_back("SW_PAYLOAD", "1");
             if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
                 return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, swPayload.GetAddressOf()); FAILED(hr)) {
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, swPayload.GetAddressOf()); FAILED(hr)) {
                 logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
                 return false;
             }
@@ -4504,7 +4701,7 @@ namespace snan::viewer
                 };
                 if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
                     return false;
-                if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, visResolve[i].GetAddressOf()); FAILED(hr)) {
+                if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, visResolve[i].GetAddressOf()); FAILED(hr)) {
                     logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
                     return false;
                 }
@@ -4512,7 +4709,7 @@ namespace snan::viewer
                     macros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
                     if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
                         return false;
-                    if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, streamVisResolve[i].GetAddressOf()); FAILED(hr)) {
+                    if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, streamVisResolve[i].GetAddressOf()); FAILED(hr)) {
                         logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
                         return false;
                     }
@@ -4527,7 +4724,7 @@ namespace snan::viewer
                 };
                 if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
                     return false;
-                if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, inspectResolve[material].GetAddressOf()); FAILED(hr)) {
+                if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, inspectResolve[material].GetAddressOf()); FAILED(hr)) {
                     logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
                     return false;
                 }

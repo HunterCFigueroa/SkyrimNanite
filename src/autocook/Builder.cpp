@@ -394,11 +394,7 @@ public:
         const bool again = LoadRecord(setup_.request.previous).has_value();
         child(L"STATIC", again ? L"Updating the distance for your mods" : L"Building the distance for your mods", SS_NOPREFIX,
               24, 18, 532, 28, 0, large_);
-        child(L"STATIC",
-              setup_.request.rebuiltFor == visitReason ? L"Building distant scenery for the new lands you visited. Skyrim starts when it is done." :
-              again ? L"Your mods, load order or settings changed. Unchanged models and textures are used again. Skyrim starts when it is done."
-                    : L"SkyrimNanite draws far away trees, buildings and grass from your own mods. This happens once, "
-                      L"then Skyrim starts. Shift+Home or Ctrl+Shift+N opens the settings in the game.",
+        child(L"STATIC", BuilderIntroduction(setup_.request.plan, again, setup_.request.rebuiltFor == visitReason),
               SS_NOPREFIX, 24, 52, 532, 50); // Room for a third line in a wider font.
         step_ = child(L"STATIC", L"Starting", SS_NOPREFIX | SS_ENDELLIPSIS, 24, 104, 440, 20);
         percent_ = child(L"STATIC", L"", SS_RIGHT, 476, 104, 80, 20);

@@ -172,6 +172,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
 
     void OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings = {}) override;
     bool SetSeason(std::uint32_t worldspaceFormId, std::string_view season) override;
+    std::string_view SeasonFolder() const override { return season_; }
+    std::string CachedSeasons(std::uint32_t id) const override;
     std::string_view SeasonNotice() const override { return seasonNotice_; }
     bool HasWorld(std::uint32_t id) const override;
     void OnGridWorldChanged() override;

@@ -195,7 +195,7 @@ struct Config {
     bool walkTrace = false;
     bool objectHandoff = true;
     bool shadowRangeHandoff = false; // Keep drawing distant copies over loaded cells beyond fShadowDistance (off by default to preserve ENB Terrain Blending).
-    bool evenGroundNoise = true; // Use noise.dds of the build, which exists if the mods' own darkens distant ground.
+    bool evenGroundNoise = true; // Use noise.dds of the build when distant tiles are darker than near ground under the active noise.
     // Large lists use most F keys, and those mods rarely look at Shift.
     Hotkey menuKey{0x24, false, true, false};   // Shift+Home
     Hotkey compactMenuKey{'N', true, true, false}; // Ctrl+Shift+N, for keyboards without Home
@@ -215,7 +215,7 @@ struct Config {
     // Settings are copied for every frame. Share the immutable load-time filters.
     std::shared_ptr<const viewer::ExclusionRules> exclusions;
     // True when the active LOD draw filter suppresses every category Nanite is configured to own.
-    // With ExcludeTrees=true, users pair SuppressVanillaTreeLOD=false so only the objects bit is required.
+    // ExcludeTrees leaves tree LOD to the game by default. Only the objects bit is required.
     bool DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept;
     std::uint32_t opaqueDetail = 0;
     enum class HalfTextures : std::uint32_t { SmallCards, Always, Never } halfTextures = HalfTextures::SmallCards;

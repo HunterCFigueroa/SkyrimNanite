@@ -241,12 +241,40 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
          v.ready ? "On" : !v.stale.empty() ? "Waiting for a new build. You see the game's own distance." :
          "Shows as soon as you are outside in a world that was built.");
 
-    if (enabled && !v.seasonNotice.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(v.seasonNotice.data(), v.seasonNotice.data() + v.seasonNotice.size());
-        ImGui::PopTextWrapPos();
-        ImGui::PopStyleColor();
+    if (const auto& seasons = v.seasons; !seasons.status.empty()) {
+        ImGui::SeparatorText("Seasons");
+        ImGui::TextWrapped("%s", seasons.status.c_str());
+        constexpr std::array labels{"Base", "Winter (win)", "Spring (spr)", "Summer (sum)", "Autumn (aut)", "Auto (SoS)"};
+        ImGui::SetNextItemWidth(ImGui::CalcTextSize("Summer (sum)     ").x + ImGui::GetFrameHeight());
+        if (ImGui::BeginCombo("Season", labels[seasons.choice])) {
+            for (unsigned item : std::array<unsigned, 6>{SeasonSession::Auto, SeasonTracker::Winter, SeasonTracker::Spring,
+                                                       SeasonTracker::Summer, SeasonTracker::Autumn, SeasonSession::Base}) {
+                if (!SeasonSession::Available(item, seasons.cached)) continue;
+                if (ImGui::Selectable(labels[item], seasons.choice == item)) r.seasonAction = item;
+                if (seasons.choice == item) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        Hint("Changes distant scenery only. Auto follows Seasons of Skyrim.");
+        if (seasons.choice != SeasonSession::Auto) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(this session only)");
+        } else if (seasons.canApply) {
+            ImGui::SameLine();
+            if (ImGui::Button("Apply calendar now")) r.seasonAction = SeasonSession::Apply;
+            Hint("Update distant scenery now. Nearby objects still follow Seasons of Skyrim.");
+        }
+        if (const auto warnings = v.startup.SeasonWarnings(v.seasonNotice); !warnings.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+            ImGui::TextWrapped("%s", warnings.c_str());
+            ImGui::PopStyleColor();
+            if (v.startup.automatic && SeasonPanel::NeedsRebuild(v.seasonNotice, !v.startup.winterRestartNotice.empty())) {
+                ImGui::PushID("Seasons");
+                if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at next launch"))
+                    r.ToggleRebuild(v.rebuildAsked);
+                ImGui::PopID();
+            }
+        }
     }
     ImGui::SeparatorText("Picture");
     toggle("Distant grass", s.enableDistantGrass, "EnableDistantGrass", "Grass beyond the game's own. Turning it on may need a loading screen.");
@@ -329,7 +357,7 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         toggle("CS Snow Cover", s.csSnowCover, "CSSnowCover",
                "Apply Community Shaders Snow Cover accumulation, altitude snowline, and foliage tint to distant surfaces.");
     if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
-        "A texture of your mods darkens distant ground a lot, so it turns pale as you come close. This evens it out.");
+        "Evens out dark ground noise when distant ground tiles are darker than near cells. Turn off or Rebuild if distant ground looks too bright.");
     if (v.startup.environment.enb) {
         toggle("Light like ENB", s.enbLighting, "ENBLighting", "Follows the light and fog of your ENB preset.");
         toggle("ENB shadows and ambient occlusion", s.enbShading, "ENBShading", "Gives distant objects the shading that ENB gives nearby ones.");
@@ -447,11 +475,9 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
                 ImGui::EndChild();
             }
         }
-        if (v.rebuildAsked) {
-            Note("A new build starts with the next launch.");
-            if (ImGui::Button("Keep the current build")) r.keepBuild = true;
-        } else if (ImGui::Button("Rebuild at the next launch"))
-            r.rebuild = true;
+        if (v.rebuildAsked) Note("A new build starts with the next launch.");
+        if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at the next launch"))
+            r.ToggleRebuild(v.rebuildAsked);
     }
 
     ImGui::Separator();

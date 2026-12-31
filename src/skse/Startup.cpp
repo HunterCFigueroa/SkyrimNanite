@@ -177,6 +177,7 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
         s.build = autocook::LoadRecord(s.profile);
         if (!s.build) return;
         s.cache = s.profile / autocook::FromUtf8(s.build->build);
+        s.winterRestartNotice = autocook::WinterRestartNotice(plan, s.cache / L"0000003C");
         s.environment.balanced = s.build->detail == autocook::Detail::Balanced;
         s.status = std::format("Built {}, {:.1f} GB", s.build->finished, double(s.build->bytes) / 1e9);
     };

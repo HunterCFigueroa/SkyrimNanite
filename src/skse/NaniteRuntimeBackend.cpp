@@ -5,6 +5,7 @@
 #include "FrameHitch.h"
 #include "PhotoCapture.h"
 #include "PhotoControls.h"
+#include "SeasonTracker.h"
 #include "WaterReflection.h"
 #include "WorldMapPolicy.h"
 #include "pipeline/ProfileSources.h"
@@ -340,6 +341,19 @@ void NaniteRuntimeBackend::OnGridWorldChanged() {
     firstPublicFrame_ = renderer_.NextFrameIndex();
     spdlog::info("[ParentLOD] retained dataset={:08X} uploaded={:08X} ready={} uploads={}",
                  requestedWorld_, uploadedWorld_, resumedReady_, completedUploads_);
+}
+
+std::string NaniteRuntimeBackend::CachedSeasons(std::uint32_t id) const {
+    const auto dir = WorldDirectory(id);
+    std::string result;
+    std::error_code ec;
+    for (unsigned season = SeasonTracker::Winter; season <= SeasonTracker::Autumn; ++season) {
+        const auto folder = SeasonTracker::Folder(season);
+        if (!std::filesystem::is_regular_file(dir / folder / "world.swld", ec)) continue;
+        if (!result.empty()) result += ", ";
+        result += folder;
+    }
+    return result;
 }
 
 bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) {
@@ -905,7 +919,9 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
     const auto dir = SeasonDirectory(id);
     const bool resuming = bool(suspended);
     const bool streamedMaterialsReady = streamedMaterialsAtStart_;
-    auto load = [this, generation, id, dir, settings, streamedMaterialsReady, season = season_, suspended = std::move(suspended)](std::stop_token stop)
+    const bool halfOpaque = settings.geometryPoolMB && settings.halfTextures == Config::HalfTextures::SmallCards &&
+                            SmallCard(renderer_.Device());
+    auto load = [this, generation, id, dir, settings, streamedMaterialsReady, halfOpaque, season = season_, suspended = std::move(suspended)](std::stop_token stop)
         -> std::unique_ptr<Dataset> {
         const auto start = std::chrono::steady_clock::now();
         const auto started = pipeline::ProfileTimestamp();
@@ -1112,10 +1128,10 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::warn("[Surface] using mean highlight: {}", e.what());
             }
         }
-        dataset->normals = pipeline::AtlasUpload(std::move(normalSource));
+        dataset->normals = viewer::PrepareNormalUpload(std::move(normalSource), dataset->scene, halfOpaque);
         if (stop.stop_requested()) return {};
         try {
-            dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
+            dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod, halfOpaque);
         } catch (const std::exception& e) {
             spdlog::error("[Error] {:08X} cannot prepare diffuse.satl. Keeping vanilla LOD. {}", id, e.what());
             return {};
@@ -1425,14 +1441,14 @@ bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target,
     // The photo mode catalog expects full-size arrays.
     const bool half = settings.pool && (settings.half == Config::HalfTextures::Always ||
         (settings.half == Config::HalfTextures::SmallCards && SmallCard(target.Device())));
-    if (half) spdlog::info("[Atlas] uploading half-size textures, a quarter of that memory");
+    if (half) spdlog::info("[Atlas] half-size upload: {}", settings.half == Config::HalfTextures::Always ? "all banks" : "opaque banks only");
     if (lamps) {
         try { lampView = lamps->Upload(target.Device()); }
         catch (const std::exception& e) { spdlog::warn("[Surface] no lamp lighting: {}", e.what()); }
         lamps.reset();
     }
     if (masks) {
-        try { maskViews = masks->Upload(target.Device()); }
+        try { maskViews = masks->Upload(target.Device(), &normals); }
         catch (const std::exception& e) { spdlog::warn("[Surface] using mean highlight: {}", e.what()); }
         masks.reset();
     }

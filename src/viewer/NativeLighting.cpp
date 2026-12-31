@@ -121,6 +121,15 @@ namespace snan::viewer
                     if (path.has_root_path() || std::find(path.begin(), path.end(), std::filesystem::path("..")) != path.end()) return E_INVALIDARG;
                     auto file = ReadFile((path == "NativeSurface.hlsli" ? plugin : host) / path);
                     if (!file || file->size() > UINT_MAX) return E_FAIL;
+                    // FXC reports X4000 on the forced early return in Bottled 2.0.1's
+                    // SampleAtmosphereLightTr. Let FXC select the branch strategy
+                    // for just that guard in our private copy of the include.
+                    if (path == "PhysicalSky/Common.hlsli") {
+                        constexpr std::string_view guard =
+                            "[branch] if (visibility <= 0.0 || radius < SharedData::physSkyData.rPlanet) return 0.0;";
+                        const auto pos = std::string_view(file->data(), file->size()).find(guard);
+                        if (pos != std::string_view::npos) std::fill_n(file->data() + pos, 8, ' ');
+                    }
                     const auto& bytes = files.emplace_back(std::move(*file));
                     *data = bytes.data();
                     *size = static_cast<UINT>(bytes.size());
@@ -346,9 +355,12 @@ namespace snan::viewer
             else if (snowApi.contains("GetFireAttenuation(")) macros.push_back({"SNAN_SNOW_FIRE_ATTEN", "1"});
             if (snowApi.contains("out float2 uvDdx, out float2 uvDdy, out bool alt"))
                 macros.push_back({"SNAN_SNOW_BASE_STYLE", "2"});
-            else if (snowApi.contains("out bool alt, out float2 uvDdx, out float2 uvDdy"))
-                macros.push_back({"SNAN_SNOW_BASE_STYLE", "1"});
-            else
+            else if (snowApi.contains("out bool alt, out float2 uvDdx, out float2 uvDdy")) {
+                // Some Bottled builds added cover before moving alt after the gradients.
+                const auto base = snowApi.substr(snowApi.find("ApplySnowBase("));
+                const bool cover = base.substr(0, base.find(')')).contains("float cover");
+                macros.push_back({"SNAN_SNOW_BASE_STYLE", cover ? "3" : "1"});
+            } else
                 macros.push_back({"SNAN_SNOW_BASE_STYLE", "0"});
             if (snowApi.contains("TransferFunctions::LinearToGamma22(")) macros.push_back({"SNAN_SNOW_GAMMA22", "1"});
             if (snowApi.contains("SurfaceSnowAlbedo(")) macros.push_back({"SNAN_SNOW_SURFACE_ALBEDO", "1"});

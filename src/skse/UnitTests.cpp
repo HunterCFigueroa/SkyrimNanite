@@ -21,6 +21,7 @@
 #include "SkyrimHookLayer.h"
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
+#include "SettingsPanel.h"
 #include "SessionDiagnostics.h"
 #include "ReadbackBudget.h"
 #include "WorldLoader.h"
@@ -1960,6 +1961,121 @@ TEST_CASE("The season follows the save until the calendar is checked", "[seasons
     CHECK(t.Current(october) == SeasonTracker::None);
     CHECK(SeasonTracker::Folder(SeasonTracker::Autumn) == "aut");
     CHECK(SeasonTracker::Folder(9).empty());
+}
+
+TEST_CASE("Seasons status follows displayed distance while the outdoor calendar advances", "[seasons]") {
+    SeasonTracker t;
+    constexpr unsigned august = 7, january = 0;
+    CHECK(t.Status(august, 0, 60, "", "").empty());
+    t.Settings("");
+    const auto displayed = t.Current(august);
+    CHECK(t.Status(august, displayed, 60, "sum", "win, sum, aut") ==
+          "Active: Summer (sum)    Cached: win, sum, aut");
+    CHECK(t.Status(august, displayed, 60, "", "win, aut") ==
+          "Active: Summer (base Tamriel)    Cached: win, aut");
+    CHECK(t.Status(august, displayed, 42, "", "") == "Active: Summer (base world)    Cached: none");
+    const auto pending = t.Status(january, displayed, 60, "", "win");
+    CHECK(pending == "Active: Summer (base Tamriel)    Cached: win\nCalendar: Winter (applies on next door or fast travel)");
+    CHECK(t.Current(january) == displayed);
+    t.Save(january);
+    CHECK(t.Status(january, displayed, 60, "", "win") == pending);
+    t.Check(1, january);
+    CHECK(t.Status(january, t.Current(january), 60, "win", "win") == "Active: Winter (win)    Cached: win");
+    t.LoadSave("4|2");
+    CHECK(t.Status(january, 0, 0, "", "") ==
+          "Active: Spring (no exterior loaded)\nCalendar: Winter (season override active)");
+    CHECK(t.Status(january, SeasonTracker::Autumn, 0, "", "", true) ==
+          "Active: Autumn (no exterior loaded)\nCalendar: Winter (season override active)");
+    CHECK(t.Status(january, SeasonTracker::Winter, 0, "", "", true) == "Active: Winter (no exterior loaded)");
+    CHECK(t.Status(january, SeasonSession::Base, 0, "", "", true).starts_with("Active: Base (no exterior loaded)"));
+    CHECK(t.Status(january, t.Current(january), 60, "", "").contains("Calendar: Winter (season override active)"));
+    t.Check(2, january);
+    t.Force(0);
+    CHECK(t.Current(january) == SeasonTracker::Autumn);
+    t.Settings("[Settings]\nSeason Type=0");
+    CHECK(t.Status(january, 0, 60, "", "") == "Active: None (base Tamriel)    Cached: none");
+}
+
+TEST_CASE("SoS calendar exports do not turn an outdoor month change into an override", "[seasons]") {
+    SeasonTracker t;
+    t.Settings("[Settings]\nSeason Type=5\n");
+    constexpr auto legacy = SeasonTracker::HasOverrideGetter(1, 8);
+    constexpr auto fixed = SeasonTracker::HasOverrideGetter(1, 9);
+    CHECK_FALSE(legacy);
+    CHECK(fixed);
+    t.ObserveExport(SeasonTracker::Summer, 7, legacy);
+    CHECK_FALSE(t.Forced());
+    const auto summer = t.Current(7);
+    CHECK(t.Status(0, summer, 60, "sum", "win, sum").contains("Calendar: Winter (applies on next door or fast travel)"));
+    CHECK(t.Status(0, SeasonSession::Base, 60, "", "win", true).starts_with("Active: Base (base Tamriel)"));
+    t.ObserveExport(SeasonTracker::Winter, 7, legacy);
+    CHECK(t.Forced());
+    t.ObserveExport(5, 7, fixed); // Calendar mode is not a season ID.
+    CHECK_FALSE(t.Forced());
+    CHECK(t.Current(7) == summer);
+    t.ObserveExport(SeasonTracker::Summer, 7, fixed);
+    CHECK(t.Forced());
+    CHECK(t.Status(0, summer, 60, "sum", "sum").contains("season override active"));
+    t.ObserveExport(0, 7, fixed);
+    CHECK_FALSE(t.Forced());
+    t.LoadSave("4|3");
+    t.ObserveExport(SeasonTracker::Summer, 7, legacy);
+    CHECK(t.Forced());
+}
+
+TEST_CASE("Season controls request one frame transition without persistent changes", "[seasons]") {
+    SeasonSession session;
+    SeasonTracker sos;
+    sos.Settings("");
+    sos.LoadSave("3|3"); // Saved override stays intact while the player previews January.
+    session.Follow(sos.Current(0));
+    CHECK(session.choice == SeasonSession::Auto);
+    CHECK(session.CanApply(sos.Calendar(0), true));
+    CHECK_FALSE(session.CanApply(sos.Calendar(0), false));
+    session.pending = SeasonSession::Apply;
+    CHECK_FALSE(session.Consume(sos.Calendar(0), false));
+    session.pending = SeasonSession::Apply;
+    CHECK(session.Consume(sos.Calendar(0), true));
+    CHECK(session.Displayed() == SeasonTracker::Winter);
+    CHECK(sos.Current(0) == SeasonTracker::Summer);
+    CHECK_FALSE(session.Consume(SeasonTracker::Winter, true));
+    CHECK_FALSE(session.CanApply(SeasonTracker::Winter, true));
+    CHECK(session.Target(false) == SeasonTracker::Winter);
+    session.pending = SeasonSession::Auto;
+    CHECK(session.Consume(SeasonTracker::Winter, true));
+    CHECK(session.Displayed() == SeasonTracker::Summer);
+    CHECK(session.Target(false) == SeasonTracker::None);
+    CHECK(SeasonSession::Available(SeasonTracker::Autumn, "win, aut"));
+    CHECK_FALSE(SeasonSession::Available(SeasonTracker::Spring, "win, aut"));
+    CHECK(SeasonSession::Available(SeasonSession::Base, ""));
+    CHECK(SeasonSession::Available(SeasonSession::Auto, ""));
+    SettingsPanel::Result action;
+    action.seasonAction = SeasonTracker::Autumn;
+    session.pending = action.seasonAction;
+    CHECK(session.Consume(SeasonTracker::Winter, true));
+    CHECK(session.Manual());
+    CHECK(session.Displayed() == SeasonTracker::Autumn);
+    CHECK_FALSE(session.CanApply(SeasonTracker::Winter, true));
+    session.pending = SeasonSession::Base;
+    CHECK(session.Consume(SeasonTracker::Winter, true));
+    CHECK(session.Displayed() == SeasonTracker::None);
+    session.Follow(SeasonTracker::Spring);
+    CHECK(session.Displayed() == SeasonTracker::None); // A loading screen preserves the manual Base choice.
+    session.pending = SeasonSession::Auto;
+    CHECK(session.Consume(SeasonTracker::Winter, true));
+    CHECK(session.Displayed() == SeasonTracker::Spring);
+    CHECK(action.changes.empty());
+    CHECK_FALSE(action.reset);
+    CHECK(SeasonPanel::NeedsRebuild("", true));
+    CHECK(SeasonPanel::NeedsRebuild("Winter has no cached folder (win).", false));
+    CHECK(SeasonPanel::NeedsRebuild("Missing MainFormSwap_WIN.ini", false));
+    CHECK_FALSE(SeasonPanel::NeedsRebuild("Generate terrain with xLODGen", false));
+    action.ToggleRebuild(false);
+    CHECK(action.rebuild);
+    CHECK_FALSE(action.keepBuild);
+    action.ToggleRebuild(true);
+    CHECK(action.keepBuild);
+    CHECK_FALSE(action.rebuild);
 }
 
 TEST_CASE("Native grass auto follows live shader distances independently of cell fade", "[native-grass]") {
@@ -4421,6 +4537,9 @@ TEST_CASE("Exclusions combine repeated keys and lists without changing normal IN
     REQUIRE(withTreesOff->exclusions);
     CHECK(withTreesOff->exclusions->ExcludeTrees());
     CHECK(withTreesOff->exclusions->Size() == 2);
+    CHECK_FALSE(withTreesOff->suppressVanillaTreeLOD);
+    std::ofstream(CustomIni(ini), std::ios::app) << "[SkyrimNanite]\nSuppressVanillaTreeLOD=true\n";
+    CHECK(Config::Load(ini)->suppressVanillaTreeLOD);
 
     std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") << "[Exclusions]\nExcludeTrees=false\n";
     const auto overridden = Config::Load(ini);

@@ -2491,8 +2491,26 @@ namespace snan::viewer
         return true;
     }
 
+    pipeline::AtlasUpload PrepareNormalUpload(pipeline::SnanTextureAtlas&& source, Scene& scene, bool halfOpaque)
+    {
+        if (!halfOpaque || source.paths.empty()) return pipeline::AtlasUpload(std::move(source));
+        std::vector<std::uint8_t> keepFull(source.paths.size());
+        for (std::size_t ai = 0; ai < scene.assetNormalSlices.size(); ++ai) {
+            const auto& slices = scene.assetNormalSlices[ai];
+            for (std::size_t mi = 0; mi < slices.size(); ++mi)
+                if (slices[mi] && (scene.assets.at(ai).materials.at(mi).flags &
+                    (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend | kMaterialFlagFoliage)))
+                    keepFull.at(slices[mi]) = 1;
+        }
+        pipeline::AtlasUpload upload(std::move(source), {}, keepFull);
+        if (upload.Remapped())
+            for (auto& table : scene.assetNormalSlices)
+                for (auto& slice : table) slice = upload.DeviceSlice(slice);
+        return upload;
+    }
+
     pipeline::AtlasUpload PrepareDiffuseUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
-        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod)
+        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque)
     {
         if (source.kind != pipeline::AtlasKind::Diffuse) throw std::invalid_argument("Expected a diffuse SATL");
         // A diffuse DDS can contain a nontrivial alpha channel even on a solid
@@ -2505,7 +2523,8 @@ namespace snan::viewer
             const auto& slices = scene.assetDiffuseSlices[ai];
             for (std::size_t mi = 0; mi < slices.size(); ++mi) {
                 const bool opaque = ai < scene.assets.size() && mi < scene.assets[ai].materials.size() &&
-                    !(scene.assets[ai].materials[mi].flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend));
+                    !(scene.assets[ai].materials[mi].flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend |
+                        (halfOpaque ? kMaterialFlagFoliage : 0u)));
                 if (slices[mi]) usage.at(slices[mi]) |= opaque ? rgb : rgba;
             }
         }
@@ -2513,8 +2532,13 @@ namespace snan::viewer
             if (slice) usage.at(slice) |= rgba;
         for (const auto& entry : lod.entries)
             if (entry.diffuse) usage.at(entry.diffuse) |= rgba;
+        std::vector<std::uint8_t> keepFull;
+        if (halfOpaque) {
+            keepFull.resize(usage.size());
+            for (std::size_t i = 1; i < usage.size(); ++i) keepFull[i] = (usage[i] & rgba) != 0;
+        }
         for (auto& entry : usage) entry = entry == rgb;
-        pipeline::AtlasUpload upload(std::move(source), usage);
+        pipeline::AtlasUpload upload(std::move(source), usage, keepFull);
         if (!upload.Remapped()) return upload;
 
         // At this point all source lookups and SLOD validation are complete.
@@ -3108,7 +3132,7 @@ namespace snan::viewer
                 : EncodeSnowMaterial(swld.snowMaterials[i], noiseSlice, info.maxAngle));
         }
         std::map<std::uint32_t, UnresolvedParentSummary> unresolved;
-        std::size_t skippedPlacements = 0;
+        std::size_t skippedPlacements = 0, skippedTrees = 0;
         // Bound the extra memory by the number of FX references even for a
         // wildcard matching every tree. An SFX-only REFR can be named directly.
         std::unordered_map<std::uint32_t, bool> skipFx;
@@ -3124,6 +3148,8 @@ namespace snan::viewer
                             rules->MatchesBase(wi.baseFormId) || rules->MatchesRef(wi.formId)))
                 return false;
             ++skippedPlacements;
+            if (wi.type == world::FormType::Tree ||
+                (wi.meshIndex < meshCount && swld.meshes[wi.meshIndex].type == world::FormType::Tree)) ++skippedTrees;
             if (auto it = skipFx.find(wi.formId); it != skipFx.end()) it->second = true;
             return true;
         };
@@ -3264,8 +3290,9 @@ namespace snan::viewer
             });
         }
         s.fx = std::move(fx);
-        spdlog::info("[Exclusions] world={:08X} rules={} placementsSkipped={} distantFxSkipped={}",
-                     swld.worldspaceFormId, rules ? rules->Size() : 0, skippedPlacements, skippedFx);
+        spdlog::info("[Exclusions] world={:08X} rules={} placementsSkipped={} distantFxSkipped={} treesLoaded={} treesExcluded={}",
+                     swld.worldspaceFormId, rules ? rules->Size() : 0, skippedPlacements, skippedFx,
+                     std::ranges::count(s.instances, true, &SceneInstance::treePlacement), skippedTrees);
 
         // Quest trees have their own validated ownership and never take user filters.
         // Only inherited exterior coordinates, on a separate worldspace.

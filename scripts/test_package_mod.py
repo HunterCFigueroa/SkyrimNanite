@@ -32,7 +32,7 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.0.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.1.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",

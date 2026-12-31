@@ -308,8 +308,8 @@ void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoS
         dU_dy = uv0 * dw_dy.x + uv1 * dw_dy.y + uv2 * dw_dy.z;
         dS_dx = dw_dx.x + dw_dx.y + dw_dx.z;
         dS_dy = dw_dy.x + dw_dy.y + dw_dy.z;
-        footprint = isTreeLeaf ? ((Param5 & 8u) != 0u ? 0.45f : 0.55f) : 1.0f;
-        leafFootprint = (Param5 & 8u) != 0u ? (2.0f / 3.0f) : 1.0f;
+        footprint = isTreeLeaf ? NeedleFootprint(Param5, 0.55f) : 1.0f;
+        leafFootprint = NeedleFootprint(Param5, 1.0f);
     }
 #endif
     [loop] for (int y = lo.y; y <= hi.y; ++y)

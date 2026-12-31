@@ -27,7 +27,7 @@ Texture2D<float4> NaniteAlbedo   : register(t0); // RGB, class in A (objects 255
 Texture2D<float4> NaniteNormals  : register(t1); // octahedral shading normal, vertex normal
 Texture2D<float4> NaniteEmission : register(t2);
 Texture2D<float4> NaniteVertex   : register(t3); // vertex colour, gloss
-Texture2D<float2> NaniteSpecular : register(t4); // specular colour scale, shininess
+Texture2D<float2> NaniteSpecular : register(t4); // specular scale, shininess OR leaf sun, sky visibility
 Texture2D<float>  NaniteDepth    : register(t5);
 
 float3 NaniteUnpackNormal(float2 e)
@@ -41,7 +41,7 @@ float3 NaniteUnpackNormal(float2 e)
 struct NaniteSurface
 {
     float4 albedo, vertexColor, clip;
-    float2 specular;
+    float2 specular, crown;
     float3 rel, shading, surface;
 };
 
@@ -64,7 +64,10 @@ NaniteSurface NaniteLoadSurface(float4 position)
 
     const float4 packedNormals = NaniteNormals.Load(texel);
     pixel.vertexColor = NaniteVertex.Load(texel);
-    pixel.specular = NaniteSpecular.Load(texel);
+    const float2 lobes = NaniteSpecular.Load(texel);
+    const bool leaf = abs(albedo.a - 248.0 / 255.0) < 0.5 / 255.0;
+    pixel.specular = leaf ? 0.0f : lobes;
+    pixel.crown = leaf ? lobes : 1.0f;
     pixel.shading = NaniteUnpackNormal(packedNormals.xy);
     pixel.surface = NaniteUnpackNormal(packedNormals.zw);
     return pixel;

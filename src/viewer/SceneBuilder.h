@@ -223,7 +223,9 @@ namespace snan::viewer
     // After resolving file slices and validating optional SLOD, consume the SATL
     // and translate all diffuse references to the actual D3D11 texture arrays.
     [[nodiscard]] pipeline::AtlasUpload PrepareDiffuseUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
-        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod);
+        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque = false);
+    [[nodiscard]] pipeline::AtlasUpload PrepareNormalUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
+        bool halfOpaque);
 
     // Diffuse atlas slice of every grass mesh (same path normalization as the world materials; 0 = white).
     [[nodiscard]] std::vector<std::uint32_t> ResolveGrassDiffuseSlices(const SgrsGrassCache& grass, const pipeline::SnanTextureAtlas& atlas);

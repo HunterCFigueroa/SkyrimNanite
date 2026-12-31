@@ -1,6 +1,7 @@
 #pragma once
 #include "Startup.h"
 #include "RasterStatus.h"
+#include "SeasonTracker.h"
 #include <d3d11.h>
 #include <array>
 #include <optional>
@@ -23,6 +24,8 @@ class SettingsPanel {
         Preview preview;
         bool toggle{}, rebuild{}, keepBuild{}, reset{};
         std::optional<std::uint32_t> debugMode;
+        std::optional<unsigned> seasonAction;
+        void ToggleRebuild(bool queued) { keepBuild = queued; rebuild = !queued; }
         std::optional<autocook::Candidate> cookWorldNow;
         std::optional<autocook::Candidate> queueWorldNext;
     };
@@ -40,6 +43,7 @@ class SettingsPanel {
         std::string flatWorldMapReason; // Non-empty when a Flat/Paper World Map mod was detected
         const autocook::Candidates* unbuiltWorlds{}; // Discovered outdoor worlds not yet cooked
         LiveWorldCooker::Status liveCook;
+        SeasonPanel seasons;
         std::string_view seasonNotice;
     };
     // Once, before other mods read input. False if the game has no input devices yet.

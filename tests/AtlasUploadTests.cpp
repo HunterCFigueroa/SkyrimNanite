@@ -4,6 +4,7 @@
 #include "viewer/SceneBuilder.h"
 #include "TestDevice.h"
 #include "viewer/PhotoTextures.h"
+#include "viewer/SurfaceLighting.h"
 #include "world/BsaReader.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -171,6 +172,51 @@ TEST_CASE("Atlas upload keeps every decoded mip across both banks", "[gpu][atlas
             CHECK(desc.Texture2DArray.MipLevels == 4);
         }
         CheckDecoded(device.Get(), original, layout, uploaded, side, normal);
+    }
+}
+
+TEST_CASE("Small cards keep cutouts full size while forced half reduces every bank", "[gpu][atlas-upload]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context, 0);
+    const auto width = [](const AtlasViews& views, uint32_t slice) {
+        const auto& srv = views.at(slice / kAtlasBankSize);
+        REQUIRE(srv);
+        ComPtr<ID3D11Resource> resource;
+        srv->GetResource(&resource);
+        ComPtr<ID3D11Texture2D> tex;
+        REQUIRE(SUCCEEDED(resource.As(&tex)));
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        REQUIRE(slice % kAtlasBankSize < desc.ArraySize);
+        return desc.Width;
+    };
+    for (const bool automatic : {true, false}) {
+        viewer::Scene scene;
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.resize(5);
+        asset.materials[1].flags = kMaterialFlagAlphaTest | kMaterialFlagFoliage;
+        asset.materials[3].flags = kMaterialFlagAlphaTest;
+        asset.materials[4].flags = kMaterialFlagFoliage;
+        // Slice 1 is fully opaque in the DDS but used for cutouts too.
+        scene.assetDiffuseSlices = scene.assetNormalSlices = {{1, 1, 3, 2, 4}};
+        GrassLod lod;
+        const auto diffuse = viewer::PrepareDiffuseUpload(Source(5, AtlasKind::Diffuse), scene, {}, lod, automatic);
+        auto normals = Source(5, AtlasKind::Normal);
+        const viewer::SurfaceMasks masks(normals);
+        const auto normal = viewer::PrepareNormalUpload(std::move(normals), scene, automatic);
+        for (const auto* atlas : {&diffuse, &normal}) {
+            const auto views = atlas->Upload(device.Get(), true);
+            CHECK(width(views, atlas->DeviceSlice(1)) == (automatic ? side : side / 2));
+            CHECK(width(views, atlas->DeviceSlice(2)) == (automatic ? side : side / 2));
+            CHECK(width(views, atlas->DeviceSlice(3)) == side / 2);
+            CHECK(width(views, atlas->DeviceSlice(4)) == (automatic ? side : side / 2));
+        }
+        const auto maskViews = masks.Upload(device.Get(), &normal);
+        for (const auto slice : scene.assetNormalSlices[0]) CHECK(width(maskViews, slice) == side);
+        CHECK(scene.assetNormalSlices[0][2] == normal.DeviceSlice(3));
+        CHECK(scene.assetDiffuseSlices[0][2] == diffuse.DeviceSlice(3));
     }
 }
 

@@ -9,6 +9,16 @@ and the matching Address Library. See [game versions and verification](docs/RUNT
 
 ## One-click mod
 
+### What's new in 0.4.1
+
+- Adjusted GroundNoise for LoreRim and Nolvus. With an existing 0.4.0 LoreRim cache, turn off `Even distant ground` or choose `Rebuild at the next launch` once to use the new calibration. Non-seasonal caches stay compatible.
+- With Seasons of Skyrim, open `Shift+Home` to see the active season, cached folders and pending calendar changes. Choose a season, return to `Auto (SoS)` or use `Apply calendar now` outdoors. If the builder is waiting for the winter snow list, reach the main menu and restart once.
+- Winter grass uses matching cache files first. Where they are missing, seasonal ground rules can remove or replace fallback grass.
+- Community Shaders now shades the tops and interiors of distant tree crowns differently. On cards with 8 GB of VRAM or less, automatic texture sizing keeps leaves at their baked resolution. `Ctrl+Shift+F3` requests one full mip level of extra needle detail.
+- Set `ExcludeTrees=true` to use vanilla, xLODGen or TreeLODGen tree billboards. An explicit `SuppressVanillaTreeLOD=true` still hides them. Remove that line from older INIs to use the automatic setting.
+
+### Changes in 0.4.0
+
 Version 0.4.0 removes the billboard snow limit from distant tree meshes.
 AutoCook follows the Seasons of Skyrim calendar in Tamriel and adds spring or
 summer when their swap rules apply. Seasonal caches refresh once for the new
@@ -105,8 +115,10 @@ Quick-Load prevention, PGPatcher landscape paths, and unique-transform DynDOLOD 
 See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
 
 Install one zip with Mod Organizer 2 or Vortex and start the game. The
-first launch builds the distance from the installed mods in a small window,
-later launches go straight in. **Shift+Home** or **Ctrl+Shift+N** opens the settings.
+first launch builds the distance from the installed mods in a small window.
+If Seasons of Skyrim creates its winter snow list during that launch,
+SkyrimNanite updates the build on the next start. **Shift+Home** or
+**Ctrl+Shift+N** opens the settings.
 See the [one-click guide](docs/ONE_CLICK.md). The builder kit described
 below remains for controlled tests and command-line builds.
 

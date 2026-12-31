@@ -109,7 +109,10 @@ class AtlasUpload
     AtlasUpload() = default;
     // rgbOnly is indexed by SATL slice. Set a byte only if every consumer
     // reads RGB alone. An empty mask preserves the original diffuse contract.
-    explicit AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgbOnly = {});
+    // Auto half size groups cutouts into a full-size bank before slice IDs are published.
+    explicit AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgbOnly = {},
+                         std::span<const uint8_t> keepFull = {});
+    [[nodiscard]] std::span<const uint32_t> FileOrder(unsigned bank) const { return order_.at(bank); }
     [[nodiscard]] AtlasViews Upload(ID3D11Device *device, bool half = false) const;
     [[nodiscard]] const auto &Paths() const noexcept { return source_.paths; }
     [[nodiscard]] bool Remapped() const noexcept { return !remap_.empty(); }
@@ -129,6 +132,7 @@ class AtlasUpload
     std::vector<uint32_t> remap_;
     std::vector<uint8_t> dropped_;
     std::array<bool, 2> bc1_{};
+    std::array<bool, 2> fullSize_{};
     size_t saved_{};
 };
 

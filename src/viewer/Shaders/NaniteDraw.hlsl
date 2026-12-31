@@ -774,7 +774,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 
     const uint slice = input.mat.x & 0xffffu;
     const float leafDetail = treeLeaf ? NearDetailWeight(input.worldPos) : 0.f;
-    const float footprint = treeLeaf ? ((MaterialOptions & 8u) != 0u ? 0.45f : 0.55f) : 1.0f;
+    const float footprint = treeLeaf ? NeedleFootprint(MaterialOptions, 0.55f) : 1.0f;
 #ifdef NANITE_RESOLVE
     const float2 dx = (neighborX.uv - input.uv) * stepXY.x;
     const float2 dy = (neighborY.uv - input.uv) * stepXY.y;
@@ -787,7 +787,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     const uint stripe = (uint(input.position.x) + uint(input.position.y) * 7u) & 15u;
     // Cover 4x anisotropic filtering with a -0.585 bias, and either
     // foliage setting, without re-surveying when the checkbox changes.
-    const float leafScale = NearDetailWeight(input.worldPos) > 0.f ? 6.f : 2.f;
+    const float leafScale = NearDetailWeight(input.worldPos) > 0.f ? 12.f : 4.f;
     const float scale = NANITE_ALPHA_TEST ? (treeLeaf ? leafScale : 1.f) : ((MaterialOptions & 2u) ? 6.f : 1.f);
     [branch] if (NeedsTexture(input.position))
     {
@@ -826,7 +826,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         const float weight = leafDetail * (1.f - smoothstep(0.8f, 1.f, roundness));
         [branch] if (weight > 0.f)
         {
-            const float leafFootprint = (MaterialOptions & 8u) != 0u ? (2.f / 3.f) : 1.f;
+            const float leafFootprint = NeedleFootprint(MaterialOptions, 1.f);
             const float4 leaf = ReadSurfaceAtlas(slice, input.uv, dx * leafFootprint, dy * leafFootprint, LeafAnisotropic);
             texel = lerp(texel, leaf, weight);
         }
@@ -858,7 +858,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         const float weight = leafDetail * (1.f - smoothstep(0.8f, 1.f, roundness));
         [branch] if (weight > 0.f)
         {
-            const float leafFootprint = (MaterialOptions & 8u) != 0u ? (2.f / 3.f) : 1.f;
+            const float leafFootprint = NeedleFootprint(MaterialOptions, 1.f);
             const float4 leaf = ReadSurface(slice, input.uv, dx * leafFootprint, dy * leafFootprint, LeafAnisotropic);
             texel = lerp(texel, leaf, weight);
         }
@@ -1051,7 +1051,9 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     material.normals = float4(EncodeOctahedral(n), EncodeOctahedral(vertexNormal));
     material.emission = float4(windowEmission, 0.0f);
     material.vertex = float4(saturate(input.albedo.rgb), gloss);
-    material.specular = float2(spec.x / max(gloss, 1e-4f), spec.y);
+    // Alpha-tested TREE leaves have no specular lobe. Only their class owns
+    // these two private half floats. Keep emission RGB and snow gloss intact.
+    material.specular = treeLeaf ? input.canopy.xy : float2(spec.x / max(gloss, 1e-4f), spec.y);
 #if NANITE_INSPECT
     material.inspection = float4(inspection, input.position.z);
 #endif

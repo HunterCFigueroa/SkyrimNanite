@@ -2461,13 +2461,17 @@ bool canDropAlpha(std::span<const uint8_t> bytes, bool rgbOnly, bool &nonOpaque)
 }
 } // namespace
 
-AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgbOnly) : source_(std::move(source))
+AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgbOnly,
+                         std::span<const uint8_t> keepFull) : source_(std::move(source))
 {
+    if (!keepFull.empty() && keepFull.size() != source_.paths.size())
+        throw std::invalid_argument("Invalid atlas resolution mask");
     if (!rgbOnly.empty() && (source_.kind != AtlasKind::Diffuse || rgbOnly.size() != source_.paths.size()))
         throw std::invalid_argument("Invalid diffuse atlas usage mask");
     if (source_.paths.empty() && source_.pixels.empty()) return;
     validate(source_);
-    if (source_.format != AtlasFormat::BC3) return;
+    const bool compressed = source_.format == AtlasFormat::BC3;
+    if (!compressed && keepFull.empty()) return;
 
     const auto count = uint32_t(source_.paths.size());
     const auto stride = sliceBytes(source_.sliceSize, source_.format);
@@ -2478,21 +2482,25 @@ AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgb
     {
         bool nonOpaque = false;
         const bool colorOnly = normals || (!rgbOnly.empty() && i && rgbOnly[i]);
-        eligible[i] = canDropAlpha(std::span(source_.pixels).subspan(i * stride, stride), colorOnly, nonOpaque);
+        eligible[i] = compressed && canDropAlpha(std::span(source_.pixels).subspan(i * stride, stride), colorOnly, nonOpaque);
         if (!dropped_.empty()) dropped_[i] = eligible[i] && nonOpaque;
     }
 
-    // Normals keep their original indices. Diffuse can use a second array for
-    // opaque textures, leaving fallback 0 in the first bank. If the remaining
-    // slices cannot fit there, keep the original contiguous mapping.
-    const auto opaque = std::min(kAtlasBankSize, uint32_t(std::count(eligible.begin() + 1, eligible.end(), 1)));
-    const bool split = !normals && opaque && count - opaque <= kAtlasBankSize &&
-                       !std::ranges::all_of(eligible, [](auto v) { return v != 0; });
+    // D3D11 requires one size per array. Auto groups by material usage, even
+    // when a leaf texture happens to be opaque. Otherwise optimize for BC1.
+    // Keep fallback 0 in bank 0. Any bank with overflow cutouts stays full.
+    const bool selective = !keepFull.empty();
+    const auto second = [&](uint32_t i) { return i && (selective ? !keepFull[i] : eligible[i]); };
+    uint32_t candidates = 0;
+    for (uint32_t i = 1; i < count; ++i) candidates += second(i);
+    const bool split = candidates && count - candidates <= kAtlasBankSize &&
+                       (selective ? candidates < count - 1 : !normals && !std::ranges::all_of(eligible, [](auto v) { return v != 0; }));
     if (split) remap_.resize(count);
     bc1_.fill(true);
     for (uint32_t i = 0; i < count; ++i)
     {
-        const uint32_t bank = split ? uint32_t(i && eligible[i] && order_[1].size() < opaque) : i / kAtlasBankSize;
+        const uint32_t bank = split ? uint32_t(second(i) && order_[1].size() < kAtlasBankSize) : i / kAtlasBankSize;
+        if (selective && keepFull[i]) fullSize_[bank] = true;
         auto &order = order_[bank];
         if (split) remap_[i] = bank * kAtlasBankSize + uint32_t(order.size());
         order.push_back(i);
@@ -2521,14 +2529,14 @@ AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgb
 
 AtlasViews AtlasUpload::Upload(ID3D11Device *device, bool half) const
 {
-    if (!saved_) return source_.UploadToD3D11TextureArrays(device, half);
+    if (order_[0].empty()) return source_.UploadToD3D11TextureArrays(device, half);
     if (!device) throw std::invalid_argument("Null atlas device");
     AtlasViews views{};
     for (size_t bank = 0; bank < order_.size(); ++bank)
     {
         if (order_[bank].empty()) continue;
         ComPtr<ID3D11Texture2D> texture;
-        uploadBank(device, source_, 0, texture, views[bank], order_[bank], bc1_[bank], half);
+        uploadBank(device, source_, 0, texture, views[bank], order_[bank], bc1_[bank], half && !fullSize_[bank]);
     }
     return views;
 }

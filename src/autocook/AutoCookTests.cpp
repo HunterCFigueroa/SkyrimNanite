@@ -124,6 +124,56 @@ TEST_CASE("Spring and summer need both a selected month and enabled swap rules",
     CHECK(fixed(0).empty());
 }
 
+TEST_CASE("First-launch winter inputs change the builder copy and the reminder in every season",
+          "[synthetic][autocook][seasons]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto plugins = game.data / "SKSE/Plugins", tamriel = temp.path / "cache/0000003C";
+    const auto ini = plugins / "po3_SeasonsOfSkyrim.ini", list = game.data / "Seasons/MainFormSwap_WIN.ini";
+    const auto intro = [](const Plan& plan) { return std::wstring_view(BuilderIntroduction(plan, false, false)); };
+    CHECK(intro(MakePlan(game, {})).contains(L"This happens once"));
+    write(plugins / "po3_SeasonsOfSkyrim.dll", "");
+    const auto first = MakePlan(game, {});
+    REQUIRE(first.winterUpdatePending);
+    CHECK_FALSE(intro(first).contains(L"This happens once"));
+    CHECK(intro(first).contains(L"winter snow list"));
+    CHECK(intro(first).contains(L"Next time you start Skyrim"));
+    CHECK(intro(first).contains(L"reuse this build"));
+    auto sameInputs = first;
+    sameInputs.winterUpdatePending = false;
+    CHECK(InputKey(game, sameInputs) == InputKey(game, first));
+
+    write(ini, "[Settings]\nSeason Type=5");
+    CHECK(MakePlan(game, {}).winterUpdatePending); // Only the snow list is missing.
+    write(tamriel / "win/season.txt", "Missing MainFormSwap_WIN.ini. Restart Skyrim once.\nWinter grass fallback.");
+    write(list, "[Statics]\nRock|SnowRock");
+    skse::Startup startup;
+    startup.winterRestartNotice = WinterRestartNotice(first, tamriel);
+    const auto reminder = startup.SeasonWarnings(SeasonNotice(game.data, tamriel, "sum", false));
+    CHECK(reminder == "Restart Skyrim once for full winter snow on distant rocks and buildings.");
+    const auto autumn = SeasonNotice(game.data, tamriel, "aut", false);
+    CHECK(startup.SeasonWarnings(autumn) == reminder + "\n" + autumn);
+    const auto winter = SeasonNotice(game.data, tamriel, "win", true);
+    CHECK(startup.SeasonWarnings(winter) == winter); // No duplicate restart instruction.
+    const auto second = MakePlan(game, {});
+    CHECK_FALSE(second.winterUpdatePending);
+    CHECK(WinterRestartNotice(second, tamriel) == reminder); // The file appeared, but the bake still predates it.
+    write(tamriel / "win/season.txt", "Winter grass fallback.");
+    startup.winterRestartNotice = WinterRestartNotice(second, tamriel);
+    CHECK(startup.SeasonWarnings(SeasonNotice(game.data, tamriel, "sum", false)).empty());
+    CHECK(SeasonNotice(game.data, tamriel, "win", true).contains("Winter grass fallback."));
+    CHECK(std::wstring_view(BuilderIntroduction(second, true, false)).contains(L"Unchanged models"));
+
+    REQUIRE(fs::remove(ini));
+    CHECK(MakePlan(game, {}).winterUpdatePending); // Only the settings are missing.
+    REQUIRE(fs::remove(list));
+    CHECK_FALSE(MakePlan(game, Settings{.seasons = false}).winterUpdatePending);
+    write(ini, "[Settings]\nSeason Type=3");
+    CHECK_FALSE(MakePlan(game, {}).winterUpdatePending);
+    write(ini, "[Winter]\nIgnore auto generated WIN formswap=true");
+    CHECK_FALSE(MakePlan(game, {}).winterUpdatePending);
+}
+
 TEST_CASE("Season notices distinguish missing bakes from missing terrain", "[synthetic][autocook][seasons]") {
     Folder temp;
     const auto data = temp.path / "Data", cache = temp.path / "cache";

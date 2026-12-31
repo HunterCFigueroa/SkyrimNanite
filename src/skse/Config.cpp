@@ -456,7 +456,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.evenGroundNoise = ini.GetBoolValue(section, "EvenGroundNoise", c.evenGroundNoise);
     c.enabled = ini.GetBoolValue(section, "Enabled", c.enabled);
     c.suppressVanillaObjectLOD = ini.GetBoolValue(section, "SuppressVanillaObjectLOD", c.suppressVanillaObjectLOD);
-    c.suppressVanillaTreeLOD = ini.GetBoolValue(section, "SuppressVanillaTreeLOD", c.suppressVanillaTreeLOD);
+    c.suppressVanillaTreeLOD = ini.GetBoolValue(section, "SuppressVanillaTreeLOD", !c.exclusions || !c.exclusions->ExcludeTrees());
     c.guardNullObjectLodBlocks = ini.GetBoolValue(section, "GuardNullObjectLodBlocks", c.guardNullObjectLodBlocks);
     c.suppressObjectLODViaDrawFilter =
         ini.GetBoolValue(section, "SuppressObjectLODViaDrawFilter", c.suppressObjectLODViaDrawFilter);

@@ -1617,6 +1617,27 @@ namespace
     }
 }
 
+#include "TestHostShaders.inl"
+namespace {
+    struct TempDir
+    {
+        std::filesystem::path path;
+        explicit TempDir(const char* name)
+        {
+            path = std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(GetCurrentProcessId()));
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+}
+
 TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog repair", "[stage1][gpu][foliage][external]")
 {
     ComPtr<ID3D11Device> dev;
@@ -1765,6 +1786,11 @@ TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog re
     CHECK(std::abs(HalfAt(fine, rim, 2) - HalfAt(lit, rim, 0)) < .01f);
     CHECK(HalfAt(lit, stat, 2) == 0.f);
     CHECK(HalfAt(fine, stat, 2) == 0.f);
+    // Half-scale tree spans four texels. One full mip finer must match
+    // the unit-scale default blend, not just clamp to mip zero.
+    constexpr UINT smallRim = 104 * w + 464;
+    REQUIRE(HalfAt(fine, smallRim, 0) > .2f);
+    CHECK(std::abs(HalfAt(fine, smallRim, 2) / HalfAt(fine, smallRim, 0) - mipZero) < .04f);
 
     // In the original wide view the rotated tree lies closer to the sun direction.
     setCamera(1.f);
@@ -1893,6 +1919,41 @@ TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog re
         CHECK(HalfAt(backlit, rim, ch) > 0.f);
         CHECK(HalfAt(backlit, rim, 1) > 3.5f * HalfAt(backlit, rim, ch));
     }
+    // Real material pass and CS resolve. Isolate sky (green) and sun (red)
+    // on identical white leaf cards at the top and inside the same crown.
+    TempDir host("snan_cs_crown");
+    WriteTestHostShaders(host.path / "Common");
+    const auto path = host.path / "Common/SharedData.hlsli";
+    std::ifstream file(path);
+    std::string sourceText{std::istreambuf_iterator<char>(file), {}};
+    file.close();
+    const std::string dark = "float3 GetDirectionalLighting() { return 0; }";
+    REQUIRE(sourceText.contains(dark));
+    sourceText.replace(sourceText.find(dark), dark.size(), "float3 GetDirectionalLighting() { return float3(1,0,0); }");
+    std::ofstream(path) << sourceText;
+    REQUIRE(renderer.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &err));
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    const float shared[37 * 4]{.8f, 0, .6f};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, &data, &native.constants[5])));
+    renderer.SetDiffuseAtlas(views[0].Get());
+    p.nativeLighting = &native;
+    p.sunDir = {.8f, 0, .6f};
+    p.repairWaterHorizon = false;
+    p.nativeDetail = false;
+    setCamera(4.f);
+    const auto cs = draw();
+    REQUIRE(renderer.NativeLightingResolved());
+    const auto sky = [&](UINT i) { return HalfAt(cs, i, 1); };
+    const auto direct = [&](UINT i) { return HalfAt(cs, i, 0) - sky(i); };
+    CHECK(sky(rim) > sky(core) + .1f);
+    CHECK(sky(core) > .55f);
+    CHECK(direct(rim) > direct(core) + .1f);
+    CHECK(direct(core) > .05f);
+    CHECK(std::abs(sky(stat) - sky(160 * w + 80)) < .002f);
+    CHECK(std::abs(sky(statBark) - 1.f) < .002f);
     if (flags) CHECK(renderer.DrainDebugMessages().empty());
 }
 
@@ -5300,23 +5361,6 @@ TEST_CASE("Stage2d: non-stalling streaming with Hi-Z and a per-frame upload budg
 // -----------------------------------------------------------------------------------------------
 namespace
 {
-    struct TempDir
-    {
-        std::filesystem::path path;
-        explicit TempDir(const char* name)
-        {
-            path = std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(GetCurrentProcessId()));
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-            std::filesystem::create_directories(path);
-        }
-        ~TempDir()
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        }
-    };
-
     std::uint64_t GeometryBytes(const SnanAsset& a)
     {
         return a.vertices.size() * sizeof(SnanGpuVertex) + a.packedTriangles.size() * 4ull;
@@ -8530,7 +8574,6 @@ TEST_CASE("Native detail selects one DAG level by camera distance at a fixed pro
 #include "ShadowOverlapTests.inl"
 #include "CompactWorkTests.inl"
 #include "ReverseSceneDepthTests.inl"
-#include "TestHostShaders.inl"
 
 TEST_CASE("Software material resolve preserves the eight Community Lighting outputs", "[stage1][gpu][sw-raster][external][raster-material]")
 {
@@ -11860,7 +11903,8 @@ TEST_CASE("Masked SW raster covers single-sided, overflow slice, varying alpha, 
             CHECK(centerColorDiff > 0.015f);
         }
 
-        // Negative control 2: nativeDetail = false drops Asset 0 (left) to 0 hits and disables Asset 2 (center) normal map.
+        // The full-mip bias keeps the left cutout even without anisotropy.
+        // Disabling native detail still removes the center normal map.
         p.nativeDetail = false;
         p.finerNeedles = true;
         REQUIRE(renderPass(true, 2u, detOffZ, detOffMrt).raw[kStatSoftwareClusters] == 12u);
@@ -11878,7 +11922,7 @@ TEST_CASE("Masked SW raster covers single-sided, overflow slice, varying alpha, 
                 }
             }
             CAPTURE(detLeftHits, centerNormDiff);
-            CHECK(detLeftHits == 0u);
+            CHECK(detLeftHits == leftHits);
             CHECK(centerNormDiff > 0.05f);
         }
         p.nativeDetail = true;

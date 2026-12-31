@@ -149,8 +149,8 @@ Mo2Season findSeason(const std::string& season, const std::vector<fs::path>& roo
     }
     if (const auto main = files.find(std::string(generated)); main != files.end())
         out.files.insert(out.files.begin(), {main->second.filename().string(), main->second});
-    else result.warning = "Seasons of Skyrim has not created MainFormSwap_WIN.ini. Winter rocks and buildings may "
-                          "stay bare. Restart Skyrim once after the first launch to rebuild.";
+    else result.warning = "Seasons of Skyrim creates MainFormSwap_WIN.ini on first launch. "
+                          "Restart Skyrim once for full winter snow on distant rocks and buildings.";
     return result;
 }
 bool master(const fs::path& file, const std::string& name) {

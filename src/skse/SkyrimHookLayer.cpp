@@ -770,6 +770,8 @@ struct Runtime {
     std::chrono::steady_clock::time_point gridStart{};
     std::uint32_t interiorCellId{};
     unsigned season{};
+    SeasonSession seasonSession;
+    std::string cachedSeasons;
     unsigned seasonScreen{}; // The last loading screen that ended outdoors.
     std::atomic<const RE::NiNode*> lodObjectRoot{};
     std::atomic<const RE::NiNode*> lodTreeRoot{};
@@ -824,6 +826,7 @@ std::mutex seasonLock;
 SeasonTracker seasons;
 using ForcedSeasonFn = std::uint32_t (*)();
 ForcedSeasonFn forcedSeason{};
+bool overrideGetter{};
 std::atomic<unsigned> loadingScreens{};
 // Set by the loader when the build does not match the loaded game.
 std::mutex staleLock;
@@ -845,8 +848,24 @@ unsigned CurrentSeason() {
     const LockScope breadcrumb("season");
     std::scoped_lock lock(seasonLock);
     seasons.Check(loadingScreens.load(), month);
-    if (forcedSeason) seasons.Force(forced);
+    if (forcedSeason) seasons.ObserveExport(forced, month, overrideGetter);
     return seasons.Current(month);
+}
+
+SeasonPanel PanelSeasonStatus() {
+    if (!lateReady.load() || !seasons.Detected()) return {};
+    SeasonTracker snapshot;
+    {
+        std::scoped_lock lock(seasonLock);
+        snapshot = seasons;
+    }
+    const auto month = CalendarMonth();
+    const auto& session = runtime.seasonSession;
+    const auto world = runtime.worldId.value_or(0);
+    return {snapshot.Status(month, session.Displayed(), world, runtime.backend->SeasonFolder(), runtime.cachedSeasons,
+                            session.Manual()),
+            world ? std::string_view(runtime.cachedSeasons) : std::string_view{}, session.choice,
+            session.CanApply(snapshot.Calendar(month), world && !runtime.inInterior)};
 }
 
 class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
@@ -1082,9 +1101,11 @@ void DrawPanel() {
                                       runtime.backend->MainRasterStatus(),
                                       LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError()),
                                       runtime.ngioWarning, runtime.flatWorldMapReason, &runtime.visitCandidates, liveCookStatus,
-                                      runtime.backend->SeasonNotice()});
+                                      PanelSeasonStatus(),
+                                      runtime.worldId.value_or(0) ? runtime.backend->SeasonNotice() : std::string_view{}});
     }
     runtime.preview = result.preview;
+    if (result.seasonAction) runtime.seasonSession.pending = result.seasonAction;
     if (result.toggle) ToggleRenderer();
     if (result.reset || !result.changes.empty()) {
         SaveChoices(result);
@@ -2794,18 +2815,31 @@ void PrepareFrame() {
     const bool entering = !inactive && runtime.worldId.value_or(0) && !id && tes && tes->interiorCell;
     const bool hotLoaded = id && runtime.liveCook.ConsumeReady(id);
     if (hotLoaded) spdlog::info("[Cache] Hot-loading newly built worldspace {:08X} live", id);
-    // Seasons change at loading screens only, like the game's own distance.
+    // Auto follows loading screens. Explicit panel actions use the same async transition.
     bool seasonChanged = false;
     // The game can finish a loading screen without drawing a frame, so count them too.
     const auto screen = loadingScreens.load();
-    if (id && (loading || hotLoaded || runtime.worldId != id || runtime.seasonScreen != screen)) {
+    auto& seasonSession = runtime.seasonSession;
+    // With no exterior there is nothing to reload. Remember the choice for the next entry.
+    if (!id && seasonSession.pending) seasonSession.Consume(0, false);
+    const bool transition = loading || hotLoaded || runtime.worldId != id || runtime.seasonScreen != screen;
+    if (id && (transition || seasonSession.pending)) {
         runtime.seasonScreen = screen;
         Progress(Phase::Season);
-        const auto current = CurrentSeason();
-        const auto season = runtime.settings.seasons ? current : 0u;
-        if (season != runtime.season || runtime.worldId != id || hotLoaded)
+        if (transition) seasonSession.Follow(CurrentSeason());
+        bool requested = false;
+        if (seasonSession.pending) {
+            const auto month = CalendarMonth();
+            std::scoped_lock lock(seasonLock);
+            requested = seasonSession.Consume(seasons.Calendar(month), true);
+        }
+        const auto season = seasonSession.Target(runtime.settings.seasons);
+        if (requested || season != runtime.season || runtime.worldId != id || hotLoaded) {
             seasonChanged = runtime.backend->SetSeason(id, SeasonTracker::Folder(season));
-        if (runtime.activeAtStart && season != runtime.season) activecell::Invalidate();
+            // Probe only at world/season changes, never while drawing the settings window.
+            if (seasons.Detected()) runtime.cachedSeasons = runtime.backend->CachedSeasons(id);
+        }
+        if (runtime.activeAtStart && (seasonChanged || season != runtime.season)) activecell::Invalidate();
         runtime.season = season;
     }
     UpdateLighting(id && !loading);
@@ -5713,7 +5747,7 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     startupThread = GetCurrentThreadId();
     runtime.startup = std::move(startup);
     if (!runtime.startup.cache.empty()) {
-        // One texture for all worlds. Only there if the mods' own is too dark.
+        // One texture for all worlds. Only written when evening out dark noise improves distant-to-near ground parity.
         std::error_code ec;
         const auto noise = runtime.startup.cache / L"0000003C" / L"noise.dds";
         if (std::filesystem::is_regular_file(noise, ec)) runtime.groundNoise.SetFile(noise);
@@ -6008,10 +6042,13 @@ void InstallLateHooks() {
             std::scoped_lock lock(seasonLock);
             seasons.Settings(ini);
         }
-        // Version 2 and later. Older versions only tell scripts about a forced season.
+        std::array<wchar_t, 1024> path{};
+        ::GetModuleFileNameW(mod, path.data(), static_cast<DWORD>(path.size() - 1));
+        const auto version = REL::GetFileVersion(path.data());
+        overrideGetter = version && SeasonTracker::HasOverrideGetter(version->major(), version->minor());
         forcedSeason = reinterpret_cast<ForcedSeasonFn>(::GetProcAddress(mod, "GetSeasonOverride"));
-        spdlog::info("[Seasons] following Seasons of Skyrim, enabled={} forcedSeasonExport={}", runtime.settings.seasons,
-                     forcedSeason != nullptr);
+        spdlog::info("[Seasons] following Seasons of Skyrim {}, enabled={} forcedSeasonExport={} overrideGetter={}",
+                     version ? version->string(".") : "unknown", runtime.settings.seasons, forcedSeason != nullptr, overrideGetter);
     }
     // Only the frame owner may initialize or replace the immediate context.
     RegisterPhotoMenu();

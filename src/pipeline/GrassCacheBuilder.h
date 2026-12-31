@@ -2,6 +2,7 @@
 #include <map>
 #include "core/SgrsFormat.h"
 #include "world/BsaReader.h"
+#include "world/SeasonalGrass.h"
 #include <span>
 
 namespace snan::pipeline
@@ -16,6 +17,7 @@ struct GrassCookOptions
     // An explicit choice also wins over an unseasoned file.
     std::string season;
     bool skipMalformedCells{};
+    const world::SeasonalGrass* ground{};
 };
 
 struct GrassCookStats
@@ -27,6 +29,7 @@ struct GrassCookStats
     std::map<std::string, size_t> seasons; // Cells taken from each variant. Empty key: unseasoned.
     std::vector<std::string> sources; // Virtual names only, for the profile freshness check.
     bool unread{}; // A file is there but could not be read, which may be over by the next time.
+    bool seasonalGround{};
 };
 
 // Count cells that had to use a different cache, including unseasoned files.

@@ -429,9 +429,44 @@ TEST_CASE("Ground noise keeps its pattern but no longer darkens the ground", "[s
     CHECK(GroundNoiseBrightness(top, side) > kGroundNoiseDark);
     CHECK_THROWS(GroundNoiseBrightness({}, side));
     CHECK(PaintedByGame("C:/Skyrim/Data/Skyrim - Textures7.bsa"));
+    CHECK(PaintedByGame("D:/Lorerim/mods/Cleaned Skyrim SE Textures/Skyrim - Textures5.bsa"));
     CHECK_FALSE(PaintedByGame("C:/Skyrim/Data/textures/terrain/tamriel/tamriel.4.0.0.dds"));
     CHECK_FALSE(PaintedByGame("C:/Skyrim/Data/My LOD - Textures.bsa"));
     CHECK_FALSE(PaintedByGame({}));
+
+    // MedianGroundTileRatio ignores snowy/partly-snowy and near-black blocks and returns the exact median.
+    const std::vector<GroundBlockLuminance> mixedBlocks{
+        {0.01f, 0.01f},   // void -> skipped
+        {0.39f, 0.34f},   // partly snowy -> skipped (nearLuma >= 0.30)
+        {0.62f, 0.58f},   // bright snow -> skipped
+        {0.164f, 0.167f}, // 0.982
+        {0.172f, 0.172f}, // 1.000
+        {0.182f, 0.172f}, // 1.058
+    };
+    size_t used = 0;
+    const auto nolvusRatio = MedianGroundTileRatio(mixedBlocks, &used);
+    REQUIRE(nolvusRatio);
+    CHECK(used == 3u);
+    CHECK(std::abs(*nolvusRatio - 1.0f) < 1e-4f);
+    const std::array<GroundBlockLuminance, 3> filteredOut{{{0.60f, 0.50f}, {0.38f, 0.32f}, {0.01f, 0.10f}}};
+    CHECK_FALSE(MedianGroundTileRatio(filteredOut).has_value());
+
+    // Explicit --ground-noise always normalizes regardless of tile ratio or brightness.
+    CHECK(DecideGroundNoise(false, true, 0.99f, 1.45f) == GroundNoiseDecision::Normalize);
+    // --dark-ground-noise skips game-painted distant ground tiles.
+    CHECK(DecideGroundNoise(true, true, 0.55f, 1.47f) == GroundNoiseDecision::KeepGameGround);
+    // Already-bright noise stays untouched.
+    CHECK(DecideGroundNoise(true, false, 0.95f, 1.00f) == GroundNoiseDecision::AlreadyBright);
+    // Nolvus-style untuned xLODGen + dark loose Vivid noise (0.669, ratio ~0.984) MUST normalize.
+    CHECK(DecideGroundNoise(true, false, 0.669f, 0.984f) == GroundNoiseDecision::Normalize);
+    // Untuned xLODGen + dark stock noise (0.55, ratio ~1.00, whether BSA, loose, or fallback) MUST normalize.
+    CHECK(DecideGroundNoise(true, false, 0.55f, 1.00f) == GroundNoiseDecision::Normalize);
+    // LoreRim-style tuned xLODGen + HD Terrain Noise 47057 (0.6765, ratio ~1.403) MUST keep tuned ground.
+    CHECK(DecideGroundNoise(true, false, 0.6765f, 1.403f) == GroundNoiseDecision::KeepTunedGround);
+    // Stock-like pre-brightened tiles (0.5497, ratio ~1.472) MUST keep tuned ground even if loose.
+    CHECK(DecideGroundNoise(true, false, 0.5497f, 1.472f) == GroundNoiseDecision::KeepTunedGround);
+    // Missing measurement (e.g. --swld pre-scan without LAND) preserves legacy dark-noise normalization.
+    CHECK(DecideGroundNoise(true, false, 0.669f, std::nullopt) == GroundNoiseDecision::Normalize);
 }
 
 TEST_CASE("Use the authored opaque snow tail and reject incomplete or transparent sources", "[synthetic][snow]")
@@ -4554,6 +4589,171 @@ TEST_CASE("Grass cooking uses winning cells, deterministic transforms and local 
     CHECK(cache.cells.size() == 1);
     CHECK(cache.instances.size() == 30);
     REQUIRE_THROWS(BuildDistantGrassCache({}, "Tamriel", vfs, {.thinningStride=17}, cache, stats));
+}
+
+TEST_CASE("Fallback grass follows weighted source GNAM while sparse winter files win", "[synthetic][grass][seasons]")
+{
+    Scratch scratch;
+    const auto root = scratch.path, dir = root / "grass";
+    fs::create_directories(dir);
+    fs::create_directories(root / "meshes/grass");
+    for (const char *name : {"test.nif", "snow.nif", "frost.nif"})
+        writeTestGrassNif(root / "meshes/grass" / name, false);
+    writeTestCell(dir / "Tamrielx12y0.cgid", 900);
+    auto land = std::make_shared<world::GrassLandscape>();
+    auto tile = std::make_shared<world::GrassTile>();
+    land->tiles[{12, 0}] = tile;
+    auto &q = tile->at(0);
+    q.layers[0] = 10;
+    q.layers[1] = 11;
+    land->models[1] = {"meshes\\grass\\test.nif", 40};
+    land->models[2] = {"meshes\\grass\\snow.nif", 40};
+    land->models[3] = {"meshes\\grass\\frost.nif", 80};
+    land->grasses[10] = {1};
+    land->grasses[11] = {1};
+    land->grasses[20] = {};
+    land->grasses[21] = {2};
+    world::SeasonalGrass ground{land, {{10, 20}, {11, 21}}, 111};
+    GrassCookOptions opts{.season = "win", .ground = &ground};
+    world::VirtualFileSystem vfs;
+    vfs.MountIndexedLooseRoots(std::array{root}, std::array<std::string_view, 2>{"grass", "meshes"});
+    CHECK_FALSE(SameGrassCells({}, "Tamriel", vfs, opts, "sum"));
+    GrassCookStats stats;
+    SgrsGrassCache grass;
+    const auto cook = [&] { BuildDistantGrassCache(dir, "Tamriel", vfs, opts, grass, stats); };
+    q.paint[1].assign(289, 102); // 60% of matching coverage becomes bare snow.
+    cook();
+    CHECK(stats.rawInstances == 900);
+    CHECK(grass.instances.empty());
+    CHECK(grass.meshes.empty());
+    CHECK(WinterGrassNotice(stats).contains("Seasonal ground rules"));
+    CHECK(WinterGrassNotice(stats).contains("Grass Cache Helper NG"));
+    q.paint[1].assign(289, 153);
+    cook();
+    REQUIRE(grass.meshes.size() == 1);
+    CHECK(grass.meshes.front().nifPath == land->models[2].path);
+    REQUIRE(grass.instances.size() == 300);
+    CHECK(grass.instances[1].pos[0] == 49155.f);
+    // At the quadrant corner, three surrounding snowy vertices outweigh the bare center.
+    q.paint[1][0] = 0;
+    q.paint[1][1] = q.paint[1][17] = q.paint[1][18] = 255;
+    cook();
+    REQUIRE_FALSE(grass.instances.empty());
+    CHECK(grass.instances[0].pos[0] == 49152.f);
+    q.paint[1].assign(289, 128); // A 50/50 tie is not a majority, in either layer order.
+    cook();
+    CHECK(grass.instances.size() == 300);
+    std::swap(q.layers[0], q.layers[1]);
+    cook();
+    CHECK(grass.instances.size() == 300);
+    std::swap(q.layers[0], q.layers[1]);
+    // A 30% buried overlay ties two live overlays at 10% + 20%.
+    q.layers = {0, 10, 11, 11};
+    q.paint[1].assign(289, 77);
+    q.paint[2].assign(289, 26);
+    q.paint[3].assign(289, 51);
+    cook();
+    CHECK(grass.instances.size() == 300);
+    q.paint[1].assign(289, 78);
+    cook();
+    CHECK(grass.instances.empty());
+    q.layers = {10, 11};
+    q.paint[2].clear();
+    q.paint[3].clear();
+    q.paint[1].assign(289, 153);
+    // Only the base actually grows the source grass, despite the overlay's majority.
+    land->grasses[11] = {3};
+    cook();
+    CHECK(grass.instances.empty());
+    // Unknown cliff model: retain only where some viable layer exceeds 10%.
+    land->grasses[10] = {3};
+    cook();
+    CHECK(grass.instances.size() == 300);
+    q.paint[1].assign(289, 26); // 10% rounds up to 26/255.
+    cook();
+    CHECK(grass.instances.empty());
+    q.paint[1].assign(289, 27);
+    cook();
+    CHECK(grass.instances.size() == 300);
+    land->grasses[11] = {1};
+    q.paint[1].assign(289, 255);
+    land->models[2].density = 0;
+    cook();
+    CHECK(grass.instances.empty());
+    land->models[2].density = 10; // GRAS percentage drops to one quarter of source.
+    cook();
+    CHECK(grass.instances.size() > 45);
+    CHECK(grass.instances.size() < 105);
+    const auto first = grass.instances;
+    opts.threads = 1;
+    cook();
+    REQUIRE(grass.instances.size() == first.size());
+    CHECK(std::memcmp(first.data(), grass.instances.data(), first.size() * sizeof(SgrsGrassInstance)) == 0);
+    land->models[4] = {land->models[1].path, 10}; // Same mesh, different GRAS record.
+    land->grasses[21] = {4};
+    cook();
+    REQUIRE(grass.meshes.size() == 1);
+    CHECK(grass.meshes[0].nifPath == land->models[1].path);
+    CHECK(grass.instances.size() == first.size());
+    land->models[2].density = 60;
+    land->grasses[21] = {2, 3};
+    cook();
+    REQUIRE(grass.meshes.size() == 2);
+    CHECK(grass.instances.size() == 300); // Higher density never spawns extras or thins.
+    // Four equally dense sources -> one equally dense replacement. Keep one quarter.
+    land->models[2].density = land->models[3].density = 40;
+    land->models[5] = {"meshes\\grass\\summer.nif", 40};
+    land->models[6] = {"meshes\\grass\\spring.nif", 40};
+    land->grasses[11] = {1, 3, 5, 6};
+    land->grasses[21] = {2};
+    cook();
+    REQUIRE(grass.meshes.size() == 1);
+    CHECK(grass.meshes[0].nifPath == land->models[2].path);
+    CHECK(grass.instances.size() == first.size());
+    // A shared mesh still participates in the weighted draw. Total stays 40/160.
+    land->models[2].density = 30;
+    land->grasses[21] = {4, 2};
+    cook();
+    REQUIRE(grass.meshes.size() == 2);
+    CHECK(grass.instances.size() == first.size());
+    const auto shared = std::ranges::count_if(grass.instances, [&](const auto& tuft) {
+        return grass.meshes.at(tuft.packed & 255).nifPath == land->models[1].path;
+    });
+    CHECK(shared > 0);
+    CHECK(shared < std::ssize(grass.instances) / 2);
+    ground.swaps.erase(11);
+    cook();
+    REQUIRE(grass.meshes.size() == 1);
+    CHECK(grass.meshes[0].nifPath == land->models[1].path);
+    CHECK(grass.instances.size() == 300);
+    ground.swaps[11] = 21;
+
+    land->grasses[11] = {1};
+    land->models[2].density = 40;
+    land->grasses[21] = {2};
+    BuildDistantGrassCache({}, "Tamriel", vfs, opts, grass, stats);
+    const auto old = root / "old", next = root / "next";
+    fs::create_directories(old);
+    fs::create_directories(next);
+    REQUIRE(SaveSgrsFile(old / "grass.sgrs", grass));
+    SaveGrassIndex(old, "Tamriel", vfs, opts, grass, stats, ProfileTimestamp() + 36'000'000'000);
+    REQUIRE(ReuseGrassCache(old, next, "Tamriel", vfs, opts, false, grass, stats));
+    CHECK(stats.seasonalGround);
+    ++ground.inputs;
+    CHECK_FALSE(ReuseGrassCache(old, next, "Tamriel", vfs, opts, false, grass, stats));
+
+    writeTestCell(dir / "Tamrielx13y0.cgid", 90);
+    writeTestCell(dir / "Tamrielx13y0.WIN.cgid", 12);
+    cook();
+    REQUIRE(grass.cells.size() == 2);
+    CHECK(grass.cells[0].instanceCount == 300);
+    CHECK(grass.cells[1].instanceCount == 4);
+    CHECK(grass.meshes.at(grass.instances.at(grass.cells[1].instanceOffset).packed & 255).nifPath == land->models[1].path);
+    std::ofstream(dir / "Tamrielx13y0.WIN.cgid", std::ios::binary).write("\0\0\0\0", 4);
+    cook();
+    CHECK(grass.cells[1].instanceCount == 0);
+    CHECK(stats.seasons.at("win") == 1);
+    CHECK(stats.seasons.at("") == 1);
 }
 
 TEST_CASE("Seasonal grass shares only identical cell selections and can detach for different UVs", "[synthetic][grass][seasons]")

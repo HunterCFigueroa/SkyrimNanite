@@ -666,6 +666,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     SwldWorldData world;
     world::TerrainHeightfield terrain;
     world::LandSurface surface;
+    world::GroundAlbedoSample groundSample;
+    world::SeasonalGrass seasonalGrass;
     std::vector<std::string> terrainSources;
     world::VirtualFileSystem fallback;
     if (virtualTerrain && !extra.empty() && extra != data)
@@ -689,7 +691,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     };
     std::unique_ptr<Side<Scanned>> scanning;
     const world::ScanOutputs outputs{cityBuildings ? &plans : nullptr, terrainShadows ? &terrain : nullptr, &parents,
-                                     questTree ? &quest : nullptr, &emittance, (landSurface || virtualTerrain) ? &surface : nullptr};
+                                     questTree ? &quest : nullptr, &emittance,
+                                     (landSurface || virtualTerrain) ? &surface : nullptr,
+                                     onlyDarkNoise ? &groundSample : nullptr, &seasonalGrass};
     if (profileMode)
     {
         progress("Reading enabled mods and archives");
@@ -794,9 +798,11 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         {
             auto wantedParts = outputs;
             if (!cityBuildings) wantedParts.cityBuildings = nullptr;
+            if (seasonal) wantedParts.groundSample = nullptr;
             if (!seasonal) shared.parts.Done(Milestones::Placements);
             // The last one alone may use the scan up. Several can work on it at the same time.
             world = shared.scan->Finish(wantedParts, rules, shared.scanned + 1 == shared.scans);
+            if (seasonalGrass.Active() && rules->season == grassOpts.season) grassOpts.ground = &seasonalGrass;
             if (++shared.scanned == shared.scans) shared.scan.reset();
             timer.Mark("placements");
             if (virtualTerrain)
@@ -1026,8 +1032,112 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 }
                 // Notice when a tool adds its ground later.
                 if (own) sourcePaths.push_back(std::format("textures\\terrain\\{0}\\{0}.4.0.0.dds", world.worldspaceEditorId));
-                if (own) side << "Distant ground is the game's own and stays as it is\n";
-                else if (!onlyDarkNoise || brightness < kGroundNoiseDark)
+                std::optional<float> tileRatio;
+                size_t measuredBlocks = 0;
+                if (onlyDarkNoise && !own && brightness < kGroundNoiseDark && !groundSample.blocks.empty())
+                {
+                    struct Candidate {
+                        const world::GroundAlbedoSample::Block* block;
+                        std::string tilePath;
+                    };
+                    std::vector<Candidate> candidates;
+                    std::vector<std::string> samplePaths;
+                    std::unordered_set<std::string> seenPaths;
+                    auto addPath = [&](const std::string& p) {
+                        if (seenPaths.insert(p).second) samplePaths.push_back(p);
+                    };
+                    for (const auto& block : groundSample.blocks)
+                    {
+                        if (candidates.size() >= 16) break;
+                        const auto tile = std::format("textures\\terrain\\{0}\\{0}.4.{1}.{2}.dds",
+                                                      world.worldspaceEditorId, block.bx, block.by);
+                        const auto origin = meshes.Origin(tile);
+                        if (origin.empty() || PaintedByGame(origin)) continue;
+                        candidates.push_back({&block, tile});
+                        addPath(tile);
+                        for (const auto& layer : block.layers)
+                            if (layer.diffuseIndex < groundSample.diffusePaths.size())
+                                addPath(groundSample.diffusePaths[layer.diffuseIndex]);
+                    }
+                    if (!candidates.empty())
+                    {
+                        AtlasOptions sampleOpts;
+                        sampleOpts.sliceSize = 64;
+                        sampleOpts.maxSlices = 256;
+                        sampleOpts.threads = opts.threads;
+                        const auto sampleAtlas = BakeDistantTextureAtlas(meshes, samplePaths, sampleOpts, &fallback);
+                        const size_t sampleStride =
+                            sampleAtlas.paths.empty() ? 0 : sampleAtlas.pixels.size() / sampleAtlas.paths.size();
+                        auto sliceAvgRgb = [&](const std::string& p, std::array<float, 3>& rgb) -> bool {
+                            const auto s = sampleAtlas.FindSlice(p);
+                            if (!s || sampleStride < 64u * 64u * 4u) return false;
+                            const auto px = std::span(sampleAtlas.pixels).subspan(s * sampleStride, 64u * 64u * 4u);
+                            double sr = 0, sg = 0, sb = 0;
+                            for (size_t i = 0; i < 64u * 64u; ++i)
+                            {
+                                sr += px[i * 4];
+                                sg += px[i * 4 + 1];
+                                sb += px[i * 4 + 2];
+                            }
+                            const double inv = 1.0 / (255.0 * 64.0 * 64.0);
+                            rgb = {float(sr * inv), float(sg * inv), float(sb * inv)};
+                            return true;
+                        };
+                        auto luma = [](const std::array<float, 3>& c) {
+                            return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+                        };
+                        std::vector<GroundBlockLuminance> blockLumas;
+                        blockLumas.reserve(candidates.size());
+                        std::unordered_set<std::string> trackedDiffuse;
+                        size_t trackedTiles = 0;
+                        for (const auto& cand : candidates)
+                        {
+                            std::array<float, 3> tileRgb{};
+                            if (!sliceAvgRgb(cand.tilePath, tileRgb)) continue;
+                            std::array<float, 3> nearSum{};
+                            float resolvedWeight = 0.f;
+                            const float totalWeight = float(cand.block->cells);
+                            if (cand.block->layers.empty() || totalWeight <= 0.f) continue;
+                            std::vector<const std::string*> blockDiffuses;
+                            for (const auto& layer : cand.block->layers)
+                            {
+                                std::array<float, 3> diffRgb{};
+                                if (layer.diffuseIndex >= groundSample.diffusePaths.size() ||
+                                    !sliceAvgRgb(groundSample.diffusePaths[layer.diffuseIndex], diffRgb))
+                                    continue;
+                                resolvedWeight += layer.weight;
+                                nearSum[0] += layer.r * diffRgb[0];
+                                nearSum[1] += layer.g * diffRgb[1];
+                                nearSum[2] += layer.b * diffRgb[2];
+                                blockDiffuses.push_back(&groundSample.diffusePaths[layer.diffuseIndex]);
+                            }
+                            if (resolvedWeight < 0.95f * totalWeight) continue;
+                            const float invWeight = 1.f / resolvedWeight;
+                            const std::array<float, 3> nearRgb{nearSum[0] * invWeight, nearSum[1] * invWeight,
+                                                               nearSum[2] * invWeight};
+                            blockLumas.push_back({luma(tileRgb), luma(nearRgb)});
+                            if (trackedTiles < 8)
+                            {
+                                sourcePaths.push_back(cand.tilePath);
+                                ++trackedTiles;
+                            }
+                            for (const auto* dp : blockDiffuses)
+                                if (trackedDiffuse.insert(*dp).second) sourcePaths.push_back(*dp);
+                        }
+                        tileRatio = MedianGroundTileRatio(blockLumas, &measuredBlocks);
+                        if (tileRatio)
+                            side << std::format("Distant ground tiles are {:.2f}x near landscape ({} blocks)\n",
+                                                *tileRatio, measuredBlocks);
+                    }
+                }
+                if (onlyDarkNoise && !own && brightness < kGroundNoiseDark && !tileRatio)
+                    side << "Could not measure distant-to-near ground brightness; falling back to dark-noise rule\n";
+                const auto decision = DecideGroundNoise(onlyDarkNoise, own, brightness, tileRatio);
+                if (decision == GroundNoiseDecision::KeepGameGround)
+                    side << "Distant ground is the game's own and stays as it is\n";
+                else if (decision == GroundNoiseDecision::KeepTunedGround)
+                    side << "Distant ground tiles already match this ground noise and stay as they are\n";
+                else if (decision == GroundNoiseDecision::Normalize)
                 {
                     const auto dds = NormalizeGroundNoise(texels, 1024);
                     io::Writer file(out / "noise.dds");

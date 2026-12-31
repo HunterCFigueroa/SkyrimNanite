@@ -94,9 +94,17 @@ struct Startup {
     std::filesystem::path profile;      // Folder of this mod list, for a new build
     std::optional<autocook::Record> build;
     std::string status;                 // One line for the settings panel
+    std::string winterRestartNotice;     // Applies to the build, even before entering an exterior
     Environment environment;
     bool automatic{};                   // This plugin looks after the cache
     autocook::Detail chosenDetail = autocook::Detail::Auto; // Detail as written, before the card decided
+
+    std::string SeasonWarnings(std::string_view active) const {
+        // Winter's own bake warning already includes the restart instruction.
+        if (winterRestartNotice.empty() || active.contains("MainFormSwap_WIN.ini")) return std::string(active);
+        if (active.empty()) return winterRestartNotice;
+        return std::format("{}\n{}", winterRestartNotice, active);
+    }
 };
 
 // Parses a "SNAN_BG_PROGRESS <0..100> <step>" line emitted by SkyrimNaniteBuilder --background.
