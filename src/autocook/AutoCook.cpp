@@ -1,4 +1,5 @@
 #include "AutoCook.h"
+#include "core/Parallel.h"
 #include "pipeline/ProfileSources.h"
 #include "skse/Config.h"
 #include "skse/SeasonTracker.h"
@@ -23,7 +24,6 @@
 #include <cctype>
 #include <format>
 #include <fstream>
-#include <future>
 #include <mutex>
 #include <set>
 #include <unordered_set>
@@ -938,10 +938,12 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
                 return "Missing seasonal Tamriel terrain profile";
         }
     }
-    std::vector<std::future<pipeline::ProfileSources>> loading;
+    std::vector<pipeline::ProfileSources> loaded;
     if (mode == InspectionMode::Parallel) {
-        for (const auto& world : worlds)
-            loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
+        loaded.resize(worlds.size());
+        ParallelFor(worlds.size(), unsigned(worlds.size()), [&](std::size_t i) {
+            loaded[i] = pipeline::LoadProfileSources(worlds[i] / L"world.ssrc");
+        });
     }
     // The seasons share nearly all of their files with the usual world. Look each one up once.
     pipeline::ProfileSources all;
@@ -951,7 +953,7 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
             progress.Phase(std::format("LoadManifests {}/{} (at or after {})", i + 1, worlds.size(),
                                        Utf8(worlds[i].lexically_relative(build))));
         auto sources = mode == InspectionMode::SerialStartup
-            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : loading[i].get();
+            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : std::move(loaded[i]);
         if (virtualTerrain) {
             const auto& dir = worlds[i];
             const auto root = dir.parent_path() == build ? dir : dir.parent_path();
@@ -980,6 +982,7 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
     Verdict v;
     InspectionProgress progress{log};
     // Never overlap directory enumeration with manifest or live source reads under USVFS.
+    // SKSE for VR also loads plugins under the loader lock, where new threads cannot start.
     progress.Phase("InputKey");
     v.key = InputKey(game, plan);
     progress.Phase("ReadRecords");

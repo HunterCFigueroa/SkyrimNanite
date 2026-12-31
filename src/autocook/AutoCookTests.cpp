@@ -43,6 +43,70 @@ Game makeGame(const fs::path& root) {
 }
 } // namespace
 
+// SKSE for Skyrim VR loads its plugins from its own DllMain, where no new thread can start.
+TEST_CASE("A finished build is checked while Windows loads a library", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const Plan plan = MakePlan(game, {});
+    const auto folder = temp.path / "cache/Profile-1";
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    for (int i = 0; i < 2000; ++i) { // enough to be split up
+        const auto name = std::format("{:04}.nif", i);
+        write(game.data / "meshes" / name, "mesh");
+        sources.assets.push_back(pipeline::IdentifyProfileFile("meshes\\" + name, game.data / "meshes" / name));
+    }
+    for (const auto* id : {"0000003C", "02000800", "04000BB5"}) {
+        const auto world = folder / "build-1" / id;
+        write(world / "world.swld", "placements");
+        write(world / "world.sman", "geometry");
+        pipeline::SaveProfileSources(world / "world.ssrc", sources);
+    }
+    Record record;
+    record.build = "build-1";
+    record.key = InputKey(game, plan);
+    SaveRecord(folder, record);
+
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto lock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*)>(GetProcAddress(ntdll, "LdrLockLoaderLock"));
+    const auto unlock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG_PTR)>(GetProcAddress(ntdll, "LdrUnlockLoaderLock"));
+    REQUIRE(lock);
+    REQUIRE(unlock);
+    // A bounded escape keeps a blocking regression from hanging the suite.
+    const auto running = CreateEventW(nullptr, TRUE, FALSE, nullptr), done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::jthread watchdog([&] {
+        SetEvent(running);
+        if (WaitForSingleObject(done, 20000) == WAIT_OBJECT_0) return;
+        constexpr char text[] = "The check waits for a thread that cannot start\n";
+        DWORD written{};
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, sizeof(text) - 1, &written, nullptr);
+        TerminateProcess(GetCurrentProcess(), 3);
+    });
+    WaitForSingleObject(running, INFINITE);
+    std::string reasons[2];
+    bool current[2]{};
+    ULONG_PTR cookie{};
+    const auto locked = lock(0, nullptr, &cookie);
+    for (int changed = 0; changed < 2; ++changed) {
+        if (changed) write(game.data / "meshes/1500.nif", "another mesh");
+        const auto v = Inspect(game, plan, folder);
+        current[changed] = v.Current();
+        reasons[changed] = v.reason;
+    }
+    if (locked >= 0) unlock(0, cookie);
+    SetEvent(done);
+    watchdog.join();
+    CloseHandle(running);
+    CloseHandle(done);
+    REQUIRE(locked >= 0);
+    INFO(reasons[0]);
+    CHECK(current[0]);
+    CHECK_FALSE(current[1]);
+    CHECK(reasons[1].contains("1500.nif"));
+}
+
 TEST_CASE("A GOG cache never borrows the Steam load order or preferences", "[synthetic][autocook][runtime]") {
     Folder temp;
     const auto local = temp.path / "local", saves = temp.path / "My Games";
