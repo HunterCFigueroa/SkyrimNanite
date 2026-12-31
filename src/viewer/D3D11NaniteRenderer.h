@@ -811,6 +811,9 @@ namespace snan::viewer
         bool wideDetail = false;
         bool predictiveStreaming = false;
         bool distantSunShadows = false;
+        // Track A M1 (opt-in default-OFF): Cluster-DAG texel/error-driven shadow LOD cut for DistantSun.
+        bool naniteShadowLod = false;
+        float naniteShadowErrorTexels = 1.0f;
         // Above zero: keep drawing objects beyond this distance, also where the game has its own copy. The
         // game shades that copy only inside its own shadow range, so it would stay sunlit until then.
         float nativeShadowRange = 0.0f;
@@ -881,6 +884,9 @@ namespace snan::viewer
         std::span<const std::uint32_t> cellVisibleBitmask{};
         // Reverse cell ownership for these pieces only. Live and parent masks still win.
         std::span<const ObjectPlacement> objectHandoff{};
+        // Scoped active-cell static-opaque whitelist FormIDs whose excluded-cell cooked instances
+        // are flipped visible via the same XOR plane (zero shader changes; default empty).
+        std::span<const std::uint32_t> activeCellWhitelistForms{};
         std::span<const ObjectPlacement> objectDissolve{}; // blended over the game's finished copy at the weight below
         float dissolveWeight = 1.0f;
         // Optional loaded-cell exclusions for grass when the object handoff moves inward.
@@ -1048,6 +1054,12 @@ namespace snan::viewer
         [[nodiscard]] std::uint64_t SceneGeneration() const noexcept { return m_sceneGeneration; }
         [[nodiscard]] std::span<const ObjectPlacement> ObjectPlacements(std::uint32_t cell) const;
         [[nodiscard]] PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const;
+        [[nodiscard]] CookedPlacementQuery QueryCookedPlacement(
+            std::uint32_t formId, std::uint32_t baseFormId,
+            const std::array<float, 3>& pos, const std::array<float, 3>& rot, float scale) const noexcept;
+        [[nodiscard]] std::uint32_t ActiveXorInstanceCount() const noexcept {
+            return static_cast<std::uint32_t>(m_activeXorInstances.size());
+        }
         // Diffuse Texture2DArray (slice 0 = white). nullptr binds the internal 1x1 white single-slice fallback.
         void SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
         [[nodiscard]] bool LandSurfaceReady() const noexcept { return bool(m_land); }
@@ -1101,6 +1113,14 @@ namespace snan::viewer
         // Synchronous diagnostic only. Zero if inactive, UINT32_MAX for
         // overflow or unavailable counters. Never block the game on this.
         [[nodiscard]] std::uint32_t ReadbackDistantSunChunks() const;
+        [[nodiscard]] DistantSun::Timings ReadbackDistantSunTimings(bool blocking = false);
+        // Process-local content-hashed DXBC cache helper shared by DistantSun & ShadowCascadeBatcher (thread-safe).
+        static bool CompileCachedShaderFile(const std::filesystem::path& shaderDir, const wchar_t* file,
+                                            const char* entry, const char* target, const D3D_SHADER_MACRO* macros,
+                                            std::vector<std::uint8_t>& outBytecode, std::string* outError = nullptr);
+        static bool PrecompileSunDagBlobs(const std::filesystem::path& shaderDir, std::string* outError = nullptr);
+        bool PrewarmSunDagShaders(std::string* outError = nullptr);
+        [[nodiscard]] const std::string& LastSunDagError() const noexcept { return m_sunDagLastError; }
         void SetSnowColor(std::uint32_t rgba) {
             // Bits 8..31 hold RGB. Bit 2 distinguishes a valid black source from no source.
             m_snowColor = (rgba >> 24) == 255u ? (rgba << 8) | 4u : 0u;
@@ -1874,8 +1894,18 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csSunCount, m_csSunCull, m_csSunArgs;
         ComPtr<ID3D11VertexShader> m_vsSun;
         ComPtr<ID3D11PixelShader> m_psSun, m_psSunRange;
+        // Track A M1: lazily compiled DistantSun Cluster-DAG shaders (never compiled when NaniteShadowLod=false).
+        ComPtr<ID3D11ComputeShader> m_csSunDagInstCull, m_csSunDagBuildArgs, m_csSunDagGroupCull;
+        ComPtr<ID3D11ComputeShader> m_csSunDagPrefixArgs, m_csSunDagCoarseFallback, m_csSunDagFinalizeRetry, m_csSunDagEmitIndices;
+        ComPtr<ID3D11VertexShader> m_vsSunDagDepth, m_vsSunDagAlpha;
+        ComPtr<ID3D11PixelShader> m_psSunDagAlpha;
+        bool m_sunDagShadersCompiled = false;
+        bool m_sunDagShadersFailed = false;
+        std::string m_sunDagLastError;
+        bool EnsureSunDagShaders(std::string* outError = nullptr);
         bool PrepareDistantSun(const ExternalRenderParams* view);
         void DrawDistantSun();
+        void DrawDistantSunDag();
         ComPtr<ID3D11PixelShader> m_psNativeSun, m_psCoarseGround;
         ComPtr<ID3D11BlendState> m_bsMinRed;
         ComPtr<ID3D11Buffer> m_nativeSunCb;
@@ -2128,12 +2158,33 @@ namespace snan::viewer
             std::uint32_t form, instance, cell, condition;
             auto operator<=>(const FormInstance&) const = default;
         };
+        struct InstanceCookedMeta {
+            static constexpr std::uint8_t kHasSnow = 1u << 0;
+            static constexpr std::uint8_t kAnimated = 1u << 1;
+            static constexpr std::uint8_t kQuestTree = 1u << 2;
+            static constexpr std::uint8_t kObjectPlacement = 1u << 3;
+            std::uint32_t baseFormId{};
+            std::uint32_t materialFlagsOr{};
+            std::uint32_t worldFlags{};
+            std::array<float, 3> pos{};
+            std::array<float, 3> rot{};
+            float scale{1.0f};
+            std::uint8_t flags{};
+        };
         std::vector<FormInstance> m_formInstances; // sorted by (formId, instanceIndex)
+        std::vector<InstanceCookedMeta> m_instanceCookedMeta; // indexed by instanceIndex
         std::vector<PersistentRefCandidate> m_persistentRefs;
         std::uint64_t m_sceneGeneration = 0;
         std::vector<ObjectPlacement> m_objectPlacements;
         std::vector<ObjectPlacement> m_objectHandoff, m_objectDissolve;
-        void UpdateObjectHandoff(std::span<const ObjectPlacement> objects, std::span<const ObjectPlacement> dissolve);
+        std::vector<std::uint32_t> m_activeXorInstances;
+        std::vector<std::uint32_t> m_scratchXorInstances;
+        std::vector<std::uint32_t> m_scratchWhitelistAll;
+        std::vector<std::uint32_t> m_scratchWhitelistVisible;
+        std::vector<ObjectPlacement> m_scratchDissolve;
+        bool m_hadWhitelistForms{false};
+        void UpdateObjectHandoff(std::span<const ObjectPlacement> objects, std::span<const ObjectPlacement> dissolve,
+                                 std::span<const std::uint32_t> whitelistForms = {});
         std::vector<std::uint32_t> m_hiddenInstances;
         std::vector<std::uint32_t> m_scratchHiddenInstances;
         std::vector<std::uint32_t> m_scratchHiddenFormInstances;

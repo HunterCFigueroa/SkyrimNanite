@@ -5,6 +5,8 @@
 #include <random>
 #include "viewer/ThinGrass.h"
 #include "ActiveCellMask.h"
+#include "ActiveCellWhitelist.h"
+#include "ActiveCellWhitelistCensus.h"
 #include "ActiveCellPass.h"
 #include "ActiveCellPair.h"
 #include "ActiveCellProbe.h"
@@ -3946,6 +3948,11 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
     CHECK(shipped->materialStreamBudgetMBPerFrame == 4u);
     CHECK_FALSE(shipped->gpuBvhCull);
     CHECK_FALSE(shipped->compactStreamingPool);
+    CHECK_FALSE(shipped->naniteShadowLod);
+    CHECK(shipped->naniteShadowErrorTexels == 1.0f);
+    CHECK_FALSE(shipped->naniteShadowSwRaster);
+    CHECK_FALSE(shipped->naniteVsmPageCache);
+    CHECK_FALSE(shipped->multiViewCull);
     CHECK(read("SoftwareRasterMasked=false").softwareRasterMasked == false);
     CHECK(read("SoftwareRasterMasked=true").softwareRasterMasked == true);
     CHECK(read("UnifiedVisBuffer=false").unifiedVisBuffer == false);
@@ -3958,6 +3965,14 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
     CHECK(read("GpuBvhCull=true").gpuBvhCull == true);
     CHECK(read("CompactStreamingPool=false").compactStreamingPool == false);
     CHECK(read("CompactStreamingPool=true").compactStreamingPool == true);
+    CHECK(read("NaniteShadowLod=false").naniteShadowLod == false);
+    CHECK(read("NaniteShadowLod=true\nNaniteShadowErrorTexels=2.5").naniteShadowLod == true);
+    CHECK(read("NaniteShadowLod=true\nNaniteShadowErrorTexels=2.5").naniteShadowErrorTexels == 2.5f);
+    CHECK(read("NaniteShadowErrorTexels=0.05").naniteShadowErrorTexels == 0.25f);
+    CHECK(read("NaniteShadowErrorTexels=99.0").naniteShadowErrorTexels == 8.0f);
+    CHECK(read("NaniteShadowSwRaster=true").naniteShadowSwRaster == true);
+    CHECK(read("NaniteVsmPageCache=true").naniteVsmPageCache == true);
+    CHECK(read("MultiViewCull=true").multiViewCull == true);
     {
         const auto baseHash = read("").BenchmarkPreset();
         const auto offHash = read("UnifiedVisBuffer=false").BenchmarkPreset();
@@ -3971,6 +3986,13 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         const auto swBaseHash = read("SoftwareRaster=true").BenchmarkPreset();
         const auto swMaskedOffHash = read("SoftwareRaster=true\nSoftwareRasterMasked=false").BenchmarkPreset();
         const auto swMaskedOnHash = read("SoftwareRaster=true\nSoftwareRasterMasked=true").BenchmarkPreset();
+        const auto shLodOffHash = read("NaniteShadowLod=false\nNaniteShadowSwRaster=false\nNaniteVsmPageCache=false\nMultiViewCull=false").BenchmarkPreset();
+        const auto shLodOnHash = read("NaniteShadowLod=true").BenchmarkPreset();
+        const auto shLodErrHash = read("NaniteShadowLod=true\nNaniteShadowErrorTexels=2.5").BenchmarkPreset();
+        const auto shSwOnHash = read("NaniteShadowSwRaster=true").BenchmarkPreset();
+        const auto shSwErrHash = read("NaniteShadowSwRaster=true\nNaniteShadowErrorTexels=2.5").BenchmarkPreset();
+        const auto shVsmOnHash = read("NaniteVsmPageCache=true").BenchmarkPreset();
+        const auto shMvReservedHash = read("MultiViewCull=true").BenchmarkPreset();
         CHECK(offHash == baseHash);
         CHECK(onHash != baseHash);
         CHECK(smOffHash == baseHash);
@@ -3982,6 +4004,15 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         CHECK(bvhOnHash != cspOnHash);
         CHECK(swMaskedOffHash == swBaseHash);
         CHECK(swMaskedOnHash != swBaseHash);
+        CHECK(shLodOffHash == baseHash);
+        CHECK(shLodOnHash != baseHash);
+        CHECK(shLodErrHash != shLodOnHash);
+        CHECK(shSwOnHash != baseHash);
+        CHECK(shSwErrHash != shSwOnHash);
+        CHECK(shVsmOnHash != baseHash);
+        CHECK(shSwOnHash != shVsmOnHash);
+        // Reserved M3 flag is still a no-op in M2 and must not perturb BenchmarkPreset yet.
+        CHECK(shMvReservedHash == baseHash);
     }
     for (const auto& cfg : {read(""), read("NativeGrassLimit=aUtO ; live"), read("NativeGrassLimit=0", "AUTO"),
                             read("NativeGrassLimit=14500", "auto")}) {
@@ -4343,9 +4374,31 @@ TEST_CASE("SkyrimNanite_Custom.ini wins over the shipped INI, and the panel's ch
     REQUIRE(Config::Save(own, back));
     CHECK(load().grassBrightness == 1.4f);
 
+    // Only explicit panel choices override the shipped experimental defaults.
+    const std::vector<Config::Change> experimental{
+        {"SkyrimNanite", "ActiveCellWhitelist", "true"}, {"SkyrimNanite", "NaniteShadowLod", "true"},
+        {"SkyrimNanite", "EnableShadowCascadeBatching", "true"}, {"SkyrimNanite", "NaniteVsmPageCache", "true"},
+        {"SkyrimNanite", "NaniteShadowSwRaster", "true"}};
+    for (const auto& choice : experimental) CHECK(text(own).find(choice.key) == std::string::npos);
+    REQUIRE(Config::Save(own, experimental));
+    config = load();
+    CHECK(config.activeCellWhitelist);
+    CHECK_FALSE(config.activeCellWhitelistCensus);
+    CHECK(config.naniteShadowLod);
+    CHECK(config.enableShadowCascadeBatching);
+    CHECK(config.naniteVsmPageCache);
+    CHECK(config.naniteShadowSwRaster);
+    CHECK(text(ini) == text(shipped));
+    CHECK(text(custom) == mine);
+
     // Undo my changes goes back to the user's file, not past it.
     REQUIRE(Config::Save(own, {}, true));
     config = load();
+    CHECK_FALSE(config.activeCellWhitelist);
+    CHECK_FALSE(config.naniteShadowLod);
+    CHECK_FALSE(config.enableShadowCascadeBatching);
+    CHECK_FALSE(config.naniteVsmPageCache);
+    CHECK_FALSE(config.naniteShadowSwRaster);
     CHECK(config.grassBrightness == 1.4f);
     CHECK_FALSE(config.groundShadows);
     CHECK(text(custom) == mine);
@@ -8046,4 +8099,202 @@ TEST_CASE("WorldMap INI auto resolution and MakeRenderParams isolation", "[world
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("ActiveCellWhitelistCensus classifies static exterior categories and defaults off", "[active-cell][whitelist-census]") {
+    using Cat = snan::skse::whitelist_census::StaticCategory;
+    using snan::skse::whitelist_census::ClassifyStaticCategory;
+    using snan::skse::whitelist_census::IsPrimaryTarget;
+
+    CHECK(ClassifyStaticCategory("meshes\\landscape\\mountains\\mountainpeak01.nif") == Cat::Mountain);
+    CHECK(ClassifyStaticCategory("Landscape/Mountains/MountainCliff02.nif") == Cat::Mountain);
+    CHECK(ClassifyStaticCategory("dlc02\\landscape\\mountains\\dlc2mountainridge01.nif") == Cat::Mountain);
+    CHECK(ClassifyStaticCategory("meshes\\landscape\\rocks\\rockl01.nif") == Cat::RockCliff);
+    CHECK(ClassifyStaticCategory("landscape\\cliffs\\cliffpile03.nif") == Cat::RockCliff);
+    CHECK(ClassifyStaticCategory("dlc01\\landscape\\glaciers\\glacierwall01.nif") == Cat::RockCliff);
+    CHECK(ClassifyStaticCategory("meshes\\architecture\\whiterun\\wrwall01.nif") == Cat::Architecture);
+    CHECK(ClassifyStaticCategory("DLC01/Architecture/Castle/CasWall01.nif") == Cat::Architecture);
+    CHECK(ClassifyStaticCategory("meshes\\dungeons\\nordic\\exterior\\norruins01.nif") == Cat::DungeonExt);
+
+    // Strictly excluded non-static/foliage/LOD/animated/clutter paths
+    CHECK(ClassifyStaticCategory("meshes\\landscape\\trees\\treepineforest01.nif") == Cat::Other);
+    CHECK(ClassifyStaticCategory("meshes\\landscape\\plants\\mountainflower01.nif") == Cat::Other);
+    CHECK(ClassifyStaticCategory("meshes\\landscape\\rocks\\rockl01_lod_0.nif") == Cat::Other);
+    CHECK(ClassifyStaticCategory("meshes\\architecture\\whiterun\\wrwindmill_anim.nif") == Cat::Other);
+    CHECK(ClassifyStaticCategory("meshes\\clutter\\barrels\\barrel01.nif") == Cat::Other);
+
+    CHECK(IsPrimaryTarget(Cat::Mountain));
+    CHECK(IsPrimaryTarget(Cat::RockCliff));
+    CHECK(IsPrimaryTarget(Cat::Architecture));
+    CHECK_FALSE(IsPrimaryTarget(Cat::DungeonExt));
+    CHECK_FALSE(IsPrimaryTarget(Cat::Other));
+
+    Config cfg;
+    CHECK_FALSE(cfg.activeCellWhitelistCensus);
+}
+
+TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity, and default-OFF INI", "[active-cell][whitelist]") {
+    using namespace snan::skse::whitelist;
+    using S = snan::viewer::CookedMatchStatus;
+
+    // Scope 1: primary static-opaque exterior meshes only; excludes foliage, water, decals, glass, LOD, animated
+    CHECK(ModelEligibleForScope("meshes\\landscape\\rocks\\rockl02.nif", 1u));
+    CHECK(ModelEligibleForScope("meshes\\landscape\\mountains\\mountainpeak01.nif", 1u));
+    CHECK(ModelEligibleForScope("meshes\\architecture\\whiterun\\wrfarmfence\\wrfencebaseend01.nif", 1u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\dungeons\\dwemer\\exteriors\\dweexttower01.nif", 1u));
+    CHECK(ModelEligibleForScope("meshes\\dungeons\\dwemer\\exteriors\\dweexttower01.nif", 2u));
+
+    // Excluded across ALL scopes
+    CHECK_FALSE(ModelEligibleForScope("meshes\\landscape\\trees\\treepineforest01.nif", 2u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\architecture\\whiterun\\wrwindowglow01.nif", 2u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\landscape\\water\\waterfall01.nif", 2u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\architecture\\whiterun\\wrwindmill_anim.nif", 2u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\landscape\\rocks\\rockl01_lod_0.nif", 2u));
+    CHECK_FALSE(ModelEligibleForScope("meshes\\clutter\\banners\\bannerwhiterun01.nif", 2u));
+
+    // Shape flags: fail-closed on every unsupported feature
+    ShapeEligibilityFlags clean{};
+    clean.rigid = true;
+    CHECK(ShapeEligible(clean, false));
+    CHECK(ShapeEligible(clean, true));
+
+    ShapeEligibilityFlags env = clean;
+    env.envMap = true;
+    CHECK_FALSE(ShapeEligible(env, false));
+    CHECK(ShapeEligible(env, true));
+
+    ShapeEligibilityFlags snow = clean;
+    snow.projectedSnow = true;
+    CHECK_FALSE(ShapeEligible(snow, false));
+    CHECK(ShapeEligible(snow, true));
+
+    for (auto fail : {&ShapeEligibilityFlags::skinned, &ShapeEligibilityFlags::alphaBlend,
+                      &ShapeEligibilityFlags::alphaTest, &ShapeEligibilityFlags::decal,
+                      &ShapeEligibilityFlags::twoSided, &ShapeEligibilityFlags::nonLightingOrLod,
+                      &ShapeEligibilityFlags::parallax, &ShapeEligibilityFlags::truePbr,
+                      &ShapeEligibilityFlags::vertexAlpha, &ShapeEligibilityFlags::glowOrActiveEmit}) {
+        ShapeEligibilityFlags bad = clean;
+        bad.*fail = true;
+        CHECK_FALSE(ShapeEligible(bad, false));
+        CHECK_FALSE(ShapeEligible(bad, true));
+    }
+    ShapeEligibilityFlags nonRigid = clean;
+    nonRigid.rigid = false;
+    CHECK_FALSE(ShapeEligible(nonRigid, true));
+
+    // Cooked parity: requires Matched + instanceCount > 0 + zero disallowed material flags
+    snan::viewer::CookedPlacementQuery q{};
+    q.status = S::Matched;
+    q.instanceCount = 1u;
+    q.materialFlagsOr = 0u;
+    constexpr std::uint32_t kBadMat = 0x1u | 0x2u;
+    CHECK(CookedPlacementEligible(q, kBadMat));
+    q.materialFlagsOr = 0x2u;
+    CHECK_FALSE(CookedPlacementEligible(q, kBadMat));
+    q.materialFlagsOr = 0u;
+    q.status = S::BaseMismatch;
+    CHECK_FALSE(CookedPlacementEligible(q, kBadMat));
+    q.status = S::TransformMismatch;
+    CHECK_FALSE(CookedPlacementEligible(q, kBadMat));
+
+    // Default-OFF INI & BenchmarkPreset parity
+    Config def;
+    CHECK_FALSE(def.activeCellWhitelist);
+    CHECK(def.activeCellWhitelistScope == 1u);
+    CHECK(def.activeCellWhitelistAllowEnvMap);
+    CHECK(def.activeCellWhitelistMinRing == 1u);
+    const auto baseHash = def.BenchmarkPreset();
+
+    Config on = def;
+    on.activeCellWhitelist = true;
+    CHECK(on.BenchmarkPreset() != baseHash);
+    Config onScope2 = on;
+    onScope2.activeCellWhitelistScope = 2u;
+    CHECK(onScope2.BenchmarkPreset() != on.BenchmarkPreset());
+    Config onRing0 = on;
+    onRing0.activeCellWhitelistMinRing = 0u;
+    CHECK(onRing0.BenchmarkPreset() != on.BenchmarkPreset());
+
+    // Passive reference benchmark forces ActiveCellWhitelist and ActiveCellWhitelistCensus off
+    on.activeCellWhitelistCensus = true;
+    on.LockBenchmarkMode(true);
+    CHECK_FALSE(on.activeCellWhitelist);
+    CHECK_FALSE(on.activeCellWhitelistCensus);
+    CHECK(on.BenchmarkPreset() == baseHash);
+}
+
+TEST_CASE("NaniteRuntimeBackend M1 async shadow DAG build publishes flat immediately and preserves mid-flight evictions",
+          "[shadow-dag-async]") {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+    const auto viewerDir = std::filesystem::path(PROJECT_ROOT) / "src/viewer";
+    NaniteRuntimeBackend backend(viewerDir);
+    Config cfg{};
+    backend.OnDeviceReady(dev.Get(), ctx.Get(), cfg);
+    REQUIRE(backend.IsShadowBatcherReady() == false);
+
+    // Build a moderate tessellated sphere mesh (> 128 tris -> exercises BuildSnanAsset on the background worker).
+    snan::ShadowMeshData sphere{};
+    constexpr int segU = 24, segV = 16;
+    constexpr float kPi = 3.14159265358979323846f;
+    for (int v = 0; v <= segV; ++v) {
+        const float phi = kPi * static_cast<float>(v) / static_cast<float>(segV);
+        for (int u = 0; u <= segU; ++u) {
+            const float theta = 2.0f * kPi * static_cast<float>(u) / static_cast<float>(segU);
+            snan::ShadowVertex sv{};
+            sv.x = std::sin(phi) * std::cos(theta) * 50.0f;
+            sv.y = std::sin(phi) * std::sin(theta) * 50.0f;
+            sv.z = std::cos(phi) * 50.0f;
+            sv.u = static_cast<float>(u) / static_cast<float>(segU);
+            sv.v = static_cast<float>(v) / static_cast<float>(segV);
+            sphere.vertices.push_back(sv);
+        }
+    }
+    const int stride = segU + 1;
+    for (int v = 0; v < segV; ++v) {
+        for (int u = 0; u < segU; ++u) {
+            const auto a = static_cast<std::uint32_t>(v * stride + u);
+            const auto b = a + 1u;
+            const auto c = a + static_cast<std::uint32_t>(stride);
+            const auto d = c + 1u;
+            if (v > 0) { sphere.indices.push_back(a); sphere.indices.push_back(b); sphere.indices.push_back(d); }
+            if (v + 1 < segV) { sphere.indices.push_back(a); sphere.indices.push_back(d); sphere.indices.push_back(c); }
+        }
+    }
+    sphere.localSphere = {0.f, 0.f, 0.f, 50.f};
+
+    std::vector<snan::ShadowInstanceData> instances(2);
+    instances[0].meshIndex = 0u;
+    instances[0].worldSphere = {0.f, 0.f, 100.f, 50.f};
+    instances[0].worldRow2[3] = 100.f;
+    instances[0].flags = snan::kShadowFlagDoubleSided; // live-registry per-instance flag (C1)
+    instances[1].meshIndex = 0u;
+    instances[1].worldSphere = {200.f, 0.f, 100.f, 50.f};
+    instances[1].worldRow0[3] = 200.f;
+    instances[1].worldRow2[3] = 100.f;
+
+    // 1. Immediate flat publish on render thread before worker finishes.
+    backend.OnActiveShadowSceneChanged({sphere}, instances, true);
+    CHECK(backend.IsShadowBatcherReady());
+    CHECK_FALSE(backend.IsShadowDagMode());
+
+    // 2. Evict instance 0 while DAG worker is in flight; swap must preserve eviction!
+    backend.OnShadowInstanceEvicted(0u);
+    REQUIRE(backend.WaitForPendingShadowDagForTests());
+    CHECK(backend.IsShadowDagMode());
+    CHECK(backend.IsShadowInstanceHiddenForTests(0u));
+    CHECK_FALSE(backend.IsShadowInstanceHiddenForTests(1u));
+
+    // 3. Second scene rebuild with identical mesh hits the content-addressed DAG cache cleanly.
+    backend.OnActiveShadowSceneChanged({sphere}, instances, true);
+    CHECK(backend.IsShadowBatcherReady());
+    CHECK_FALSE(backend.IsShadowDagMode());
+    REQUIRE(backend.WaitForPendingShadowDagForTests());
+    CHECK(backend.IsShadowDagMode());
+
+    backend.OnActiveShadowSceneCleared();
+    CHECK_FALSE(backend.IsShadowBatcherReady());
+    backend.OnShutdown();
 }

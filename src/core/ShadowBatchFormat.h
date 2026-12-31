@@ -19,6 +19,7 @@ enum ShadowInstanceFlags : std::uint32_t {
     kShadowFlagAlphaTest   = 1u << 0u,
     kShadowFlagDoubleSided = 1u << 1u,
     kShadowFlagHidden      = 1u << 2u, // Dynamically evicted/disabled; culled on GPU without re-upload
+    kShadowFlagNonUniform  = 1u << 3u, // Non-uniform or mirrored transform (disables normal-cone cull)
 };
 
 struct ShadowVertex {
@@ -49,6 +50,17 @@ struct ShadowInstanceData {
     std::array<float, 4> worldRow2{0.f, 0.f, 1.f, 0.f};
     std::array<float, 4> worldSphere{}; // center.xyz, radius
     std::uint32_t flags{kShadowFlagNone};
+};
+
+// Cluster-DAG shadow instance (Track A M1, opt-in via NaniteShadowLod=true).
+struct ShadowDagInstanceData {
+    std::uint32_t assetIndex{};
+    std::array<float, 4> worldRow0{1.f, 0.f, 0.f, 0.f};
+    std::array<float, 4> worldRow1{0.f, 1.f, 0.f, 0.f};
+    std::array<float, 4> worldRow2{0.f, 0.f, 1.f, 0.f};
+    std::array<float, 4> worldSphere{}; // center.xyz, radius (optional; derived from asset sphere if radius <= 0)
+    float maxScale{1.f};                // <= 0 -> derived from worldRow0..2
+    std::uint32_t flags{kShadowFlagNone}; // kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided | kShadowFlagAlphaTest
 };
 
 } // namespace snan

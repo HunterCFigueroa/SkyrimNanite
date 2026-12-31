@@ -633,23 +633,37 @@ TEST_CASE("Temporary object ownership is limited to the active adaptive view", "
     SkyrimFrameSnapshot f;
     FillCamera(f, {20000, -14000, 3500}, {20000, 0, 0}, 16.0f / 9.0f);
     const std::array objects{snan::viewer::ObjectPlacement{12, 44, 7}};
+    const std::array wlForms{0x12345u, 0x6789Au};
     f.objectHandoff = objects;
+    f.activeCellWhitelistForms = wlForms;
     auto count = [&](bool reflection = false) {
         return NaniteRuntimeBackend::MakeRenderParams(f, reflection).objectHandoff.size();
     };
+    auto wlCount = [&](bool reflection = false) {
+        return NaniteRuntimeBackend::MakeRenderParams(f, reflection).activeCellWhitelistForms.size();
+    };
     f.settings.objectHandoff = false;
     CHECK(count() == 0);
+    CHECK(wlCount() == 2);
     f.settings.objectHandoff = true;
     CHECK(count() == 1);
+    CHECK(wlCount() == 2);
     CHECK(count(true) == 0);
+    CHECK(wlCount(true) == 0);
     f.isWaterReflectionPass = true;
     CHECK(count() == 0);
+    CHECK(wlCount() == 0);
     f.isWaterReflectionPass = false;
     f.fullGeometry = true;
     CHECK(count() == 0);
+    CHECK(wlCount() == 0);
     f.fullGeometry = false;
     f.settings.debugMode = 1;
     CHECK(count() == 0);
+    CHECK(wlCount() == 0);
+    f.settings.debugMode = 0;
+    f.isWorldMap = true;
+    CHECK(wlCount() == 0);
 }
 
 TEST_CASE("Shipped ENB ground shadows advance the distant sun fade on the main frame clock", "[gpu][distant-sun]") {

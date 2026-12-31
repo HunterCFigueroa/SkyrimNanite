@@ -8,6 +8,7 @@
 #include "viewer/SurfaceLighting.h"
 #include "pipeline/StaticLightCache.h"
 #include "viewer/StandaloneD3D11.h"
+#include "viewer/ShadowCascadeBatcher.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "ReferenceGeometry.h"
 #include "ActiveCellReplay.h"
@@ -24,6 +25,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 using namespace snan;
@@ -55,6 +57,8 @@ struct Options {
     float snowStrength{1.f}, canopyFadeDistance{};
     bool shadowOverlap{}, staticLights{}, surfaceMasks{}, compactWorkBuffers{}, doubleTriangleCapacity{};
     bool softwareRaster{}, forceSm5{}, swMasked{}, gpuBvh{}, compactPool{}, unifiedVis{}, streamedMaterials{}, dumpPng{};
+    bool shadowBench{}, naniteShadowLod{}, naniteShadowSwRaster{}, naniteVsmPageCache{};
+    float shadowErrorTexels{1.f}, swShadowMaxPx{12.f};
     UINT matPoolMB{256}, matBudgetMB{4};
     bool warp{};
     bool terrain{}, nativeDetail{}, wideDetail{}, predictiveStreaming{}, distantSunShadows{}, groundShadows{}, landSurface{};
@@ -181,6 +185,24 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a == L"--unified-vis") o.unifiedVis = true;
         else if (a == L"--streamed-materials") o.streamedMaterials = true;
         else if (a == L"--dump-png") o.dumpPng = true;
+        else if (a == L"--shadow-bench") o.shadowBench = true;
+        else if (a == L"--nanite-shadow-lod") o.naniteShadowLod = true;
+        else if (a == L"--nanite-shadow-sw-raster") o.naniteShadowSwRaster = true;
+        else if (a == L"--nanite-vsm-page-cache") o.naniteVsmPageCache = true;
+        else if (a == L"--sw-shadow-max-px") {
+            const auto text = value();
+            std::size_t n{};
+            o.swShadowMaxPx = std::stof(text, &n);
+            if (n != text.size() || !std::isfinite(o.swShadowMaxPx) || o.swShadowMaxPx < 4.f || o.swShadowMaxPx > 64.f)
+                throw std::runtime_error("--sw-shadow-max-px must be in [4.0, 64.0]");
+        }
+        else if (a == L"--shadow-error-texels") {
+            const auto text = value();
+            std::size_t n{};
+            o.shadowErrorTexels = std::stof(text, &n);
+            if (n != text.size() || !std::isfinite(o.shadowErrorTexels) || o.shadowErrorTexels < 0.25f || o.shadowErrorTexels > 8.f)
+                throw std::runtime_error("--shadow-error-texels must be in [0.25, 8.0]");
+        }
         else if (a == L"--mat-pool-mb" || a == L"--mat-budget-mb") {
             matLimitSet = true;
             const auto arg = value();
@@ -535,7 +557,16 @@ void CompareTurnDepth(ID3D11DeviceContext* ctx, const ReplayFrame& f, ID3D11Text
                 settled, finalCovered, missing, extra, changed);
 }
 
-UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& view, PhotoCatalog& catalog) {
+struct ShadowBenchSceneInfo {
+    std::shared_ptr<const DiskBackingStore> diskStore;
+    std::vector<SnanDiskSource> assetDiskSources;
+    std::vector<std::vector<std::uint32_t>> assetDiffuseSlices;
+    std::vector<SceneInstance> instances;
+    ComPtr<ID3D11ShaderResourceView> diffuseAtlas[2];
+};
+
+UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& view, PhotoCatalog& catalog,
+               ShadowBenchSceneInfo* benchInfo = nullptr) {
     const auto world = view.world;
     RealTamrielLoadOptions load;
     load.runtimeWorldspace = world;
@@ -660,6 +691,10 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& vi
         if (!opt.sources.directory.empty()) catalog.Add(upload, false);
         auto diffuse = upload.Upload(r.Device());
         r.SetDiffuseAtlas(diffuse[0].Get(), diffuse[1].Get());
+        if (benchInfo) {
+            benchInfo->diffuseAtlas[0] = diffuse[0];
+            benchInfo->diffuseAtlas[1] = diffuse[1];
+        }
         std::printf("Diffuse BC1 savings: %.2f MiB, remapped=%d\n", upload.BytesSaved() / 1048576.0, upload.Remapped());
     }
     r.SetMaterialDetail(opt.normals, opt.snow, opt.opaqueDetail, opt.snowStrength, opt.canopyFadeDistance);
@@ -685,6 +720,12 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& vi
         Require(r.CommitScene(&err, std::vector<UINT>((batches + 31) / 32)), err);
     } else {
         Require(UploadSceneMove(r, scene, &err), err);
+        if (benchInfo) {
+            benchInfo->diskStore = scene.diskStore;
+            benchInfo->assetDiskSources = scene.assetDiskSources;
+            benchInfo->assetDiffuseSlices = scene.assetDiffuseSlices;
+            benchInfo->instances = scene.instances;
+        }
         if (!opt.hideForms.empty()) {
             // Match the live instance mask. Leave the cache, parents and camera
             // alone so depth differences reveal which placement drew a surface.
@@ -727,6 +768,529 @@ double Median(std::vector<double> values) {
     std::sort(values.begin(), values.end());
     const auto n = values.size();
     return (values[n / 2] + values[(n - 1) / 2]) * .5;
+}
+
+void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, const fs::path& file,
+                    ReplayFrame& f, const ShadowBenchSceneInfo& benchInfo) {
+    using namespace DirectX;
+    auto* dev = r.Device();
+    Target depth(dev, f, f.depthFormat), src(dev, f, f.depthFormat, true),
+           main(dev, f, DXGI_FORMAT_R16G16B16A16_FLOAT, false, false),
+           normals(dev, f, DXGI_FORMAT_R8G8B8A8_UNORM), motion(dev, f, DXGI_FORMAT_R16G16_FLOAT);
+
+    auto p = f.params;
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.mainRTV = main.rtv.Get();
+    p.normalRTV = normals.rtv.Get();
+    p.motionRTV = motion.rtv.Get();
+    p.sceneDepthHiZ = opt.scene;
+    p.cellVisibleBitmask = f.cellMask.size() > kCellMaskWords
+        ? std::span<const std::uint32_t>(f.cellMask).first(kCellMaskWords)
+        : std::span<const std::uint32_t>(f.cellMask);
+    p.enableGrass = false;
+    p.enableDistantFx = false;
+    p.errorThresholdPx = opt.errorThresholdPx;
+    p.enableBackfaceCone = opt.backfaceCone;
+    p.distantSunShadows = true;
+    p.shadowOverlap = opt.shadowOverlap;
+    p.terrainShadows = opt.terrain;
+    p.groundShadows = false;
+    p.naniteShadowLod = opt.naniteShadowLod;
+    p.naniteShadowErrorTexels = opt.shadowErrorTexels;
+    p.mainFrameSeconds = 0.0; // disable fade delay so every sun turn refreshes immediately
+
+    // Ensure a sunlit elevation >= 15 deg so shadow benchmarks measure real daytime shadows.
+    auto normalizeSun = [](XMFLOAT3 s) {
+        const float len = std::sqrt(s.x * s.x + s.y * s.y + s.z * s.z);
+        if (!std::isfinite(len) || len < 1e-5f || s.z / len < 0.25f) {
+            s = {0.35f, 0.25f, 0.90f};
+            const float l2 = std::sqrt(s.x * s.x + s.y * s.y + s.z * s.z);
+            return XMFLOAT3{s.x / l2, s.y / l2, s.z / l2};
+        }
+        return XMFLOAT3{s.x / len, s.y / len, s.z / len};
+    };
+    const XMFLOAT3 baseSun = normalizeSun(p.sunDir);
+    if (!(p.sunColor.x > 0.f || p.sunColor.y > 0.f || p.sunColor.z > 0.f))
+        p.sunColor = {1.0f, 0.95f, 0.85f};
+    const XMFLOAT3 baseCam = p.cameraWorldPos;
+    auto rotateSunAzimuth = [](XMFLOAT3 s, float radians) {
+        const float c = std::cos(radians), sn = std::sin(radians);
+        return XMFLOAT3{s.x * c - s.y * sn, s.x * sn + s.y * c, s.z};
+    };
+    auto prepareMain = [&]() {
+        ctx->CopyResource(depth.tex.Get(), src.tex.Get());
+        constexpr float clear[4]{};
+        ctx->ClearRenderTargetView(main.rtv.Get(), clear);
+        ctx->ClearRenderTargetView(normals.rtv.Get(), clear);
+    };
+
+    const UINT warmup = std::max(opt.warmup, 12u);
+    const UINT samples = std::min(std::max(opt.frames, 20u), 120u);
+
+    std::printf("SHADOW_BENCH_BEGIN file=%s mode=%s errTex=%.2f cam=(%.1f,%.1f,%.1f) sun=(%.3f,%.3f,%.3f) warmup=%u frames=%u\n",
+                file.filename().string().c_str(), opt.naniteShadowLod ? "dag" : "legacy", opt.shadowErrorTexels,
+                baseCam.x, baseCam.y, baseCam.z, baseSun.x, baseSun.y, baseSun.z, warmup, samples);
+
+    // ---- Suite A: DistantSun (full Tamriel Nanite scene) ----
+    ComPtr<ID3D11Query> pipeQ;
+    const D3D11_QUERY_DESC pipeDesc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+    Require(SUCCEEDED(dev->CreateQuery(&pipeDesc, &pipeQ)), "Cannot create pipeline statistics query");
+    auto readPipe = [&]() {
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS st{};
+        HRESULT hr;
+        while ((hr = ctx->GetData(pipeQ.Get(), &st, sizeof(st), 0)) == S_FALSE) std::this_thread::yield();
+        Require(SUCCEEDED(hr), "Pipeline statistics unavailable");
+        return st;
+    };
+
+    auto runDistantSunScenario = [&](const char* name, bool groundAll, bool rotateSun, bool panCam) {
+        r.InvalidateExternalHistory();
+        r.InvalidateHiZHistory();
+        p.groundShadows = groundAll;
+        p.sunDir = baseSun;
+        p.cameraWorldPos = baseCam;
+
+        for (UINT i = 0; i < warmup; ++i) {
+            if (rotateSun) p.sunDir = rotateSunAzimuth(baseSun, float(i) * 0.006f);
+            prepareMain();
+            Require(r.RenderIntoExternalTargets(p), "DistantSun warmup failed");
+            (void)r.ReadbackLastFrameStats();
+            if (!opt.full) r.FlushDiskStreamingForTests();
+        }
+        (void)r.ReadbackDistantSunTimings(true);
+
+        const auto refreshesBefore = r.DistantSunRefreshes();
+        std::vector<double> frameTotal, sunTotal, sunCull, sunDraw, sunRange;
+        std::uint32_t lastChunks = 0u, lastDraws = 0u;
+        for (UINT i = 0; i < samples; ++i) {
+            if (rotateSun) p.sunDir = rotateSunAzimuth(baseSun, float(warmup + i) * 0.006f);
+            else p.sunDir = baseSun;
+            if (panCam) p.cameraWorldPos = {baseCam.x + float(i) * 160.0f, baseCam.y, baseCam.z};
+            else p.cameraWorldPos = baseCam;
+            const auto prevRef = r.DistantSunRefreshes();
+            prepareMain();
+            Require(r.RenderIntoExternalTargets(p), "DistantSun bench frame failed");
+            const auto tm = r.ReadbackLastFrameTimings();
+            if (tm.valid) frameTotal.push_back(tm.totalMs);
+            if (r.DistantSunRefreshes() > prevRef) {
+                const auto st = r.ReadbackDistantSunTimings(true);
+                if (st.valid) {
+                    sunTotal.push_back(st.totalMs);
+                    sunCull.push_back(st.cullMs);
+                    sunDraw.push_back(st.drawMs);
+                    sunRange.push_back(st.rangeMs);
+                    lastChunks = st.chunks;
+                    lastDraws = st.draws;
+                }
+            }
+        }
+        const auto refreshes = r.DistantSunRefreshes() - refreshesBefore;
+        // Measure exact pipeline delta of one DistantSun refresh (refresh frame minus cached frame).
+        std::uint64_t sunPrims = 0, sunVs = 0, sunPs = 0, sunCs = 0;
+        if (rotateSun) {
+            p.cameraWorldPos = baseCam;
+            p.sunDir = rotateSunAzimuth(baseSun, 1.25f);
+            prepareMain();
+            ctx->Begin(pipeQ.Get());
+            Require(r.RenderIntoExternalTargets(p), "DistantSun pipe refresh failed");
+            ctx->End(pipeQ.Get());
+            const auto withSun = readPipe();
+            prepareMain();
+            ctx->Begin(pipeQ.Get());
+            Require(r.RenderIntoExternalTargets(p), "DistantSun pipe cached failed");
+            ctx->End(pipeQ.Get());
+            const auto cached = readPipe();
+            sunPrims = withSun.IAPrimitives > cached.IAPrimitives ? withSun.IAPrimitives - cached.IAPrimitives : 0;
+            sunVs = withSun.VSInvocations > cached.VSInvocations ? withSun.VSInvocations - cached.VSInvocations : 0;
+            sunPs = withSun.PSInvocations > cached.PSInvocations ? withSun.PSInvocations - cached.PSInvocations : 0;
+            sunCs = withSun.CSInvocations > cached.CSInvocations ? withSun.CSInvocations - cached.CSInvocations : 0;
+        }
+        const double medSunTotal = sunTotal.empty() ? 0.0 : Median(sunTotal);
+        const double medSunCull = sunCull.empty() ? 0.0 : Median(sunCull);
+        const double medSunDraw = sunDraw.empty() ? 0.0 : Median(sunDraw);
+        const double medSunRange = sunRange.empty() ? 0.0 : Median(sunRange);
+        const double medFrame = frameTotal.empty() ? 0.0 : Median(frameTotal);
+        const double amortizedSun = samples ? (medSunTotal * double(refreshes) / double(samples)) : 0.0;
+        std::printf("SHADOW_BENCH suite=distant_sun case=%s file=%s frames=%u refreshes=%llu "
+                    "frameMs=%.4f sunMs=%.4f sunCullMs=%.4f sunDrawMs=%.4f sunRangeMs=%.4f amortizedMs=%.4f "
+                    "draws=%u chunks=%u shadowTris=%llu shadowVs=%llu shadowPs=%llu shadowCs=%llu\n",
+                    name, file.filename().string().c_str(), samples, static_cast<unsigned long long>(refreshes),
+                    medFrame, medSunTotal, medSunCull, medSunDraw, medSunRange, amortizedSun,
+                    lastDraws, lastChunks, static_cast<unsigned long long>(sunPrims),
+                    static_cast<unsigned long long>(sunVs), static_cast<unsigned long long>(sunPs),
+                    static_cast<unsigned long long>(sunCs));
+    };
+
+    runDistantSunScenario("ds_stationary", false, false, false);
+    runDistantSunScenario("ds_sun_turn", false, true, false);
+    runDistantSunScenario("ds_pan_160u", false, false, true);
+    runDistantSunScenario("ds_all_sun_turn", true, true, false);
+
+    // ---- Suite B: ShadowCascadeBatcher (4 directional cascades on real Tamriel active-grid LOD0 meshes) ----
+    if (!benchInfo.diskStore || benchInfo.instances.empty()) {
+        std::printf("SHADOW_BENCH suite=cascades4 status=skipped reason=no_scene_info\n");
+        return;
+    }
+
+    constexpr float kGridHalfExtent = 12288.0f; // 6x6 cell footprint covering 4 cascades (1024..20480u)
+    std::vector<const SceneInstance*> nearby;
+    for (const auto& inst : benchInfo.instances) {
+        if (inst.spin.Active() || inst.questTree) continue;
+        if (std::abs(inst.world._41 - baseCam.x) <= kGridHalfExtent &&
+            std::abs(inst.world._42 - baseCam.y) <= kGridHalfExtent) {
+            nearby.push_back(&inst);
+        }
+    }
+
+    ShadowCascadeBatcher batcher;
+    std::string scbErr;
+    Require(batcher.Initialize(dev, ctx, StandaloneShaders(SNAN_SHADER_DIR), &scbErr), scbErr);
+    batcher.SetDiffuseAtlas(benchInfo.diffuseAtlas[0].Get(), benchInfo.diffuseAtlas[1].Get());
+
+    std::uint64_t totalLod0Tris = 0;
+    const bool useShadowDag = opt.naniteShadowLod || opt.naniteShadowSwRaster || opt.naniteVsmPageCache;
+    if (useShadowDag) {
+        std::unordered_map<std::uint32_t, std::uint32_t> dagAssetRemap;
+        std::vector<SnanAsset> dagAssets;
+        std::vector<std::vector<std::uint32_t>> dagSlices;
+        std::vector<std::uint64_t> dagAssetLeafTris;
+        for (const auto* inst : nearby) {
+            if (dagAssetRemap.contains(inst->assetIndex)) continue;
+            if (inst->assetIndex < benchInfo.assetDiskSources.size() &&
+                benchInfo.assetDiskSources[inst->assetIndex].Valid()) {
+                const auto fileIdx = benchInfo.assetDiskSources[inst->assetIndex].fileIndex;
+                if (fileIdx < benchInfo.diskStore->files.size()) {
+                    SnanAsset asset;
+                    std::string loadErr;
+                    if (LoadSnanFile(benchInfo.diskStore->files[fileIdx], asset, &loadErr)) {
+                        bool fullyFiltered = false;
+                        (void)FilterAlphaBlendFxSubmeshes(asset, &fullyFiltered);
+                        if (!fullyFiltered && !asset.groups.empty() && !asset.clusters.empty()) {
+                            std::uint64_t lt = 0;
+                            for (const auto& c : asset.clusters)
+                                if (c.refinedGroup == -1) lt += UnpackClusterTriangleCount(c.packedCounts);
+                            const auto idx = static_cast<std::uint32_t>(dagAssets.size());
+                            dagAssetRemap.emplace(inst->assetIndex, idx);
+                            dagAssets.push_back(std::move(asset));
+                            dagSlices.push_back(inst->assetIndex < benchInfo.assetDiffuseSlices.size()
+                                ? benchInfo.assetDiffuseSlices[inst->assetIndex] : std::vector<std::uint32_t>{});
+                            dagAssetLeafTris.push_back(lt);
+                            continue;
+                        }
+                    }
+                }
+            }
+            dagAssetRemap.emplace(inst->assetIndex, UINT32_MAX);
+        }
+        std::vector<ShadowDagInstanceData> dagInstances;
+        dagInstances.reserve(nearby.size());
+        for (const auto* inst : nearby) {
+            const auto it = dagAssetRemap.find(inst->assetIndex);
+            if (it == dagAssetRemap.end() || it->second == UINT32_MAX) continue;
+            const auto& M = inst->world;
+            ShadowDagInstanceData di{};
+            di.assetIndex = it->second;
+            di.worldRow0 = {M._11, M._21, M._31, M._41};
+            di.worldRow1 = {M._12, M._22, M._32, M._42};
+            di.worldRow2 = {M._13, M._23, M._33, M._43};
+            di.maxScale = 0.0f; // derived
+            dagInstances.push_back(di);
+            totalLod0Tris += dagAssetLeafTris[it->second];
+        }
+        Require(batcher.UploadDagScene(dagAssets, dagSlices, dagInstances, &scbErr), scbErr);
+    } else {
+        // Load full .snan assets for unique active-grid meshes and extract LOD0 (refinedGroup == -1) sub-buckets.
+        struct AssetMeshRange {
+            std::uint32_t firstMesh = 0u;
+            std::uint32_t count = 0u;
+        };
+        std::unordered_map<std::uint32_t, AssetMeshRange> assetMap;
+        std::vector<ShadowMeshData> shadowMeshes;
+
+        for (const auto* inst : nearby) {
+            if (assetMap.contains(inst->assetIndex)) continue;
+            AssetMeshRange range{static_cast<std::uint32_t>(shadowMeshes.size()), 0u};
+            if (inst->assetIndex < benchInfo.assetDiskSources.size() &&
+                benchInfo.assetDiskSources[inst->assetIndex].Valid()) {
+                const auto fileIdx = benchInfo.assetDiskSources[inst->assetIndex].fileIndex;
+                if (fileIdx < benchInfo.diskStore->files.size()) {
+                    SnanAsset asset;
+                    std::string loadErr;
+                    if (LoadSnanFile(benchInfo.diskStore->files[fileIdx], asset, &loadErr)) {
+                        bool fullyFiltered = false;
+                        (void)FilterAlphaBlendFxSubmeshes(asset, &fullyFiltered);
+                        if (!fullyFiltered) {
+                            const auto& slices = inst->assetIndex < benchInfo.assetDiffuseSlices.size()
+                                ? benchInfo.assetDiffuseSlices[inst->assetIndex]
+                                : std::vector<std::uint32_t>{};
+                            // Bucket LOD0 leaf triangles by material index to preserve opaque / doubleSided / alphaTest flags.
+                            const std::size_t matCount = std::max<std::size_t>(asset.materials.size(), 1u);
+                            std::vector<ShadowMeshData> perMat(matCount);
+                            for (std::size_t mi = 0; mi < matCount; ++mi) {
+                                const auto flags = mi < asset.materials.size() ? asset.materials[mi].flags : 0u;
+                                perMat[mi].isAlphaTest = (flags & kMaterialFlagAlphaTest) != 0u;
+                                perMat[mi].isDoubleSided = (flags & kMaterialFlagDoubleSided) != 0u;
+                                perMat[mi].diffuseAtlasSlice = mi < slices.size() ? slices[mi] : 0u;
+                                perMat[mi].alphaThreshold = mi < asset.materials.size()
+                                    ? std::clamp(asset.materials[mi].alphaThreshold, 0.0f, 1.0f) : 0.5f;
+                            }
+                            for (const auto& c : asset.clusters) {
+                                if (c.refinedGroup != -1) continue; // LOD0 leaf geometry only
+                                const std::uint32_t mi = std::min<std::uint32_t>(
+                                    UnpackClusterMaterial(c.packedMeta), static_cast<std::uint32_t>(matCount - 1u));
+                                if (mi < asset.materials.size() && (asset.materials[mi].flags & kMaterialFlagAlphaBlend) != 0u &&
+                                    !perMat[mi].isAlphaTest)
+                                    continue;
+                                auto& dst = perMat[mi];
+                                const std::uint32_t vCount = UnpackClusterVertexCount(c.packedCounts);
+                                const std::uint32_t tCount = UnpackClusterTriangleCount(c.packedCounts);
+                                if (c.vertexOffset + vCount > asset.vertices.size() ||
+                                    c.triangleOffset + tCount > asset.packedTriangles.size())
+                                    continue;
+                                const auto vBase = static_cast<std::uint32_t>(dst.vertices.size());
+                                dst.vertices.reserve(dst.vertices.size() + vCount);
+                                for (std::uint32_t vi = 0; vi < vCount; ++vi) {
+                                    const auto& sv = asset.vertices[c.vertexOffset + vi];
+                                    ShadowVertex outV{};
+                                    outV.x = sv.pos[0];
+                                    outV.y = sv.pos[1];
+                                    outV.z = sv.pos[2];
+                                    outV.u = DirectX::PackedVector::XMConvertHalfToFloat(static_cast<std::uint16_t>(sv.uvHalf & 0xFFFFu));
+                                    outV.v = DirectX::PackedVector::XMConvertHalfToFloat(static_cast<std::uint16_t>(sv.uvHalf >> 16u));
+                                    dst.vertices.push_back(outV);
+                                }
+                                dst.indices.reserve(dst.indices.size() + tCount * 3u);
+                                for (std::uint32_t ti = 0; ti < tCount; ++ti) {
+                                    const std::uint32_t packed = asset.packedTriangles[c.triangleOffset + ti];
+                                    const std::uint32_t i0 = packed & 255u;
+                                    const std::uint32_t i1 = (packed >> 8u) & 255u;
+                                    const std::uint32_t i2 = (packed >> 16u) & 255u;
+                                    if (i0 < vCount && i1 < vCount && i2 < vCount) {
+                                        dst.indices.push_back(vBase + i0);
+                                        dst.indices.push_back(vBase + i1);
+                                        dst.indices.push_back(vBase + i2);
+                                    }
+                                }
+                            }
+                            for (auto& m : perMat) {
+                                if (m.indices.empty()) continue;
+                                float minX = m.vertices[0].x, maxX = minX;
+                                float minY = m.vertices[0].y, maxY = minY;
+                                float minZ = m.vertices[0].z, maxZ = minZ;
+                                for (const auto& v : m.vertices) {
+                                    minX = std::min(minX, v.x); maxX = std::max(maxX, v.x);
+                                    minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
+                                    minZ = std::min(minZ, v.z); maxZ = std::max(maxZ, v.z);
+                                }
+                                const float cx = 0.5f * (minX + maxX), cy = 0.5f * (minY + maxY), cz = 0.5f * (minZ + maxZ);
+                                float rad = 0.0f;
+                                for (const auto& v : m.vertices)
+                                    rad = std::max(rad, std::hypot(v.x - cx, v.y - cy, v.z - cz));
+                                m.localSphere = {cx, cy, cz, rad};
+                                shadowMeshes.push_back(std::move(m));
+                                ++range.count;
+                            }
+                        }
+                    }
+                }
+            }
+            assetMap.emplace(inst->assetIndex, range);
+        }
+
+        std::vector<ShadowInstanceData> shadowInstances;
+        shadowInstances.reserve(nearby.size() * 2u);
+        for (const auto* inst : nearby) {
+            const auto it = assetMap.find(inst->assetIndex);
+            if (it == assetMap.end() || it->second.count == 0u) continue;
+            const auto& M = inst->world;
+            const float sx = std::hypot(M._11, M._12, M._13);
+            const float sy = std::hypot(M._21, M._22, M._23);
+            const float sz = std::hypot(M._31, M._32, M._33);
+            const float maxScale = std::max({sx, sy, sz});
+            for (std::uint32_t k = 0; k < it->second.count; ++k) {
+                const std::uint32_t meshIdx = it->second.firstMesh + k;
+                const auto& mesh = shadowMeshes[meshIdx];
+                ShadowInstanceData si{};
+                si.meshIndex = meshIdx;
+                si.worldRow0 = {M._11, M._21, M._31, M._41};
+                si.worldRow1 = {M._12, M._22, M._32, M._42};
+                si.worldRow2 = {M._13, M._23, M._33, M._43};
+                const auto& ls = mesh.localSphere;
+                si.worldSphere = {
+                    si.worldRow0[0] * ls[0] + si.worldRow0[1] * ls[1] + si.worldRow0[2] * ls[2] + si.worldRow0[3],
+                    si.worldRow1[0] * ls[0] + si.worldRow1[1] * ls[1] + si.worldRow1[2] * ls[2] + si.worldRow1[3],
+                    si.worldRow2[0] * ls[0] + si.worldRow2[1] * ls[1] + si.worldRow2[2] * ls[2] + si.worldRow2[3],
+                    ls[3] * maxScale
+                };
+                si.flags = (mesh.isAlphaTest ? kShadowFlagAlphaTest : 0u) |
+                           (mesh.isDoubleSided ? kShadowFlagDoubleSided : 0u);
+                shadowInstances.push_back(si);
+                totalLod0Tris += mesh.indices.size() / 3u;
+            }
+        }
+        Require(batcher.UploadScene(shadowMeshes, shadowInstances, &scbErr), scbErr);
+    }
+
+    std::printf("SHADOW_GRID file=%s mode=%s nearbyRefs=%zu shadowInst=%u meshes=%u lod0InstTris=%llu "
+                "buckets(op/ds/at)=%u/%u/%u chunksCap=%u/%u/%u gpuMiB=%.2f\n",
+                file.filename().string().c_str(), batcher.IsDagMode() ? "dag" : "legacy",
+                nearby.size(), batcher.InstanceCount(), batcher.MeshCount(),
+                static_cast<unsigned long long>(totalLod0Tris),
+                batcher.BucketInstanceCount(0), batcher.BucketInstanceCount(1), batcher.BucketInstanceCount(2),
+                batcher.BucketChunkCapacity(0), batcher.BucketChunkCapacity(1), batcher.BucketChunkCapacity(2),
+                static_cast<double>(batcher.GpuBytes()) / 1048576.0);
+
+    // 2048x2048 2x2 shadow atlas (4 x 1024x1024 cascades) matching Skyrim kSHADOWMAPS D32_FLOAT.
+    constexpr UINT kAtlasDim = 2048u;
+    constexpr UINT kQuadDim = 1024u;
+    D3D11_TEXTURE2D_DESC atd{};
+    atd.Width = atd.Height = kAtlasDim;
+    atd.MipLevels = atd.ArraySize = atd.SampleDesc.Count = 1u;
+    atd.Format = DXGI_FORMAT_R32_TYPELESS;
+    atd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11DepthStencilView> atlasDsv;
+    Require(SUCCEEDED(dev->CreateTexture2D(&atd, nullptr, &atlasTex)), "Cannot create shadow atlas");
+    D3D11_DEPTH_STENCIL_VIEW_DESC adsv{};
+    adsv.Format = DXGI_FORMAT_D32_FLOAT;
+    adsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    Require(SUCCEEDED(dev->CreateDepthStencilView(atlasTex.Get(), &adsv, &atlasDsv)), "Cannot create shadow atlas DSV");
+
+    constexpr std::array<float, 4> kCascadeWidths{1024.0f, 3072.0f, 8192.0f, 20480.0f};
+    auto makeCascadeDesc = [&](std::uint32_t ci, XMFLOAT3 cam, XMFLOAT3 towardSun) {
+        // Light travels opposite towardSun.
+        const XMVECTOR lightDir = XMVector3Normalize(XMVectorSet(-towardSun.x, -towardSun.y, -towardSun.z, 0.0f));
+        const XMVECTOR up = std::abs(towardSun.z) > 0.98f ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                                                          : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+        // Build snapped texel-stabilized orthographic view-projection relative to posAdjust = cam.
+        const float width = kCascadeWidths[ci];
+        const float texel = width / float(kQuadDim);
+        const XMMATRIX lightBasis = XMMatrixLookAtLH(XMVectorScale(lightDir, -32768.0f), XMVectorZero(), up);
+        const XMVECTOR camLS = XMVector3TransformCoord(XMLoadFloat3(&cam), lightBasis);
+        const float snapX = XMVectorGetX(camLS) - std::floor(XMVectorGetX(camLS) / texel) * texel;
+        const float snapY = XMVectorGetY(camLS) - std::floor(XMVectorGetY(camLS) / texel) * texel;
+        const XMMATRIX viewRel = XMMatrixMultiply(lightBasis, XMMatrixTranslation(snapX, snapY, 0.0f));
+        const XMMATRIX proj = XMMatrixOrthographicLH(width, width, 1.0f, 65536.0f);
+        XMFLOAT4X4 vpRel{};
+        XMStoreFloat4x4(&vpRel, XMMatrixMultiply(viewRel, proj));
+
+        ShadowCascadeDesc d{};
+        d.cascadeIndex = ci;
+        d.viewProjRel = vpRel;
+        d.posAdjust = cam;
+        d.clampedPancake = true;
+        d.hasClipPlanes = true;
+        auto makePlane = [&](float nx, float ny, float nz, float dRel) {
+            const float len = std::hypot(nx, ny, nz);
+            const float dWorld = dRel - (nx * cam.x + ny * cam.y + nz * cam.z);
+            return XMFLOAT4{nx / len, ny / len, nz / len, dWorld / len};
+        };
+        d.clipPlanes[0] = {0.0f, 0.0f, 0.0f, 1.0f}; // clamped pancake near exempt
+        d.clipPlanes[1] = makePlane(vpRel._14 - vpRel._13, vpRel._24 - vpRel._23, vpRel._34 - vpRel._33, vpRel._44 - vpRel._43);
+        d.clipPlanes[2] = makePlane(vpRel._14 + vpRel._11, vpRel._24 + vpRel._21, vpRel._34 + vpRel._31, vpRel._44 + vpRel._41);
+        d.clipPlanes[3] = makePlane(vpRel._14 - vpRel._11, vpRel._24 - vpRel._21, vpRel._34 - vpRel._31, vpRel._44 - vpRel._41);
+        d.clipPlanes[4] = makePlane(vpRel._14 - vpRel._12, vpRel._24 - vpRel._22, vpRel._34 - vpRel._32, vpRel._44 - vpRel._42);
+        d.clipPlanes[5] = makePlane(vpRel._14 + vpRel._12, vpRel._24 + vpRel._22, vpRel._34 + vpRel._32, vpRel._44 + vpRel._42);
+        d.viewport = {float((ci & 1u) * kQuadDim), float((ci >> 1u) * kQuadDim), float(kQuadDim), float(kQuadDim), 0.0f, 1.0f};
+        d.scissorRect = {LONG((ci & 1u) * kQuadDim), LONG((ci >> 1u) * kQuadDim),
+                         LONG(((ci & 1u) + 1u) * kQuadDim), LONG(((ci >> 1u) + 1u) * kQuadDim)};
+        d.shadowDSV = atlasDsv.Get();
+        d.errorTexels = opt.shadowErrorTexels;
+        d.enableSwRaster = opt.naniteShadowSwRaster;
+        d.swMaxClusterExtentPx = opt.swShadowMaxPx;
+        d.enableVsmPageCache = opt.naniteVsmPageCache;
+        return d;
+    };
+
+    auto runCascadeScenario = [&](const char* name, bool panCam, bool rotateSun) {
+        batcher.InvalidateVsmCache();
+        std::array<std::vector<double>, 4> cTotal, cCull, cDraw;
+        std::vector<double> sumTotal, sumCull, sumDraw;
+        std::array<ShadowCascadeStats, 4> lastSt{};
+        for (UINT i = 0; i < warmup + samples; ++i) {
+            const XMFLOAT3 cam = panCam ? XMFLOAT3{baseCam.x + float(i) * 32.0f, baseCam.y, baseCam.z} : baseCam;
+            const XMFLOAT3 sun = rotateSun ? rotateSunAzimuth(baseSun, float(i) * 0.006f) : baseSun;
+            ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            ShadowCascadeStats st3{};
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                const auto desc = makeCascadeDesc(ci, cam, sun);
+                // Submit cascades 0..3 back-to-back without inter-cascade GPU stalls; sync once on cascade 3.
+                Require(batcher.RenderCascade(desc, ci == 3u ? &st3 : nullptr), "ShadowCascadeBatcher::RenderCascade failed");
+            }
+            if (i >= warmup) {
+                double frameT = 0.0, frameC = 0.0, frameD = 0.0;
+                bool allValid = true;
+                for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                    const auto st = (ci == 3u) ? st3 : batcher.ReadbackLatestStats(ci);
+                    if (!st.valid) { allValid = false; continue; }
+                    cTotal[ci].push_back(st.gpuMs);
+                    cCull[ci].push_back(st.cullMs);
+                    cDraw[ci].push_back(st.drawMs);
+                    frameT += st.gpuMs;
+                    frameC += st.cullMs;
+                    frameD += st.drawMs;
+                    lastSt[ci] = st;
+                }
+                if (allValid) {
+                    sumTotal.push_back(frameT);
+                    sumCull.push_back(frameC);
+                    sumDraw.push_back(frameD);
+                }
+            }
+        }
+        // Single-frame pipeline statistics for exact hardware triangle / shader counts across all 4 cascades.
+        const UINT pipeStep = warmup + samples;
+        const XMFLOAT3 pipeCam = panCam ? XMFLOAT3{baseCam.x + float(pipeStep) * 32.0f, baseCam.y, baseCam.z} : baseCam;
+        const XMFLOAT3 pipeSun = rotateSun ? rotateSunAzimuth(baseSun, float(pipeStep) * 0.006f) : baseSun;
+        ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->Begin(pipeQ.Get());
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            const auto desc = makeCascadeDesc(ci, pipeCam, pipeSun);
+            Require(batcher.RenderCascade(desc, nullptr), "ShadowCascadeBatcher pipe pass failed");
+        }
+        ctx->End(pipeQ.Get());
+        const auto pipe = readPipe();
+
+        std::uint32_t totalDraws = 0, totalVis = 0, totalChunks = 0, totalSwChunks = 0, totalSwTris = 0;
+        std::uint32_t totalDirtyPages = 0, totalCachedPages = 0;
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            const auto& s = lastSt[ci];
+            const std::uint32_t vis = s.visibleOpaqueInstances + s.visibleDoubleSidedInstances + s.visibleAlphaTestInstances;
+            const std::uint32_t ch = s.opaqueChunks + s.doubleSidedChunks + s.alphaTestChunks;
+            totalDraws += s.indirectDraws;
+            totalVis += vis;
+            totalChunks += ch;
+            totalSwChunks += s.swChunks;
+            totalSwTris += s.swTris;
+            totalDirtyPages += s.vsmDirtyPages;
+            totalCachedPages += s.vsmCachedPages;
+            std::printf("SHADOW_CASCADE case=%s c=%u width=%.0f totalMs=%.4f cullMs=%.4f drawMs=%.4f "
+                        "draws=%u visInst=%u chunks=%u(op=%u,ds=%u,at=%u,sw=%u) tris=%u(op=%u,ds=%u,at=%u,sw=%u) "
+                        "vsm(dirty=%u,cached=%u,hit=%u) ovf=0x%X\n",
+                        name, ci, kCascadeWidths[ci], Median(cTotal[ci]), Median(cCull[ci]), Median(cDraw[ci]),
+                        s.indirectDraws, vis, ch, s.opaqueChunks, s.doubleSidedChunks, s.alphaTestChunks, s.swChunks,
+                        s.opaqueTris + s.doubleSidedTris + s.alphaTestTris + s.swTris,
+                        s.opaqueTris, s.doubleSidedTris, s.alphaTestTris, s.swTris,
+                        s.vsmDirtyPages, s.vsmCachedPages, s.vsmCacheHit ? 1u : 0u, s.overflowFlags);
+        }
+        std::printf("SHADOW_BENCH suite=cascades4 case=%s file=%s frames=%u "
+                    "totalMs=%.4f cullMs=%.4f drawMs=%.4f draws=%u visInst=%u chunks=%u swChunks=%u swTris=%u "
+                    "vsmDirty=%u vsmCached=%u shadowTris=%llu shadowVs=%llu shadowPs=%llu shadowCs=%llu\n",
+                    name, file.filename().string().c_str(), samples,
+                    Median(sumTotal), Median(sumCull), Median(sumDraw),
+                    totalDraws, totalVis, totalChunks, totalSwChunks, totalSwTris,
+                    totalDirtyPages, totalCachedPages,
+                    static_cast<unsigned long long>(pipe.IAPrimitives),
+                    static_cast<unsigned long long>(pipe.VSInvocations),
+                    static_cast<unsigned long long>(pipe.PSInvocations),
+                    static_cast<unsigned long long>(pipe.CSInvocations));
+    };
+
+    runCascadeScenario("scb4_stationary", false, false);
+    runCascadeScenario("scb4_pan_32u", true, false);
+    runCascadeScenario("scb4_sun_turn", false, true);
+    batcher.Shutdown();
 }
 
 void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, const fs::path& file, ReplayFrame& f,
@@ -858,6 +1422,8 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     std::printf("DETAIL wide=%d predictive=%d\n", p.wideDetail, p.predictiveStreaming);
     p.distantSunShadows = opt.distantSunShadows;
     p.groundShadows = opt.groundShadows;
+    p.naniteShadowLod = opt.naniteShadowLod;
+    p.naniteShadowErrorTexels = opt.shadowErrorTexels;
     p.shadowOverlap = opt.shadowOverlap;
     p.staticLights = opt.staticLights;
     p.surfaceMasks = opt.surfaceMasks;
@@ -1389,6 +1955,7 @@ int wmain(int argc, wchar_t** argv) try {
                 dev->GetFeatureLevel(), opt.streamStress);
     D3D11NaniteRenderer r;
     PhotoCatalog catalog;
+    ShadowBenchSceneInfo benchInfo;
     UINT world{}, batches{};
     for (const auto& file : opt.views) {
         auto f = ReadReplay(file);
@@ -1415,7 +1982,7 @@ int wmain(int argc, wchar_t** argv) try {
             std::string err;
             Require(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err), err);
             std::printf("Indexed objects=%s\n", r.IndexedObjects() ? "yes" : "no");
-            batches = LoadCache(r, opt, f, catalog);
+            batches = LoadCache(r, opt, f, catalog, opt.shadowBench ? &benchInfo : nullptr);
             if (opt.streamedMaterials) {
                 auto vfs = std::make_shared<world::VirtualFileSystem>();
                 (void)world::MountMo2Profile(*vfs, opt.sources);
@@ -1435,7 +2002,11 @@ int wmain(int argc, wchar_t** argv) try {
             }
         }
         Require(f.world == world, "Cannot mix worldspaces");
-        Run(r, ctx.Get(), opt, file, f, batches, catalog);
+        if (opt.shadowBench) {
+            RunShadowBench(r, ctx.Get(), opt, file, f, benchInfo);
+        } else {
+            Run(r, ctx.Get(), opt, file, f, batches, catalog);
+        }
     }
     return 0;
 } catch (const std::exception& e) {

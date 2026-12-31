@@ -32,11 +32,13 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.1.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.2.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",
-                           "CompactStreamingPool", "StreamedMaterials"):
+                           "CompactStreamingPool", "StreamedMaterials", "LandSurface", "ActiveCellWhitelist",
+                           "ActiveCellWhitelistCensus", "EnableShadowCascadeBatching", "NaniteShadowLod",
+                           "NaniteShadowSwRaster", "NaniteVsmPageCache"):
                 settings = [line for line in ini.splitlines() if line.startswith(option + "=")]
                 self.assertEqual(settings, [option + "=false"])
             self.assertIn("ActiveCellStaticNanite=false", ini.splitlines())

@@ -1,6 +1,8 @@
 #include "PCH.h"
 #include "ActiveCellCensus.h"
 #include "ActiveCellExperiment.h"
+#include "ActiveCellWhitelist.h"
+#include "ActiveCellWhitelistCensus.h"
 #include "ActiveStaticShadowRegistry.h"
 #include <RE/B/BSShadowDirectionalLight.h>
 #include <RE/B/BSShadowFrustumLight.h>
@@ -745,6 +747,23 @@ struct Runtime {
     std::uint8_t handoffBuiltGrid{};
     std::optional<std::pair<int, int>> handoffCenter;
     std::uint64_t handoffLastBuildFrame{};
+    HandoffSuppression whitelistSuppressed;
+    std::atomic<bool> whitelistSuppressActive{};
+    std::vector<std::uint32_t> whitelistFormIds;
+    std::unordered_set<std::uint32_t> whitelistFormSet;
+    std::vector<std::uint32_t> whitelistLiveNativeFormIds;
+    whitelist::Options whitelistBuiltOpts{};
+    whitelist::BuildStats whitelistStats{};
+    std::uint32_t whitelistWorldId{};
+    std::uint64_t whitelistSceneGen{};
+    std::optional<std::pair<int, int>> whitelistCenter;
+    std::uint64_t whitelistLastBuildFrame{};
+    bool whitelistBuiltEmpty{};
+    std::atomic<std::uint64_t> whitelistSuppressedNormalDraws{};
+    std::atomic<std::uint64_t> whitelistSuppressedDepthDraws{};
+    std::uint64_t whitelistLogStartFrame{};
+    std::uint64_t whitelistLogStartNormal{};
+    std::uint64_t whitelistLogStartDepth{};
     ActiveStaticShadowRegistry shadowRegistry;
     PerfWindow perf;
     bool shadowHooksInstalled{}, frustumHookInstalled{}, parabolicHookInstalled{};
@@ -798,7 +817,7 @@ struct Runtime {
 Runtime& runtime = *new Runtime{};
 
 // Cell notifications may run outside the render loop. Only renderer callbacks own the snapshot.
-std::atomic<bool> lateReady{}, resetPending{}, cellsDirty{true}, liveNativeRefsDirty{true};
+std::atomic<bool> lateReady{}, resetPending{}, cellsDirty{true}, liveNativeRefsDirty{true}, whitelistDirty{true};
 std::atomic<std::uint64_t> saveGeneration{};
 // The SKSE save listener may run while the render thread is changing the profile.
 std::atomic<bool> freezeHandoffOnLoad{};
@@ -885,6 +904,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
                 drawFilter.store(0);
                 cellsDirty.store(true);
                 liveNativeRefsDirty.store(true);
+                whitelistDirty.store(true, std::memory_order_relaxed);
                 shadowRegistryDirty.store(true);
             }
         }
@@ -909,6 +929,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         if (runtime.activeAtStart) activecell::Invalidate();
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
+        whitelistDirty.store(true, std::memory_order_relaxed);
         shadowRegistryDirty.store(true);
         return RE::BSEventNotifyControl::kContinue;
     }
@@ -919,14 +940,17 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         if (runtime.activeAtStart && ev && !ev->attached) activecell::Invalidate(false);
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
+        whitelistDirty.store(true, std::memory_order_relaxed);
         shadowRegistryDirty.store(true);
         return RE::BSEventNotifyControl::kContinue;
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* ev,
                                           RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override {
         if (runtime.activeAtStart && ev && !ev->loaded) activecell::Invalidate(false);
-        if (ev && ev->formID)
+        if (ev && ev->formID) {
             liveNativeRefsDirty.store(true, std::memory_order_relaxed);
+            whitelistDirty.store(true, std::memory_order_relaxed);
+        }
         return RE::BSEventNotifyControl::kContinue;
     }
 } events;
@@ -975,7 +999,10 @@ void ReadConfig() {
         const bool shadowChanged = config->enableShadowCascadeBatching != runtime.settings.enableShadowCascadeBatching ||
                                    config->enablePointSpotShadowBatching != runtime.settings.enablePointSpotShadowBatching ||
                                    config->shadowBatchIncludeTrees != runtime.settings.shadowBatchIncludeTrees ||
-                                   config->shadowBatchIncludeAlphaTest != runtime.settings.shadowBatchIncludeAlphaTest;
+                                   config->shadowBatchIncludeAlphaTest != runtime.settings.shadowBatchIncludeAlphaTest ||
+                                   config->naniteShadowLod != runtime.settings.naniteShadowLod ||
+                                   config->naniteShadowSwRaster != runtime.settings.naniteShadowSwRaster ||
+                                   config->naniteVsmPageCache != runtime.settings.naniteVsmPageCache;
         if (shadowChanged) {
             shadowRegistryDirty.store(true);
             runtime.perf.Reset(filteredShadowDraws.load(std::memory_order_relaxed),
@@ -1139,6 +1166,7 @@ void DrawPanel() {
         spdlog::warn("[Panel] {}", e.what());
     }
 }
+thread_local bool tlsAuxWorldPass{};
 bool PollHotkeys() {
     static constexpr std::array kHotkeyVks{VK_F9, VK_F10, VK_F8, VK_F7, VK_F11, VK_F3, VK_F4, VK_F2, VK_F1};
     static_assert(kHotkeyVks.size() == std::tuple_size_v<decltype(runtime.keysDown)>);
@@ -1175,16 +1203,23 @@ bool PollHotkeys() {
             } else if (i == 2) {
                 spdlog::info("[Hotkey] frame {} F8 -> reload INI", runtime.frameNumber);
                 ReadConfig();
+                auto* hotkeyUi = RE::UI::GetSingleton();
+                const bool consoleOpen = hotkeyUi && hotkeyUi->IsMenuOpen(RE::Console::MENU_NAME);
+                const bool msgboxOpen = hotkeyUi && hotkeyUi->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME);
                 spdlog::info("[Hotkey] active settings enabled={} distantFX={} waterRepair={} terrainShadows={} "
                              "syncMainCopies={} preserveNativeDepthTies={} wideDetail={} predictiveStreaming={} "
-                             "sw={} swMasked={} unifiedVis={} streamMat={} gpuBvh={} compactPool={}",
+                             "sw={} swMasked={} unifiedVis={} streamMat={} gpuBvh={} compactPool={} wl={} wlScope={} "
+                             "wlEnv={} wlRing={} wlCensus={} console={} msgbox={}",
                              runtime.settings.enabled, runtime.settings.enableDistantFx,
                              runtime.settings.repairWaterHorizon, runtime.settings.terrainShadows,
                              runtime.settings.syncMainCopies, runtime.settings.preserveNativeDepthTies,
                              runtime.settings.wideDetail, runtime.settings.predictiveStreaming,
                              runtime.settings.softwareRaster, runtime.settings.softwareRasterMasked,
                              runtime.settings.unifiedVisBuffer, runtime.settings.streamedMaterials,
-                             runtime.settings.gpuBvhCull, runtime.settings.compactStreamingPool);
+                             runtime.settings.gpuBvhCull, runtime.settings.compactStreamingPool,
+                             runtime.settings.activeCellWhitelist, runtime.settings.activeCellWhitelistScope,
+                             runtime.settings.activeCellWhitelistAllowEnvMap, runtime.settings.activeCellWhitelistMinRing,
+                             runtime.settings.activeCellWhitelistCensus, consoleOpen, msgboxOpen);
                 if (runtime.settings.debugMode)
                     spdlog::info("[Hotkey] view={} split={} featherPx={} sweep={} softwareRaster={}", runtime.settings.debugMode,
                                  runtime.settings.debugSplit, runtime.settings.debugSplitFeatherPx,
@@ -1488,6 +1523,24 @@ void ClearHandoff() {
     runtime.handoffLastBuildFrame = 0;
     auto& state = runtime.photoMode.state;
     state.overriddenCells = state.suppressedGeometries = 0;
+}
+
+void ClearActiveCellWhitelist() {
+    if (runtime.whitelistSuppressActive.exchange(false, std::memory_order_release)) {
+        runtime.whitelistSuppressed.Replace({});
+        spdlog::info("[Whitelist] frame={} active=false (cleared)", runtime.frameNumber);
+        if (auto logger = spdlog::default_logger()) logger->flush();
+    }
+    runtime.whitelistFormIds.clear();
+    runtime.whitelistFormSet.clear();
+    runtime.whitelistLiveNativeFormIds.clear();
+    runtime.whitelistStats = {};
+    runtime.whitelistWorldId = 0;
+    runtime.whitelistSceneGen = 0;
+    runtime.whitelistCenter.reset();
+    runtime.whitelistLastBuildFrame = 0;
+    runtime.whitelistBuiltEmpty = false;
+    runtime.whitelistLogStartFrame = 0;
 }
 
 std::optional<std::pair<int, int>> GridCenter(RE::GridCellArray& grid) {
@@ -2056,6 +2109,124 @@ void UpdateCells(RE::TESWorldSpace* world) {
     runtime.handoffSuppressed.Replace(std::move(*next));
     runtime.handoffSuppressActive.store(true, std::memory_order_release);
 }
+void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid) {
+    if (!world || !grid || !grid->cells || !grid->length || !runtime.backend || !runtime.backend->IsDatasetReady()) {
+        ClearActiveCellWhitelist();
+        return;
+    }
+    const whitelist::Options opts{
+        runtime.settings.activeCellWhitelistScope,
+        runtime.settings.activeCellWhitelistAllowEnvMap,
+        runtime.settings.activeCellWhitelistMinRing,
+    };
+    const auto curCenter = GridCenter(*grid);
+    const std::uint32_t worldId = world->GetFormID();
+    const std::uint64_t sceneGen = runtime.backend->SceneGeneration();
+    const bool activeNow = runtime.whitelistSuppressActive.load(std::memory_order_relaxed);
+    const bool optsChanged = runtime.whitelistBuiltOpts != opts;
+    const bool centerChanged = runtime.whitelistCenter != curCenter || runtime.whitelistWorldId != worldId ||
+                               runtime.whitelistSceneGen != sceneGen;
+    const bool dirty = whitelistDirty.load(std::memory_order_relaxed);
+    const std::uint64_t sinceBuild = runtime.frameNumber - runtime.whitelistLastBuildFrame;
+    const bool stale = (!activeNow && !runtime.whitelistBuiltEmpty) || optsChanged || centerChanged ||
+                       (dirty && sinceBuild >= 15u) || sinceBuild >= 180u;
+    if (stale) {
+        whitelistDirty.store(false, std::memory_order_relaxed);
+        const auto buildStart = std::chrono::steady_clock::now();
+        std::vector<std::uint32_t> spinExcluded;
+        if (const auto* concrete = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get())) {
+            if (const auto* spins = concrete->Spins(worldId)) {
+                spinExcluded.reserve(spins->replacements.size() * 2u);
+                for (const auto& pair : spins->replacements) {
+                    if (pair.live) spinExcluded.push_back(pair.live);
+                    if (pair.cooked) spinExcluded.push_back(pair.cooked);
+                }
+                std::sort(spinExcluded.begin(), spinExcluded.end());
+                spinExcluded.erase(std::unique(spinExcluded.begin(), spinExcluded.end()), spinExcluded.end());
+            }
+        }
+        HandoffGeometry next;
+        auto pinFn = [](void* user, RE::BSGeometry* geom) {
+            static_cast<HandoffGeometry*>(user)->pins.emplace_back(geom);
+        };
+        auto built = whitelist::Build(*world, *grid, *runtime.backend, opts,
+                                      LargeRefGridRadius(static_cast<int>(grid->length)),
+                                      spinExcluded, pinFn, &next);
+        const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+        const std::uint32_t prevRefs = runtime.whitelistStats.refsAdmitted;
+        runtime.whitelistBuiltOpts = opts;
+        runtime.whitelistWorldId = worldId;
+        runtime.whitelistSceneGen = sceneGen;
+        runtime.whitelistCenter = curCenter;
+        runtime.whitelistLastBuildFrame = runtime.frameNumber;
+
+        if (built.formIds.empty()) {
+            const bool wasActive = runtime.whitelistSuppressActive.exchange(false, std::memory_order_release);
+            if (wasActive) runtime.whitelistSuppressed.Replace({});
+            runtime.whitelistFormIds.clear();
+            runtime.whitelistFormSet.clear();
+            runtime.whitelistLiveNativeFormIds.clear();
+            runtime.whitelistStats = built.stats;
+            runtime.whitelistBuiltEmpty = true;
+            if (wasActive || optsChanged || centerChanged) {
+                spdlog::info(
+                    "[Whitelist] frame={} active=false (0 eligible refs; buildMs={:.2f} scanned={} rejCooked={} rejShape={})",
+                    runtime.frameNumber, buildMs, built.stats.refsScanned, built.stats.refsRejectedCooked,
+                    built.stats.refsRejectedShape);
+                if (auto logger = spdlog::default_logger()) logger->flush();
+            }
+            return;
+        }
+
+        next.shapes = std::move(built.shapes);
+        runtime.whitelistFormIds = std::move(built.formIds);
+        runtime.whitelistFormSet = std::move(built.formSet);
+        runtime.whitelistStats = built.stats;
+        runtime.whitelistBuiltEmpty = false;
+        runtime.whitelistSuppressed.Replace(std::move(next));
+        const bool wasActive = runtime.whitelistSuppressActive.exchange(true, std::memory_order_release);
+        if (!wasActive) {
+            runtime.whitelistLogStartFrame = runtime.frameNumber;
+            runtime.whitelistLogStartNormal = runtime.whitelistSuppressedNormalDraws.load(std::memory_order_relaxed);
+            runtime.whitelistLogStartDepth = runtime.whitelistSuppressedDepthDraws.load(std::memory_order_relaxed);
+        }
+        const int refDelta = static_cast<int>(built.stats.refsAdmitted) - static_cast<int>(prevRefs);
+        if (!wasActive || optsChanged || centerChanged || std::abs(refDelta) >= 5) {
+            spdlog::info(
+                "[Whitelist] frame={} active=true scope={} allowEnv={} minRing={} buildMs={:.2f} refs={} (sky={}) shapes={} "
+                "scanned={} rejCooked={} rejShape={} cat(mtn={},rock={},arch={},dng={},oth={}) "
+                "zone(r0={},r1={},r2={},sky={})",
+                runtime.frameNumber, opts.scope, opts.allowEnvMap, opts.minRing, buildMs,
+                built.stats.refsAdmitted, built.stats.skyRefsAdmitted, built.stats.shapesAdmitted,
+                built.stats.refsScanned, built.stats.refsRejectedCooked, built.stats.refsRejectedShape,
+                built.stats.refsByCat[1], built.stats.refsByCat[2], built.stats.refsByCat[3],
+                built.stats.refsByCat[4], built.stats.refsByCat[0],
+                built.stats.refsByZone[0], built.stats.refsByZone[1], built.stats.refsByZone[2],
+                built.stats.refsByZone[3]);
+            if (auto logger = spdlog::default_logger()) logger->flush();
+        }
+    }
+
+    if (runtime.whitelistSuppressActive.load(std::memory_order_relaxed)) {
+        const std::uint64_t elapsed = runtime.frameNumber - runtime.whitelistLogStartFrame;
+        if (elapsed >= 120u) {
+            const std::uint64_t curN = runtime.whitelistSuppressedNormalDraws.load(std::memory_order_relaxed);
+            const std::uint64_t curD = runtime.whitelistSuppressedDepthDraws.load(std::memory_order_relaxed);
+            const double inv = 1.0 / static_cast<double>(elapsed);
+            const double supN = static_cast<double>(curN - runtime.whitelistLogStartNormal) * inv;
+            const double supD = static_cast<double>(curD - runtime.whitelistLogStartDepth) * inv;
+            spdlog::info(
+                "[Whitelist] frame={} perf120 suppressedN/f={:.1f} suppressedD/f={:.1f} suppressedTotal/f={:.1f} "
+                "refs={} shapes={} xorInst={}",
+                runtime.frameNumber, supN, supD, supN + supD,
+                runtime.whitelistStats.refsAdmitted, runtime.whitelistStats.shapesAdmitted,
+                runtime.backend->ActiveXorInstanceCount());
+            runtime.whitelistLogStartFrame = runtime.frameNumber;
+            runtime.whitelistLogStartNormal = curN;
+            runtime.whitelistLogStartDepth = curD;
+        }
+    }
+}
 void ClearShadowScene() {
     runtime.shadowRegistry.Clear();
     if (runtime.shadowScenePublished)
@@ -2075,6 +2246,7 @@ void AcquireDevice() {
     if (runtime.settings.virtualTerrain) terrain::Reset();
     runtime.photoMode.ResetComparison();
     ClearHandoff();
+    ClearActiveCellWhitelist();
     ClearLiveNativeRefs();
     ClearShadowScene();
     if (runtime.haveDevice) {
@@ -2708,6 +2880,7 @@ void PrepareFrame() {
         census::End(); // Begin-only fallback.
         activecell::Synchronize();
     }
+    whitelist_census::End(); // Begin-only fallback.
     EndRibbonTrace();
     if (!lateReady.load() || runtime.stopped)
         return;
@@ -2717,12 +2890,14 @@ void PrepareFrame() {
             activecell::experiment::Cancel();
             activecell::Reset();
         }
+        whitelist_census::End();
         runtime.stopped = true;
         runtime.enb = {};
         if (runtime.settings.virtualTerrain) terrain::Reset();
         diagnostics::Stop();
         runtime.photoMode.Reset();
         ClearHandoff();
+        ClearActiveCellWhitelist();
         parentTracking = {};
         ClearShadowScene();
         UpdateCull(nullptr);
@@ -2764,6 +2939,8 @@ void PrepareFrame() {
             activecell::experiment::Cancel();
             activecell::Reset();
         }
+        whitelist_census::End();
+        ClearActiveCellWhitelist();
         if (runtime.settings.virtualTerrain) terrain::Reset();
         runtime.photoMode.Reset();
         requests = {};
@@ -2795,6 +2972,11 @@ void PrepareFrame() {
             if (!trial && (confirm || runtime.frameNumber % (reference ? 90 : 15) == 0))
                 census::Begin(*world, *tes->gridCells, runtime.frameNumber, runtime.context.Get(), reference);
         } else activecell::experiment::Cancel();
+    }
+    if (runtime.settings.activeCellWhitelistCensus && !loading && !Transitioning() && world && tes &&
+        tes->gridCells && runtime.frameNumber % 30 == 0) {
+        whitelist_census::Begin(*world, *tes->gridCells, runtime.frameNumber, runtime.backend.get(),
+                                ui && ui->GameIsPaused());
     }
     auto* interiorCell = (!inactive && !loading && tes) ? tes->interiorCell : nullptr;
     const auto gridId = world ? world->GetFormID() : 0;
@@ -2929,6 +3111,7 @@ void PrepareFrame() {
     }
     if (datasetReadyNow && !runtime.lastDatasetReady) {
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
+        whitelistDirty.store(true, std::memory_order_relaxed);
         if (runtime.settings.shadowBatchIncludeAlphaTest)
             shadowRegistryDirty.store(true);
     }
@@ -2951,7 +3134,10 @@ void PrepareFrame() {
             runtime.device.Get(), runtime.context.Get(), world, interiorCell, runtime.settings.shadowBatchIncludeTrees,
             runtime.settings.shadowBatchIncludeAlphaTest, meshes, instances, runtime.backend.get());
         if (!shadowRegistryDirty.load() && !resetPending.load()) {
-            runtime.backend->OnActiveShadowSceneChanged(std::move(meshes), std::move(instances));
+            const bool useShadowDag = runtime.settings.naniteShadowLod ||
+                                      runtime.settings.naniteShadowSwRaster ||
+                                      runtime.settings.naniteVsmPageCache;
+            runtime.backend->OnActiveShadowSceneChanged(std::move(meshes), std::move(instances), useShadowDag);
             runtime.shadowScenePublished = true;
         }
     }
@@ -3031,12 +3217,15 @@ void PrepareFrame() {
     // when the mode, active cells, grid size or center, or 60-frame async-3D refresh requires it.
     if (!runtime.exteriorFrame || runtime.worldMapActive || Transitioning()) {
         ClearHandoff();
+        ClearActiveCellWhitelist();
         cellsDirty.store(true);
     } else if (runtime.child) {
         ClearHandoff();
+        ClearActiveCellWhitelist();
         cellsDirty.exchange(false); // Preserve notifications that arrive during the scan.
         UpdateCells(world); // before the first shadow or reflection, even if main is late
     } else if (session.state.handoffMode && !runtime.child) {
+        ClearActiveCellWhitelist();
         const auto gridCenter = (grid && grid->cells) ? GridCenter(*grid) : std::nullopt;
         const auto curCenter = PhotoCenter(gridCenter, loadedGrid);
         const bool dirty = cellsDirty.exchange(false);
@@ -3051,6 +3240,22 @@ void PrepareFrame() {
             UpdateCells(world);
     } else {
         ClearHandoff();
+        const bool allowWhitelist =
+            runtime.settings.activeCellWhitelist && runtime.settings.enabled &&
+            !runtime.activeAtStart &&
+            !runtime.settings.benchmarkReferenceOnly && !runtime.settings.debugMode &&
+            !runtime.settings.UsesPrewarm() && !session.state.full &&
+            !runtime.handoffSuppressActive.load(std::memory_order_acquire) &&
+            !loading && !runtime.inInterior && !runtime.privateFrame &&
+            origDraw.load() != nullptr && runtime.backend->IsDatasetReady() &&
+            runtime.lighting.Current() == LightingFallback::Reason::None &&
+            prevMainPassReady &&
+            world && grid && grid->cells && grid->length > 0u;
+        if (allowWhitelist) {
+            UpdateActiveCellWhitelist(world, grid);
+        } else {
+            ClearActiveCellWhitelist();
+        }
         cellsDirty.store(true);
     }
     photo::Publish(session.state);
@@ -3096,6 +3301,7 @@ bool CloseFrame() {
         activecell::experiment::End();
         census::End();
     }
+    whitelist_census::End();
     if (runtime.settings.virtualTerrain) terrain::Close();
     ++runtime.frameNumber;
     if (!runtime.beginInstalled)
@@ -3788,6 +3994,28 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             }
         }
     }
+    if (runtime.whitelistSuppressActive.load(std::memory_order_acquire) &&
+        !runtime.handoffSuppressActive.load(std::memory_order_acquire) &&
+        !tlsAuxWorldPass &&
+        !currentCascade && !tlsShadow && pass &&
+        pass->geometry && !resetPending.load(std::memory_order_relaxed) &&
+        !parentLoadPending.load(std::memory_order_relaxed)) {
+        auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
+        const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+        const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
+        if (acc && !fp && photo::ShouldSuppressHandoffRenderMode(mode)) {
+            auto* mgr = Manager::GetActiveManager();
+            if (!mgr || !mgr->mapMode) {
+                if (runtime.whitelistSuppressed.Contains(pass->geometry)) {
+                    if (mode == static_cast<std::uint32_t>(Mode::kNormal))
+                        runtime.whitelistSuppressedNormalDraws.fetch_add(1u, std::memory_order_relaxed);
+                    else
+                        runtime.whitelistSuppressedDepthDraws.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    }
     if (currentCascade && currentCascade->owner == dispatching) {
         auto& cascade = *currentCascade;
         if (!cascade.attempted) {
@@ -3923,7 +4151,23 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         if (!snowAllowed && runtime.snowCoverFrame != UINT64_MAX &&
             renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
             runtime.ClearSnowCoverSrvs();
-        original(pass, technique, alphaTest, flags);
+        if (whitelist_census::sampling && pass && pass->geometry) {
+            auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
+            const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+            const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
+            const auto t0 = std::chrono::steady_clock::now();
+            original(pass, technique, alphaTest, flags);
+            const auto dt = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            if (acc && !fp) {
+                whitelist_census::Observe(*pass, technique, alphaTest, mode, dt);
+            }
+        } else {
+            if (!whitelist_census::sampling && whitelist_census::activeFrame.load(std::memory_order_relaxed)) {
+                whitelist_census::offThreadDraws.fetch_add(1u, std::memory_order_relaxed);
+            }
+            original(pass, technique, alphaTest, flags);
+        }
         if (lighting && observingWorld == sample && sample->Observe())
             observingWorld = nullptr;
         if (captureSnow && runtime.snowCoverFrame != runtime.frameNumber)
@@ -4776,9 +5020,21 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (!worldMapPass && !f.parentLod && !runtime.photoMode.state.handoffMode)
         f.grassLeaving = runtime.grassHandoff.Leaving();
     if (!worldMapPass) {
-        f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
-                              ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
-                              : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
+        if (!reflection && !runtime.handoffSuppressActive.load(std::memory_order_relaxed) &&
+            runtime.whitelistSuppressActive.load(std::memory_order_relaxed) && !runtime.whitelistFormIds.empty()) {
+            runtime.whitelistLiveNativeFormIds.clear();
+            runtime.whitelistLiveNativeFormIds.reserve(runtime.liveNativeFormIds.size());
+            for (const std::uint32_t fid : runtime.liveNativeFormIds) {
+                if (!runtime.whitelistFormSet.contains(fid))
+                    runtime.whitelistLiveNativeFormIds.push_back(fid);
+            }
+            f.hiddenFormIds = std::span<const std::uint32_t>(runtime.whitelistLiveNativeFormIds);
+            f.activeCellWhitelistForms = std::span<const std::uint32_t>(runtime.whitelistFormIds);
+        } else {
+            f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
+                                  ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
+                                  : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
+        }
         // This also runs in child worlds, which bypass UpdateLiveNativeRefs.
         // A detached or culled proxy immediately gives the cooked pieces back.
         const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
@@ -5346,10 +5602,14 @@ void Finish(Accumulator* self, std::uint32_t flags) {
     const bool isReflection = mode == Mode::kWaterReflectionPass;
     ShadowCamera preFinishShadow{};
     WorldObservation observation{};
+    bool isAuxNormal = false;
     if (isMainWorld || isReflection) {
         if (auto* shadow = RE::BSGraphics::RendererShadowState::GetSingleton()) {
             auto& d = shadow->GetRuntimeData();
             preFinishShadow = {d.cameraData.getEye(0), d.posAdjust.getEye(0), d.previousPosAdjust.getEye(0), true};
+            if (isMainWorld && d.renderTargets[0] != RE::RENDER_TARGETS::kMAIN) {
+                isAuxNormal = true;
+            }
             if (isMainWorld && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() &&
                 (runtime.settings.enabled || (runtime.activeAtStart && census::CaptureRequested())) &&
                 runtime.haveDevice && runtime.context && !runtime.stopped &&
@@ -5377,6 +5637,7 @@ void Finish(Accumulator* self, std::uint32_t flags) {
     auto* previous = std::exchange(dispatching, self);
     auto* outer = std::exchange(currentCascade, nullptr);
     auto* outerObservation = std::exchange(observingWorld, observation.renderer ? &observation : nullptr);
+    const bool outerAuxWorld = std::exchange(tlsAuxWorldPass, isAuxNormal);
     {
         const bool onRender = renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId();
         const auto part = isMainWorld    ? FrameHitch::Part::World
@@ -5385,6 +5646,7 @@ void Finish(Accumulator* self, std::uint32_t flags) {
         const HitchScope finishScope(part, onRender);
         origFinish.load()(self, flags);
     }
+    tlsAuxWorldPass = outerAuxWorld;
     observingWorld = outerObservation;
     currentCascade = outer;
     dispatching = previous;
@@ -6086,6 +6348,7 @@ void InvalidateWorld(bool loadingSave) {
     runtime.reflectionFilterEnabled.store(false, std::memory_order_relaxed);
     cellsDirty.store(true);
     liveNativeRefsDirty.store(true, std::memory_order_relaxed);
+    whitelistDirty.store(true, std::memory_order_relaxed);
     shadowRegistryDirty.store(true);
     resetPending.store(true);
 }

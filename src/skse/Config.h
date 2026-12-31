@@ -127,6 +127,11 @@ struct Config {
     std::uint32_t traversalRun = 0;
     bool benchmarkReferenceOnly = false;
     bool activeCellStaticNanite = false; // Startup-only, experimental static draws and reference probes.
+    bool activeCellWhitelistCensus = false; // Opt-in read-only active-cell static-opaque opportunity census (zero suppression).
+    bool activeCellWhitelist = false; // Opt-in live 0-horizon active-cell static-opaque whitelist replacement (default OFF, hot-toggleable).
+    std::uint32_t activeCellWhitelistScope = 1; // 1 = primary static-opaque (mountains/rocks/architecture), 2 = all strict exterior statics.
+    bool activeCellWhitelistAllowEnvMap = true; // Allow kEnvMap/kProjectedUV when ActiveCellWhitelist=true (still blocks glow/emissive/parallax/PBR).
+    std::uint32_t activeCellWhitelistMinRing = 1; // Minimum active-cell Chebyshev ring (0 = full 0-150m grid, 1 = Ring 1/2 + skyCell [default]).
     std::uint32_t captureFrame = 0;
     bool captureSceneColor = false;
     ImageTraceMode captureImageStages = ImageTraceMode::Off;
@@ -240,6 +245,12 @@ struct Config {
     bool enablePointSpotShadowBatching = false;
     bool shadowBatchIncludeTrees = true;
     bool shadowBatchIncludeAlphaTest = false;
+    // Track A (opt-in default-OFF): Nanite Cluster-DAG shadow LOD, SW micro-tri shadow raster, VSM-lite page cache, Multi-View culling.
+    bool naniteShadowLod = false;
+    float naniteShadowErrorTexels = 1.0f;
+    bool naniteShadowSwRaster = false;
+    bool naniteVsmPageCache = false;
+    bool multiViewCull = false;
     // Sync Skyrim's kMAIN_COPY / kPOST_ZPREPASS_COPY textures after compositing Nanite into kMAIN / kMAIN_DSV.
     bool syncMainCopies = true;
     // Frozen-camera diagnostics. HideNamed requires an exact, nonempty geometry name.
@@ -268,6 +279,8 @@ struct Config {
         benchmarkReferenceOnly = passive;
         if (!passive) return;
         enabled = forceVanillaLODSuppression = enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
+        activeCellWhitelist = false;
+        activeCellWhitelistCensus = false;
         captureFrame = 0;
         captureSceneColor = false;
         captureImageStages = ImageTraceMode::Off;

@@ -175,6 +175,41 @@ TEST_CASE("Atlas upload keeps every decoded mip across both banks", "[gpu][atlas
     }
 }
 
+TEST_CASE("Unused grass alpha stays out of the half-size BC1 bank", "[gpu][atlas-upload]")
+{
+    viewer::Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.resize(2);
+    asset.materials[0].flags = kMaterialFlagAlphaTest;
+    scene.assetDiffuseSlices = {{1, 3}}; // Slice 2 has alpha but no grass consumer.
+    GrassLod lod;
+    const auto layout = viewer::PrepareDiffuseUpload(Source(4, AtlasKind::Diffuse), scene, {}, lod, true);
+    CHECK(layout.DeviceSlice(2) < kAtlasBankSize);
+    CHECK_FALSE(layout.DroppedAlpha(2));
+    CHECK(layout.DeviceSlice(3) == kAtlasBankSize);
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context, 0);
+    const auto views = layout.Upload(device.Get(), true);
+    REQUIRE(views[1]);
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    views[1]->GetDesc(&desc);
+    CHECK(desc.Format == DXGI_FORMAT_BC1_UNORM);
+    CHECK(desc.Texture2DArray.MipLevels == 3);
+}
+
+TEST_CASE("Full-size cutouts take priority when unused alpha cannot fit in bank zero", "[gpu][atlas-upload]")
+{
+    // Bank 0 fits the fallback and all cutouts, leaving no room for slice 2.
+    std::vector<std::uint8_t> keepFull(kAtlasBankSize + 2, 1);
+    keepFull[0] = keepFull[2] = keepFull[3] = 0;
+    const AtlasUpload layout(Source(kAtlasBankSize + 2, AtlasKind::Diffuse), {}, keepFull);
+    CHECK(layout.DeviceSlice(kAtlasBankSize + 1) < kAtlasBankSize);
+    CHECK(layout.DeviceSlice(2) == kAtlasBankSize);
+    CHECK(layout.DeviceSlice(3) == kAtlasBankSize + 1);
+    CHECK(layout.BytesSaved() == 0);
+}
+
 TEST_CASE("Small cards keep cutouts full size while forced half reduces every bank", "[gpu][atlas-upload]")
 {
     ComPtr<ID3D11Device> device;

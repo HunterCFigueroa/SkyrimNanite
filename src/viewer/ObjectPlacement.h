@@ -8,6 +8,26 @@ namespace snan::viewer {
 // handoff. A mismatched or disabled placement must keep its native owner.
 enum class PlacementCoverage { Missing, Unavailable, Eligible };
 
+// Read-only parity status comparing a live Skyrim TESObjectREFR against the
+// committed cooked world.swld scene (used for BOS/transform/material verification).
+enum class CookedMatchStatus : std::uint8_t {
+    Missing,           // FormID not in cooked world.swld
+    DisabledCondition, // Enable-parent condition currently false
+    BaseMismatch,      // Live baseFormId != cooked baseFormId (e.g. runtime BOS swap)
+    TransformMismatch, // Live position or scale diverges from cooked placement
+    AnimatedOrQuest,   // Cooked instance has spin animation or questTree flag
+    Matched            // Exact cooked match (formId, baseFormId, position, scale, condition)
+};
+
+struct CookedPlacementQuery {
+    CookedMatchStatus status = CookedMatchStatus::Missing;
+    std::uint32_t instanceCount = 0;
+    std::uint32_t materialFlagsOr = 0;
+    std::uint32_t worldFlags = 0;
+    bool hasSnow = false;
+    bool inObjectPlacements = false;
+};
+
 // One row for each piece of an ordinary placed object. The index is local
 // to the committed scene. No game pointers or runtime state enter the cook.
 struct ObjectPlacement {

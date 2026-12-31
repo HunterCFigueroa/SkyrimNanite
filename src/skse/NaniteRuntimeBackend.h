@@ -25,9 +25,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -228,10 +230,20 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     viewer::PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const override {
         return IsDatasetReady() ? renderer_.PhotoCoverage(form, cell) : viewer::PlacementCoverage::Missing;
     }
+    viewer::CookedPlacementQuery QueryCookedPlacement(
+        std::uint32_t formId, std::uint32_t baseFormId,
+        const std::array<float, 3>& pos, const std::array<float, 3>& rot, float scale) const noexcept override {
+        return IsDatasetReady() ? renderer_.QueryCookedPlacement(formId, baseFormId, pos, rot, scale)
+                                : viewer::CookedPlacementQuery{};
+    }
+    std::uint32_t ActiveXorInstanceCount() const noexcept override {
+        return IsDatasetReady() ? renderer_.ActiveXorInstanceCount() : 0u;
+    }
 
     // Stage 3a: Active-grid static shadow cascade batching
     void OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData> meshes,
-                                    std::vector<snan::ShadowInstanceData> instances) override;
+                                    std::vector<snan::ShadowInstanceData> instances,
+                                    bool useDag = false) override;
     void OnActiveShadowSceneCleared() override;
     void OnShadowInstanceEvicted(std::uint32_t instanceIndex) override;
     void OnRenderShadowCascade(const ShadowCascadeSnapshot& cascade) override;
@@ -240,6 +252,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     }
     std::uint32_t ResolveShadowDiffuseAtlasSlice(std::string_view diffusePath) const override;
     bool IsShadowBatcherReady() const override;
+    [[nodiscard]] bool IsShadowDagMode() const noexcept { return shadowBatcher_.IsDagMode(); }
+    [[nodiscard]] bool IsShadowInstanceHiddenForTests(std::uint32_t idx) const noexcept { return shadowBatcher_.IsInstanceHidden(idx); }
+    bool WaitForPendingShadowDagForTests();
 
     [[nodiscard]] bool IsRendererReady() const noexcept {
         return initialized_;
@@ -330,6 +345,39 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         double loadMs{};
         bool Prepare(viewer::D3D11NaniteRenderer& target, std::stop_token stop = {});
     };
+    struct ShadowDagJob;
+    struct PendingShadowDag;
+    struct ShadowDagCacheKey {
+        std::uint64_t h1{}, h2{};
+        std::uint32_t vertCount{}, idxCount{}, flags{}, alphaBits{};
+        bool operator==(const ShadowDagCacheKey&) const = default;
+    };
+    struct ShadowDagCacheEntry {
+        std::shared_ptr<const SnanAsset> asset;
+        std::size_t bytes{};
+        std::list<ShadowDagCacheKey>::iterator lruIt;
+        std::uint64_t lastUseGen{};
+    };
+    struct ShadowDagCacheKeyHash {
+        std::size_t operator()(const ShadowDagCacheKey& k) const noexcept {
+            std::uint64_t x = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ull);
+            x ^= (static_cast<std::uint64_t>(k.vertCount) << 32u) | k.idxCount;
+            x ^= (static_cast<std::uint64_t>(k.flags) << 32u) | k.alphaBits;
+            x ^= x >> 33u;
+            x *= 0xff51afd7ed558ccdull;
+            x ^= x >> 33u;
+            return static_cast<std::size_t>(x);
+        }
+    };
+    static constexpr std::size_t kMaxShadowDagCacheEntries = 8192u;
+    static constexpr std::size_t kMaxShadowDagCacheBytes = 256ull * 1024ull * 1024ull;
+    static ShadowDagCacheKey HashShadowMesh(const snan::ShadowMeshData& m) noexcept;
+    static std::size_t EstimateShadowAssetBytes(const SnanAsset& asset) noexcept;
+    void RequestAsyncShadowShaderPrewarm();
+    void CancelPendingShadowDag();
+    void ShutdownShadowDagWorker();
+    void RunShadowDagWorker();
+    void PollPendingShadowDag();
     void StartLoad(std::uint32_t worldspaceFormId, const Config& settings,
                    std::shared_ptr<const ExteriorUpload> suspended = {});
     void StopLoaders();
@@ -386,6 +434,26 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::array<std::uint64_t, kMaxShadowCascades> shadowPasses_{};
     std::array<std::uint64_t, kMaxShadowCascades> shadowSuppressedTotal_{};
     std::uint64_t shadowEvictionsTotal_{};
+    std::thread shadowDagWorker_;
+    std::condition_variable shadowDagCv_;
+    std::condition_variable shadowDagIdleCv_;
+    bool shadowDagStopRequested_{false};
+    bool shadowDagWorkerBusy_{false};
+    bool shadowDagPrewarmOnly_{false};
+    std::unique_ptr<ShadowDagJob> queuedShadowDagJob_;
+    std::atomic<std::uint64_t> shadowDagGeneration_{0};
+    std::atomic<bool> shadowDagInFlight_{false};
+    std::atomic<bool> shadowDagReady_{false};
+    std::atomic<bool> shadowDagBlobsPrewarmed_{false};
+    std::atomic<bool> shadowDagPrewarmRequested_{false};
+    bool sunDagErrLogged_{false};
+    mutable std::mutex shadowDagLock_;
+    std::unique_ptr<PendingShadowDag> pendingShadowDag_;
+    std::vector<std::uint32_t> shadowPendingEvictions_;
+    mutable std::mutex shadowDagCacheLock_;
+    std::unordered_map<ShadowDagCacheKey, ShadowDagCacheEntry, ShadowDagCacheKeyHash> shadowDagCache_;
+    std::list<ShadowDagCacheKey> shadowDagCacheLru_;
+    std::size_t shadowDagCacheBytes_{0};
     bool gpuStatsLogged_{};
     bool grassFallbackLogged_{};
     bool terrainActive_{};

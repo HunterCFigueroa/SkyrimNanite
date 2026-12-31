@@ -289,11 +289,26 @@ struct NaniteRuntimeBackend::ExteriorUpload {
     }
 };
 
+struct NaniteRuntimeBackend::ShadowDagJob {
+    std::uint64_t generation{};
+    std::vector<snan::ShadowMeshData> meshes;
+    std::vector<snan::ShadowInstanceData> instances;
+};
+
+struct NaniteRuntimeBackend::PendingShadowDag {
+    std::uint64_t generation{};
+    viewer::PreparedDagScenePtr prepared;
+    std::size_t meshCount{};
+    std::size_t cacheHits{};
+    double buildMs{};
+};
+
 NaniteRuntimeBackend::NaniteRuntimeBackend(std::filesystem::path dataDir, std::filesystem::path captureDir)
     : dataDir_(std::move(dataDir)), captureDir_(std::move(captureDir)) {}
 
 NaniteRuntimeBackend::~NaniteRuntimeBackend() {
     photoSources_.Shutdown();
+    ShutdownShadowDagWorker();
     StopLoaders();
     shadowBatcher_.Shutdown();
     renderer_.Shutdown();
@@ -432,6 +447,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.mainFrameNumber = f.frameNumber;
     if (!worldMap && !f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
         p.objectHandoff = f.objectHandoff;
+    if (!worldMap && !f.parentLod && mainLit && !f.fullGeometry && !f.activeCellWhitelistForms.empty())
+        p.activeCellWhitelistForms = f.activeCellWhitelistForms;
     if (!worldMap && p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
     const bool inspect = f.settings.debugMode && !reflection && !f.isWaterReflectionPass;
     if (p.smoothCellHandoff || p.distantSunShadows || (inspect && f.settings.debugSplitSweep))
@@ -540,6 +557,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.unifiedVisBuffer = f.settings.unifiedVisBuffer && !worldMap;
     p.streamedMaterials = f.settings.streamedMaterials && !worldMap;
     p.gpuBvhCull = f.settings.gpuBvhCull && !worldMap;
+    p.naniteShadowLod = f.settings.naniteShadowLod;
+    p.naniteShadowErrorTexels = f.settings.naniteShadowErrorTexels;
     p.enableBackfaceCone = true;
     p.errorThresholdPx = worldMap ? ResolveMapErrorThresholdPx(f.settings.errorThresholdPx) : f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;
@@ -668,10 +687,31 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     }
     std::string shadowError;
     shadowInitialized_ = shadowBatcher_.Initialize(device, context, shaders, &shadowError);
-    if (shadowInitialized_)
+    sunDagErrLogged_ = false;
+    if (shadowInitialized_) {
         spdlog::info("Stage 3a shadow cascade batcher ready (shaders {})", autocook::Utf8(shaders));
-    else
+        if (settings.naniteShadowLod || settings.naniteShadowSwRaster || settings.naniteVsmPageCache) {
+            std::string dagErr;
+            if (!shadowBatcher_.PrewarmDagShaders(&dagErr)) {
+                spdlog::warn("Stage 3a Cluster-DAG shadow shader prewarm failed: {}", dagErr);
+            }
+            if ((settings.naniteShadowSwRaster || settings.naniteVsmPageCache) &&
+                !shadowBatcher_.PrewarmM2Shaders(settings.naniteShadowSwRaster, settings.naniteVsmPageCache, &dagErr)) {
+                spdlog::warn("Stage 3a M2 shadow shader prewarm failed: {}", dagErr);
+            }
+        }
+    } else {
         spdlog::warn("Stage 3a shadow cascade batcher unavailable (vanilla shadows stay active): {}", shadowError);
+    }
+    if (initialized_ && settings.naniteShadowLod) {
+        std::string sunDagErr;
+        if (!renderer_.PrewarmSunDagShaders(&sunDagErr)) {
+            spdlog::warn("DistantSun Cluster-DAG shader prewarm failed: {}", sunDagErr);
+            sunDagErrLogged_ = true;
+        }
+        shadowDagPrewarmRequested_.store(true, std::memory_order_release);
+        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+    }
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
@@ -1979,6 +2019,10 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             throw std::runtime_error(std::format("the graphics device was already lost (0x{:08X}) before Main pass #1",
                                                  static_cast<unsigned>(lost)));
     }
+    if (params.naniteShadowLod && !shadowDagBlobsPrewarmed_.load(std::memory_order_acquire)) {
+        RequestAsyncShadowShaderPrewarm();
+        params.naniteShadowLod = false; // Stay on legacy DistantSun until off-thread DXBC precompile completes.
+    }
     const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
     if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
         !std::isfinite(frame.viewport.Width) || !std::isfinite(frame.viewport.Height) ||
@@ -1995,6 +2039,10 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                          frame.viewport.TopLeftX, frame.viewport.TopLeftY, frame.viewport.Width,
                          frame.viewport.Height, frame.boundViewportCount, frame.viewportSynthesized, params.zNear);
         return;
+    }
+    if (!sunDagErrLogged_ && !renderer_.LastSunDagError().empty()) {
+        sunDagErrLogged_ = true;
+        spdlog::warn("DistantSun Cluster-DAG shader failure (using legacy DistantSun): {}", renderer_.LastSunDagError());
     }
     if (static float bias{}; std::exchange(bias, renderer_.UpscalerMipBias()) != renderer_.UpscalerMipBias())
         spdlog::info("Distant rock and walls use the upscaler's mip bias {}", renderer_.UpscalerMipBias());
@@ -2307,6 +2355,16 @@ void NaniteRuntimeBackend::OnShutdown() {
     lastParityMask_ = 0xFFFFFFFFu;
     photoSources_.Shutdown();
     sourceCatalog_.reset();
+    ShutdownShadowDagWorker();
+    {
+        std::scoped_lock lock(shadowDagCacheLock_);
+        shadowDagCache_.clear();
+        shadowDagCacheLru_.clear();
+        shadowDagCacheBytes_ = 0;
+    }
+    shadowDagBlobsPrewarmed_.store(false, std::memory_order_release);
+    shadowDagPrewarmRequested_.store(false, std::memory_order_release);
+    sunDagErrLogged_ = false;
     StopLoaders();
     handoff_ = {};
     upload_.reset();
@@ -2357,6 +2415,7 @@ bool NaniteRuntimeBackend::IsDatasetReady() const {
 void NaniteRuntimeBackend::PollPendingDataset(const Config& settings) {
     if (initialized_ && requestedWorld_)
         UploadPendingDataset(settings);
+    PollPendingShadowDag();
 }
 
 bool NaniteRuntimeBackend::HasPendingDataset() const {
@@ -2368,8 +2427,351 @@ bool NaniteRuntimeBackend::IsResumedReady() const {
     return resumedReady_;
 }
 
+NaniteRuntimeBackend::ShadowDagCacheKey NaniteRuntimeBackend::HashShadowMesh(const snan::ShadowMeshData& m) noexcept {
+    auto fnv64 = [](std::uint64_t seed, const void* data, std::size_t bytes) noexcept {
+        std::uint64_t h = seed;
+        const auto* p = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0; i < bytes; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+    ShadowDagCacheKey k{};
+    k.vertCount = static_cast<std::uint32_t>(m.vertices.size());
+    k.idxCount = static_cast<std::uint32_t>(m.indices.size());
+    k.flags = (m.isAlphaTest ? 1u : 0u) | (m.isDoubleSided ? 2u : 0u);
+    std::memcpy(&k.alphaBits, &m.alphaThreshold, sizeof(k.alphaBits));
+    std::uint64_t h1 = 14695981039346656037ull;
+    std::uint64_t h2 = 0x9E3779B97F4A7C15ull;
+    if (!m.vertices.empty()) {
+        h1 = fnv64(h1, m.vertices.data(), m.vertices.size() * sizeof(snan::ShadowVertex));
+        h2 = fnv64(h2, m.vertices.data(), m.vertices.size() * sizeof(snan::ShadowVertex));
+    }
+    if (!m.indices.empty()) {
+        h1 = fnv64(h1 ^ 0x517CC1B727220A95ull, m.indices.data(), m.indices.size() * sizeof(std::uint32_t));
+        h2 = fnv64(h2 ^ 0xBF58476D1CE4E5B9ull, m.indices.data(), m.indices.size() * sizeof(std::uint32_t));
+    }
+    k.h1 = h1;
+    k.h2 = h2;
+    return k;
+}
+
+std::size_t NaniteRuntimeBackend::EstimateShadowAssetBytes(const SnanAsset& a) noexcept {
+    return sizeof(SnanAsset) +
+           a.vertices.size() * sizeof(SnanGpuVertex) +
+           a.packedTriangles.size() * sizeof(std::uint32_t) +
+           a.clusters.size() * sizeof(SnanGpuCluster) +
+           a.groups.size() * sizeof(SnanGpuGroup) +
+           a.materials.size() * sizeof(SnanMaterialRecord);
+}
+
+void NaniteRuntimeBackend::RequestAsyncShadowShaderPrewarm() {
+    if (shadowDagBlobsPrewarmed_.load(std::memory_order_acquire) ||
+        shadowDagPrewarmRequested_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    try {
+        std::scoped_lock lock(shadowDagLock_);
+        if (!shadowDagWorker_.joinable()) {
+            shadowDagStopRequested_ = false;
+            shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
+        }
+        shadowDagPrewarmOnly_ = true;
+    } catch (const std::exception& e) {
+        spdlog::warn("Stage 3a shadow shader prewarm thread start failed ({}); falling back to inline compile", e.what());
+        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+        return;
+    } catch (...) {
+        spdlog::warn("Stage 3a shadow shader prewarm thread start failed; falling back to inline compile");
+        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+        return;
+    }
+    shadowDagCv_.notify_one();
+}
+
+void NaniteRuntimeBackend::CancelPendingShadowDag() {
+    shadowDagGeneration_.fetch_add(1u, std::memory_order_acq_rel);
+    std::scoped_lock lock(shadowDagLock_);
+    queuedShadowDagJob_.reset();
+    pendingShadowDag_.reset();
+    shadowPendingEvictions_.clear();
+    shadowDagReady_.store(false, std::memory_order_release);
+    shadowDagInFlight_.store(false, std::memory_order_release);
+}
+
+void NaniteRuntimeBackend::ShutdownShadowDagWorker() {
+    shadowDagGeneration_.fetch_add(1u, std::memory_order_acq_rel);
+    {
+        std::scoped_lock lock(shadowDagLock_);
+        shadowDagStopRequested_ = true;
+        shadowDagPrewarmOnly_ = false;
+        queuedShadowDagJob_.reset();
+        pendingShadowDag_.reset();
+        shadowPendingEvictions_.clear();
+        shadowDagReady_.store(false, std::memory_order_release);
+        shadowDagInFlight_.store(false, std::memory_order_release);
+    }
+    shadowDagCv_.notify_all();
+    if (shadowDagWorker_.joinable()) {
+        shadowDagWorker_.join();
+    }
+    std::scoped_lock lock(shadowDagLock_);
+    shadowDagStopRequested_ = false;
+    shadowDagWorkerBusy_ = false;
+}
+
+void NaniteRuntimeBackend::RunShadowDagWorker() {
+    for (;;) {
+        std::unique_ptr<ShadowDagJob> job;
+        bool prewarmOnly = false;
+        {
+            std::unique_lock lock(shadowDagLock_);
+            shadowDagCv_.wait(lock, [&] {
+                return shadowDagStopRequested_ || queuedShadowDagJob_ != nullptr || shadowDagPrewarmOnly_;
+            });
+            if (shadowDagStopRequested_) {
+                return;
+            }
+            job = std::move(queuedShadowDagJob_);
+            prewarmOnly = shadowDagPrewarmOnly_;
+            shadowDagPrewarmOnly_ = false;
+            shadowDagWorkerBusy_ = true;
+        }
+
+        const auto clearBusy = [&]() {
+            std::scoped_lock lock(shadowDagLock_);
+            shadowDagWorkerBusy_ = false;
+            shadowDagIdleCv_.notify_all();
+        };
+
+        try {
+            // Precompile DAG & DistantSun shader bytecode into the process-local DXBC cache off the render
+            // thread so even a live F8 toggle incurs near-zero shader compile hitch on the render thread.
+            if (!shadowDagBlobsPrewarmed_.load(std::memory_order_acquire)) {
+                const auto shaderDir = dataDir_ / "Shaders";
+                std::string blobErr;
+                if (!viewer::ShadowCascadeBatcher::PrecompileDagShaderBlobs(shaderDir, &blobErr, true)) {
+                    spdlog::warn("Stage 3a async DAG shader precompile failed: {}", blobErr);
+                }
+                std::string sunErr;
+                if (!viewer::D3D11NaniteRenderer::PrecompileSunDagBlobs(shaderDir, &sunErr)) {
+                    spdlog::warn("DistantSun async DAG shader precompile failed: {}", sunErr);
+                }
+                shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+            }
+            if (!job) {
+                (void)prewarmOnly;
+                clearBusy();
+                continue;
+            }
+
+            const std::uint64_t gen = job->generation;
+            const auto t0 = std::chrono::steady_clock::now();
+
+            const std::size_t meshCount = job->meshes.size();
+            std::vector<std::shared_ptr<const SnanAsset>> assetPtrs(meshCount);
+            std::vector<std::vector<std::uint32_t>> diffuseSlices(meshCount);
+            std::size_t cacheHits = 0u;
+            bool aborted = false;
+            bool failed = false;
+
+            for (std::size_t m = 0; m < meshCount; ++m) {
+                if (gen != shadowDagGeneration_.load(std::memory_order_acquire)) {
+                    aborted = true;
+                    break;
+                }
+                diffuseSlices[m] = {job->meshes[m].diffuseAtlasSlice};
+                const ShadowDagCacheKey key = HashShadowMesh(job->meshes[m]);
+                std::shared_ptr<const SnanAsset> cached;
+                {
+                    std::scoped_lock lock(shadowDagCacheLock_);
+                    if (const auto it = shadowDagCache_.find(key); it != shadowDagCache_.end()) {
+                        it->second.lastUseGen = gen;
+                        shadowDagCacheLru_.splice(shadowDagCacheLru_.begin(), shadowDagCacheLru_, it->second.lruIt);
+                        cached = it->second.asset;
+                    }
+                }
+                if (cached) {
+                    assetPtrs[m] = std::move(cached);
+                    ++cacheHits;
+                    continue;
+                }
+                SnanAsset built;
+                std::string meshErr;
+                if (!viewer::ShadowCascadeBatcher::BuildShadowDagFromMesh(job->meshes[m], built, &meshErr)) {
+                    spdlog::warn("Stage 3a async Cluster-DAG build failed on mesh {} ({}); keeping flat shadow batcher", m, meshErr);
+                    failed = true;
+                    break;
+                }
+                if (gen != shadowDagGeneration_.load(std::memory_order_acquire)) {
+                    aborted = true;
+                    break;
+                }
+                const std::size_t bytes = EstimateShadowAssetBytes(built);
+                auto shared = std::make_shared<const SnanAsset>(std::move(built));
+                assetPtrs[m] = shared;
+                if (bytes <= kMaxShadowDagCacheBytes) {
+                    std::scoped_lock lock(shadowDagCacheLock_);
+                    if (shadowDagCache_.find(key) == shadowDagCache_.end()) {
+                        // Evict least-recently-used entries from older generations first; never evict
+                        // meshes already used in the current rebuild pass so oversized scenes keep hot hits.
+                        auto rev = shadowDagCacheLru_.rbegin();
+                        while ((shadowDagCache_.size() >= kMaxShadowDagCacheEntries ||
+                                shadowDagCacheBytes_ + bytes > kMaxShadowDagCacheBytes) &&
+                               rev != shadowDagCacheLru_.rend()) {
+                            const auto victim = shadowDagCache_.find(*rev);
+                            if (victim == shadowDagCache_.end()) {
+                                rev = std::make_reverse_iterator(shadowDagCacheLru_.erase(std::next(rev).base()));
+                                continue;
+                            }
+                            if (victim->second.lastUseGen == gen) {
+                                ++rev;
+                                continue;
+                            }
+                            shadowDagCacheBytes_ -= std::min(shadowDagCacheBytes_, victim->second.bytes);
+                            const auto fwdIt = std::next(rev).base();
+                            rev = std::make_reverse_iterator(shadowDagCacheLru_.erase(fwdIt));
+                            shadowDagCache_.erase(victim);
+                        }
+                        if (shadowDagCache_.size() < kMaxShadowDagCacheEntries &&
+                            shadowDagCacheBytes_ + bytes <= kMaxShadowDagCacheBytes) {
+                            shadowDagCacheLru_.push_front(key);
+                            shadowDagCache_.emplace(key, ShadowDagCacheEntry{std::move(shared), bytes, shadowDagCacheLru_.begin(), gen});
+                            shadowDagCacheBytes_ += bytes;
+                        }
+                    }
+                }
+            }
+
+            if (!aborted && !failed && gen == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                std::vector<ShadowDagInstanceData> dagInstances;
+                dagInstances.reserve(job->instances.size());
+                for (const auto& inst : job->instances) {
+                    if (inst.meshIndex >= meshCount) {
+                        failed = true;
+                        break;
+                    }
+                    ShadowDagInstanceData di{};
+                    di.assetIndex = inst.meshIndex;
+                    di.worldRow0 = inst.worldRow0;
+                    di.worldRow1 = inst.worldRow1;
+                    di.worldRow2 = inst.worldRow2;
+                    di.worldSphere = inst.worldSphere;
+                    di.maxScale = 0.0f;
+                    di.flags = inst.flags & (kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided | kShadowFlagAlphaTest);
+                    dagInstances.push_back(di);
+                }
+
+                if (!failed) {
+                    std::string prepErr;
+                    auto prepared = viewer::ShadowCascadeBatcher::PrepareDagSceneCpu(
+                        assetPtrs, diffuseSlices, dagInstances, &prepErr, &shadowDagGeneration_, gen);
+                    if (!prepared) {
+                        if (gen == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                            spdlog::warn("Stage 3a async Cluster-DAG pack failed ({}); keeping flat shadow batcher", prepErr);
+                            failed = true;
+                        } else {
+                            aborted = true;
+                        }
+                    } else {
+                        auto result = std::make_unique<PendingShadowDag>();
+                        result->generation = gen;
+                        result->prepared = std::move(prepared);
+                        result->meshCount = meshCount;
+                        result->cacheHits = cacheHits;
+                        result->buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+                        std::scoped_lock lock(shadowDagLock_);
+                        if (!shadowDagStopRequested_ && gen == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                            pendingShadowDag_ = std::move(result);
+                            shadowDagReady_.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+
+            if (failed) {
+                std::scoped_lock lock(shadowDagLock_);
+                if (gen == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                    shadowDagInFlight_.store(false, std::memory_order_release);
+                }
+            }
+        } catch (const std::exception& e) {
+            spdlog::warn("Stage 3a async Cluster-DAG worker exception ({}); keeping flat shadow batcher", e.what());
+            std::scoped_lock lock(shadowDagLock_);
+            if (job && job->generation == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                shadowDagInFlight_.store(false, std::memory_order_release);
+            }
+        } catch (...) {
+            spdlog::warn("Stage 3a async Cluster-DAG worker unknown exception; keeping flat shadow batcher");
+            std::scoped_lock lock(shadowDagLock_);
+            if (job && job->generation == shadowDagGeneration_.load(std::memory_order_acquire)) {
+                shadowDagInFlight_.store(false, std::memory_order_release);
+            }
+        }
+        clearBusy();
+    }
+}
+
+void NaniteRuntimeBackend::PollPendingShadowDag() {
+    if (!shadowDagReady_.load(std::memory_order_acquire) || !shadowInitialized_)
+        return;
+    std::unique_ptr<PendingShadowDag> pending;
+    std::vector<std::uint32_t> evictions;
+    {
+        std::scoped_lock lock(shadowDagLock_);
+        pending = std::move(pendingShadowDag_);
+        evictions = std::move(shadowPendingEvictions_);
+        shadowDagReady_.store(false, std::memory_order_release);
+    }
+    if (!pending || !pending->prepared || pending->generation != shadowDagGeneration_.load(std::memory_order_acquire)) {
+        shadowDagInFlight_.store(false, std::memory_order_release);
+        return;
+    }
+    const auto tUpload = std::chrono::steady_clock::now();
+    std::string error;
+    if (!shadowBatcher_.UploadPreparedDagScene(*pending->prepared, &error)) {
+        spdlog::warn("Stage 3a Cluster-DAG shadow upload failed ({}); keeping flat shadow batcher", error);
+        shadowDagInFlight_.store(false, std::memory_order_release);
+        return;
+    }
+    const double uploadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tUpload).count();
+    for (std::uint32_t idx : evictions) {
+        shadowBatcher_.SetInstanceHidden(idx, true);
+    }
+    {
+        std::scoped_lock lock(shadowDagLock_);
+        for (std::uint32_t idx : shadowPendingEvictions_) {
+            shadowBatcher_.SetInstanceHidden(idx, true);
+        }
+        shadowPendingEvictions_.clear();
+        shadowDagInFlight_.store(false, std::memory_order_release);
+    }
+    shadowReady_.store(shadowBatcher_.HasScene());
+    spdlog::info("Stage 3a shadow scene upgraded to Cluster-DAG ({:.1f} ms worker, {:.1f} ms upload, cache hits={}/{}): "
+                 "{} meshes, {} instances (opaque={}, doubleSided={}, alphaTest={}), {:.2f} MB VRAM",
+                 pending->buildMs, uploadMs, pending->cacheHits, pending->meshCount,
+                 shadowBatcher_.MeshCount(), shadowBatcher_.InstanceCount(), shadowBatcher_.BucketInstanceCount(0),
+                 shadowBatcher_.BucketInstanceCount(1), shadowBatcher_.BucketInstanceCount(2),
+                 static_cast<double>(shadowBatcher_.GpuBytes()) / 1048576.0);
+}
+
+bool NaniteRuntimeBackend::WaitForPendingShadowDagForTests() {
+    {
+        std::unique_lock lock(shadowDagLock_);
+        shadowDagIdleCv_.wait(lock, [&] {
+            return !shadowDagWorkerBusy_ && queuedShadowDagJob_ == nullptr && !shadowDagPrewarmOnly_;
+        });
+    }
+    PollPendingShadowDag();
+    return shadowBatcher_.IsDagMode();
+}
+
 void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData> meshes,
-                                                      std::vector<snan::ShadowInstanceData> instances) {
+                                                      std::vector<snan::ShadowInstanceData> instances,
+                                                      bool useDag) {
+    CancelPendingShadowDag();
     shadowReady_.store(false);
     if (!shadowInitialized_)
         return;
@@ -2377,6 +2779,7 @@ void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMe
         shadowBatcher_.ClearScene();
         return;
     }
+    // Publish the flat scene immediately on the render thread so shadows stay live with minimal hitch.
     std::string error;
     if (!shadowBatcher_.UploadScene(meshes, instances, &error)) {
         spdlog::warn("Stage 3a shadow scene upload failed ({}); vanilla shadow draws stay active", error);
@@ -2387,14 +2790,37 @@ void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMe
     shadowSuppressedTotal_.fill(0);
     shadowEvictionsTotal_ = 0;
     shadowReady_.store(shadowBatcher_.HasScene());
-    spdlog::info("Stage 3a shadow scene on GPU: {} meshes, {} static instances (opaque={}, doubleSided={}, alphaTest={}), "
+    spdlog::info("Stage 3a shadow scene on GPU (flat{}): {} meshes, {} static instances (opaque={}, doubleSided={}, alphaTest={}), "
                  "{:.2f} MB VRAM",
+                 useDag ? ", building Cluster-DAG async" : "",
                  shadowBatcher_.MeshCount(), shadowBatcher_.InstanceCount(), shadowBatcher_.BucketInstanceCount(0),
                  shadowBatcher_.BucketInstanceCount(1), shadowBatcher_.BucketInstanceCount(2),
                  static_cast<double>(shadowBatcher_.GpuBytes()) / 1048576.0);
+
+    if (!useDag || !shadowBatcher_.HasScene())
+        return;
+
+    const std::uint64_t gen = shadowDagGeneration_.load(std::memory_order_acquire);
+    try {
+        std::scoped_lock lock(shadowDagLock_);
+        if (!shadowDagWorker_.joinable()) {
+            shadowDagStopRequested_ = false;
+            shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
+        }
+        queuedShadowDagJob_ = std::make_unique<ShadowDagJob>(ShadowDagJob{gen, std::move(meshes), std::move(instances)});
+        shadowDagInFlight_.store(true, std::memory_order_release);
+    } catch (const std::exception& e) {
+        spdlog::warn("Stage 3a async Cluster-DAG thread start failed ({}); keeping flat shadow batcher", e.what());
+        return;
+    } catch (...) {
+        spdlog::warn("Stage 3a async Cluster-DAG thread start failed; keeping flat shadow batcher");
+        return;
+    }
+    shadowDagCv_.notify_one();
 }
 
 void NaniteRuntimeBackend::OnActiveShadowSceneCleared() {
+    CancelPendingShadowDag();
     shadowReady_.store(false);
     if (shadowInitialized_)
         shadowBatcher_.ClearScene();
@@ -2405,6 +2831,10 @@ void NaniteRuntimeBackend::OnShadowInstanceEvicted(std::uint32_t instanceIndex) 
         return;
     if (shadowBatcher_.SetInstanceHidden(instanceIndex, true))
         ++shadowEvictionsTotal_;
+    if (shadowDagInFlight_.load(std::memory_order_acquire) || shadowDagReady_.load(std::memory_order_acquire)) {
+        std::scoped_lock lock(shadowDagLock_);
+        shadowPendingEvictions_.push_back(instanceIndex);
+    }
 }
 
 bool NaniteRuntimeBackend::ExtractCascadeWorldPlanes(const XMFLOAT4X4& m, const XMFLOAT3& posAdjust,
@@ -2438,6 +2868,7 @@ bool NaniteRuntimeBackend::ExtractCascadeWorldPlanes(const XMFLOAT4X4& m, const 
 void NaniteRuntimeBackend::OnRenderShadowCascade(const ShadowCascadeSnapshot& cascade) {
     if (!shadowInitialized_ || !shadowReady_.load() || !cascade.shadowDSV)
         return;
+    PollPendingShadowDag();
     viewer::ShadowCascadeDesc desc;
     desc.cascadeIndex = std::min(cascade.cascadeIndex, kMaxShadowCascades - 1u);
     desc.viewProjRel = cascade.viewProjRel;
@@ -2467,6 +2898,9 @@ void NaniteRuntimeBackend::OnRenderShadowCascade(const ShadowCascadeSnapshot& ca
     desc.activeInstanceIndices = cascade.suppressedInstanceIndices;
     desc.sourceFrame = cascade.frameNumber;
     desc.sourcePass = shadowPasses_[desc.cascadeIndex] + 1;
+    desc.errorTexels = cascade.settings.naniteShadowErrorTexels;
+    desc.enableSwRaster = cascade.settings.naniteShadowSwRaster;
+    desc.enableVsmPageCache = cascade.settings.naniteVsmPageCache;
 
     if (!shadowBatcher_.RenderCascade(desc))
         return;

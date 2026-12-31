@@ -99,6 +99,17 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     }
     if (gpuBvhCull) hash = (hash ^ 0x42564831u) * 1099511628211ull;
     if (compactStreamingPool) hash = (hash ^ 0x43535031u) * 1099511628211ull;
+    if (activeCellWhitelist) {
+        hash = (hash ^ 0x4143574Cu) * 1099511628211ull;
+        hash = (hash ^ activeCellWhitelistScope) * 1099511628211ull;
+        hash = (hash ^ static_cast<std::uint32_t>(activeCellWhitelistAllowEnvMap)) * 1099511628211ull;
+        hash = (hash ^ activeCellWhitelistMinRing) * 1099511628211ull;
+    }
+    if (naniteShadowLod) hash = (hash ^ 0x4E534C31u) * 1099511628211ull;
+    if (naniteShadowSwRaster) hash = (hash ^ 0x4E535732u) * 1099511628211ull;
+    if (naniteVsmPageCache) hash = (hash ^ 0x4E565332u) * 1099511628211ull;
+    if (naniteShadowLod || naniteShadowSwRaster || naniteVsmPageCache)
+        hash = (hash ^ std::bit_cast<std::uint32_t>(naniteShadowErrorTexels)) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (virtualTerrain) hash = (hash ^ 0x53565432u) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
@@ -500,6 +511,15 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto run = ini.GetLongValue(section, "BenchmarkRun", 0);
     c.benchmarkReferenceOnly = ini.GetBoolValue(section, "BenchmarkReferenceOnly", false);
     c.activeCellStaticNanite = ini.GetBoolValue(section, "ActiveCellStaticNanite", false);
+    c.activeCellWhitelistCensus = ini.GetBoolValue(section, "ActiveCellWhitelistCensus", false);
+    c.activeCellWhitelist = ini.GetBoolValue(section, "ActiveCellWhitelist", false);
+    const auto wlScope = ini.GetLongValue(section, "ActiveCellWhitelistScope", static_cast<long>(c.activeCellWhitelistScope));
+    if (wlScope >= 1 && wlScope <= 2)
+        c.activeCellWhitelistScope = static_cast<std::uint32_t>(wlScope);
+    c.activeCellWhitelistAllowEnvMap = ini.GetBoolValue(section, "ActiveCellWhitelistAllowEnvMap", c.activeCellWhitelistAllowEnvMap);
+    const auto wlRing = ini.GetLongValue(section, "ActiveCellWhitelistMinRing", static_cast<long>(c.activeCellWhitelistMinRing));
+    if (wlRing >= 0 && wlRing <= 2)
+        c.activeCellWhitelistMinRing = static_cast<std::uint32_t>(wlRing);
     const auto traversal = ini.GetLongValue(section, "TraversalRun", 0);
     if (traversal > 0 && run <= 0) c.traversalRun = static_cast<std::uint32_t>(traversal);
     const auto capture = ini.GetLongValue(section, "CaptureFrame", 0);
@@ -572,6 +592,13 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.shadowBatchIncludeTrees = ini.GetBoolValue(section, "ShadowBatchIncludeTrees", c.shadowBatchIncludeTrees);
     c.shadowBatchIncludeAlphaTest =
         ini.GetBoolValue(section, "ShadowBatchIncludeAlphaTest", c.shadowBatchIncludeAlphaTest);
+    c.naniteShadowLod = ini.GetBoolValue(section, "NaniteShadowLod", c.naniteShadowLod);
+    const auto shadowErr = ini.GetDoubleValue(section, "NaniteShadowErrorTexels", c.naniteShadowErrorTexels);
+    if (std::isfinite(shadowErr))
+        c.naniteShadowErrorTexels = static_cast<float>(std::clamp(shadowErr, 0.25, 8.0));
+    c.naniteShadowSwRaster = ini.GetBoolValue(section, "NaniteShadowSwRaster", c.naniteShadowSwRaster);
+    c.naniteVsmPageCache = ini.GetBoolValue(section, "NaniteVsmPageCache", c.naniteVsmPageCache);
+    c.multiViewCull = ini.GetBoolValue(section, "MultiViewCull", c.multiViewCull);
     c.syncMainCopies = ini.GetBoolValue(section, "SyncMainCopies", c.syncMainCopies);
     const auto probe = ini.GetLongValue(section, "RibbonProbe", 0);
     if (probe > 0 && probe <= static_cast<long>(RibbonProbe::HideNamed)) {

@@ -422,3 +422,162 @@ TEST_CASE("Changing cell owners blends only matching surfaces and preserves dept
     CHECK(green(18000, true, false) == 0.f);
     for (const auto& msg : r.DrainDebugMessages()) FAIL_CHECK(msg);
 }
+
+TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invariants", "[gpu][cell-transition][active-cell-whitelist]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    test::MakeDevice(dev, ctx);
+    constexpr UINT size = 64;
+    auto surface = [&](DXGI_FORMAT format, UINT bind) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = d.Height = size;
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.Format = format;
+        d.BindFlags = bind;
+        ComPtr<ID3D11Texture2D> t;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &t)));
+        return t;
+    };
+    const auto color = surface(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET);
+    const auto depthTex = surface(DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL);
+    ComPtr<ID3D11RenderTargetView> mainRtv;
+    ComPtr<ID3D11DepthStencilView> mainDsv;
+    REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(color.Get(), nullptr, &mainRtv)));
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(depthTex.Get(), &dsvDesc, &mainDsv)));
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = cfg.height = size;
+    cfg.chunkCapacity = cfg.candidateCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 4096;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+
+    SnanAsset quad;
+    quad.materials.emplace_back().flags = 0u;
+    auto& g = quad.groups.emplace_back();
+    g.error = std::numeric_limits<float>::max();
+    g.clusterCount = 1;
+    auto& c = quad.clusters.emplace_back();
+    g.radius = c.radius = 2500.f;
+    c.refinedGroup = -1;
+    c.packedCone = 0x7f000000u;
+    c.packedCounts = PackClusterCounts(4, 2);
+    c.packedMeta = PackClusterMeta(0, 0, 0u);
+    c.aabbMin[0] = c.aabbMin[1] = -1200.f;
+    c.aabbMax[0] = c.aabbMax[1] = 1200.f;
+    for (const auto xy : {XMFLOAT2{-1200,-1200}, XMFLOAT2{1200,-1200}, XMFLOAT2{1200,1200}, XMFLOAT2{-1200,1200}}) {
+        auto& v = quad.vertices.emplace_back();
+        v.pos[0] = xy.x;
+        v.pos[1] = xy.y;
+        v.colorRgba8 = 0xffffffffu;
+    }
+    quad.packedTriangles = {0x020100u, 0x030200u};
+    const auto assetId = r.AddAsset(std::move(quad));
+
+    constexpr std::uint32_t kFormA = 0x1001u, kBaseA = 0x2001u;
+    constexpr std::uint32_t kFormCond = 0x1002u, kBaseCond = 0x2002u;
+    const std::uint32_t cellA = CellGridIndex(0, 0);
+    XMFLOAT4X4 worldA;
+    XMStoreFloat4x4(&worldA, XMMatrixTranslation(2048.f, 2048.f, 0.f));
+    const std::uint32_t instA = r.AddInstance(assetId, worldA, cellA, {}, 0u, false, false, {}, 0u, {}, kFormA,
+                                              0u, 0, 0, kBaseA, {0.1f, -0.2f, 1.5f}, 1.25f);
+    // Instance with a cooked enable-parent condition (condition index 1) must fail closed even when enabled.
+    r.AddInstance(assetId, worldA, cellA, {}, 1u, false, false, {}, 0u, {}, kFormCond,
+                  0u, 0, 0, kBaseCond, {0.f, 0.f, 0.f}, 1.0f);
+    const std::array condWords{0xFFFFFFFFu};
+    REQUIRE(r.CommitScene(&err, condWords));
+    REQUIRE(r.SetConditionVisibilityMask(condWords));
+
+    // 1. QueryCookedPlacement: Matched (including 2*pi rotation wraparound) + strict rejections
+    const float kTwoPi = 6.28318530717958647692f;
+    const auto ok = r.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f + kTwoPi, -0.2f - kTwoPi, 1.5f}, 1.25f);
+    CHECK(ok.status == CookedMatchStatus::Matched);
+    CHECK(ok.instanceCount == 1u);
+    CHECK(ok.materialFlagsOr == 0u);
+
+    CHECK(r.QueryCookedPlacement(kFormA, 0x9999u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
+    CHECK(r.QueryCookedPlacement(kFormA, 0u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
+    CHECK(r.QueryCookedPlacement(kFormA, kBaseA, {2060.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::TransformMismatch);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(r.QueryCookedPlacement(kFormA, kBaseA, {qnan, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::TransformMismatch);
+    CHECK(r.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, qnan).status == CookedMatchStatus::TransformMismatch);
+    CHECK(r.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 0.0f).status == CookedMatchStatus::TransformMismatch);
+    CHECK(r.QueryCookedPlacement(kFormCond, kBaseCond, {2048.f, 2048.f, 0.f}, {0.f, 0.f, 0.f}, 1.0f).status == CookedMatchStatus::DisabledCondition);
+    CHECK(r.QueryCookedPlacement(0xDEADBEEFu, kBaseA, {2048.f, 2048.f, 0.f}, {0.f, 0.f, 0.f}, 1.0f).status == CookedMatchStatus::Missing);
+
+    // 2. Merged XOR plane + ObjectHandoff override + dissolve exclusion + reflection skip + clear
+    std::array<std::uint32_t, kCellMaskWords> mask{};
+    mask.fill(~0u);
+    ExternalRenderParams p{};
+    p.mainRTV = mainRtv.Get();
+    p.skyrimDSV = mainDsv.Get();
+    p.rtWidth = p.rtHeight = size;
+    p.viewport = {0.f, 0.f, float(size), float(size), 0.f, 1.f};
+    p.cameraWorldPos = p.posAdjust = {2048.f, 2048.f, 12000.f};
+    p.zNear = 15.f;
+    p.zFar = 100000.f;
+    p.projY = 6.f;
+    XMStoreFloat4x4(&p.viewProj, XMMatrixPerspectiveFovRH(2.f * std::atan(1.0f / p.projY), 1.f, p.zNear, p.zFar));
+    p.enableHiZ = false;
+    p.enableBackfaceCone = false;
+    p.debugMode = DebugMode::Lit;
+    p.errorThresholdPx = 1.f;
+    p.cellVisibleBitmask = mask;
+    p.sunColor = {1.f, 1.f, 1.f};
+    p.skyAmbient = p.groundAmbient = {0.5f, 0.5f, 0.5f};
+
+    auto renderOnce = [&]() -> std::uint32_t {
+        ++p.mainFrameNumber;
+        const float bg[4]{0, 0, 0, 1};
+        ctx->ClearRenderTargetView(mainRtv.Get(), bg);
+        ctx->ClearDepthStencilView(mainDsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        return r.ReadbackLastFrameStats().VisibleTriangles();
+    };
+
+    // Hide cellA in CellMask -> baseline draws 0 tris for kFormA (kFormCond is also in cellA so both hidden)
+    mask[cellA >> 5u] &= ~(1u << (cellA & 31u));
+    CHECK(renderOnce() == 0u);
+    CHECK(r.ActiveXorInstanceCount() == 0u);
+
+    // Enable kFormA in activeCellWhitelistForms -> XOR=1 makes kFormA visible (2 tris) while kFormCond stays hidden
+    const std::array wlArr{kFormA};
+    p.activeCellWhitelistForms = wlArr;
+    CHECK(renderOnce() == 2u);
+    CHECK(r.ActiveXorInstanceCount() == 1u);
+
+    // Reflection pass must NOT clear or thrash the active XOR plane (L4)
+    p.isWaterReflection = true;
+    p.passRTV = mainRtv.Get();
+    p.passDSV = mainDsv.Get();
+    p.activeCellWhitelistForms = {};
+    REQUIRE(r.RenderIntoExternalTargets(p));
+    CHECK(r.ActiveXorInstanceCount() == 1u);
+    p.isWaterReflection = false;
+    p.passRTV = nullptr;
+    p.passDSV = nullptr;
+
+    // Cell becomes visible in CellMask while ObjectHandoff tries to hide instA + dissolve it:
+    // whitelist invariant forces (cellVis ^ xorBit) == 1 (XOR=0) and excludes instA from dissolve.
+    mask[cellA >> 5u] |= (1u << (cellA & 31u));
+    const std::array handoffArr{ObjectPlacement{cellA, kFormA, instA}};
+    p.objectHandoff = handoffArr;
+    p.objectDissolve = handoffArr;
+    p.dissolveWeight = 0.0f;
+    p.activeCellWhitelistForms = wlArr;
+    CHECK(renderOnce() >= 2u);
+    CHECK(r.ActiveXorInstanceCount() == 0u);
+
+    // Clear whitelist & handoff and hide cellA again -> back to 0 tris, 0 active XOR
+    mask[cellA >> 5u] &= ~(1u << (cellA & 31u));
+    p.objectHandoff = {};
+    p.objectDissolve = {};
+    p.activeCellWhitelistForms = {};
+    CHECK(renderOnce() == 0u);
+    CHECK(r.ActiveXorInstanceCount() == 0u);
+    for (const auto& msg : r.DrainDebugMessages()) FAIL_CHECK(msg);
+}

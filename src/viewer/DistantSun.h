@@ -5,6 +5,7 @@
 #include <DirectXMath.h>
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -76,9 +77,29 @@ namespace snan::viewer
         struct Constants {
             Projection projection;
             std::uint32_t allCast;
-            float solidError, leafError, pad;
+            float solidError, leafError;
+            std::uint32_t indexTriCapacity; // Ignored by legacy DistantSun.hlsl; used by NaniteSunShadowDag.hlsl
         };
         static_assert(sizeof(Constants) == 80);
+        struct Timings {
+            double cullMs = 0.0;
+            double drawMs = 0.0;
+            double rangeMs = 0.0;
+            double totalMs = 0.0;
+            std::uint32_t chunks = 0u;
+            std::uint32_t draws = 0u;
+            std::uint64_t refreshIndex = 0u;
+            bool valid = false;
+        };
+        struct TimingSlot {
+            Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+            Microsoft::WRL::ComPtr<ID3D11Query> t0, t1, t2, t3;
+            Microsoft::WRL::ComPtr<ID3D11Buffer> counters;
+            std::uint64_t refreshIndex = 0u;
+            std::uint32_t draws = 0u;
+            bool pending = false;
+        };
+        static constexpr std::uint32_t timingRingSize = 4u;
         static bool Project(Projection& out, const DirectX::XMFLOAT3& camera,
                             const DirectX::XMFLOAT3& sun, const Projection* cached) noexcept;
         bool Allocate(ID3D11Device* device) noexcept;
@@ -89,11 +110,16 @@ namespace snan::viewer
         Microsoft::WRL::ComPtr<ID3D11Buffer> cb;
         Microsoft::WRL::ComPtr<ID3D11Buffer> counters;
         Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster;
+        std::array<TimingSlot, timingRingSize> timingRing{};
+        std::uint32_t nextTimingSlot = 0u;
+        Timings latestTimings{};
         Projection projection{}, previous{};
         static constexpr double never = -1.0e9;
         double turned = never; // when the current map began to replace the previous one
         float blend = 1.0f;    // from the previous map to the current one
         bool hasProjection{}, valid{}, failed{}; // Caster changes invalidate depth only.
+        bool dagLod = false;                     // Track A M1: opt-in Cluster-DAG shadow LOD cut (default OFF)
+        float errorTexels = 1.0f;
         HRESULT failHr = S_OK;
         const char* failStage = nullptr;
         enum class Casters : std::uint8_t { Distant, Overlap, All, Parent } casters{};

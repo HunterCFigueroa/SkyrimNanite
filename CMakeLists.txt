@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.4.1
+    VERSION 0.4.2
     LANGUAGES C CXX
 )
 
@@ -467,6 +467,8 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/ActiveStaticShadowRegistry.h
         src/skse/ActiveStaticShadowRegistry.cpp
         src/skse/ActiveCellCensus.cpp
+        src/skse/ActiveCellWhitelist.cpp
+        src/skse/ActiveCellWhitelistCensus.cpp
         src/skse/ActiveCellProbe.cpp
         src/skse/ActiveCellExperiment.cpp
         src/skse/SkyrimHookLayer.cpp

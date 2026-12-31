@@ -1,4 +1,4 @@
-# SkyrimNanite — GPU-Driven Clustered Geometry & Runtime Distant World for Skyrim SE/AE
+# SkyrimNanite 0.4.2 - GPU-Driven Clustered Geometry & Runtime Distant World for Skyrim SE/AE
 
 UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD, 2-phase Hi-Z occlusion culling, and GPU-compacted `DrawInstancedIndirect` rendering built natively on **Direct3D 11 / Shader Model 5.0** for Skyrim SE/AE.
 
@@ -9,7 +9,19 @@ and the matching Address Library. See [game versions and verification](docs/RUNT
 
 ## One-click mod
 
-### What's new in 0.4.1
+### What's new in 0.4.2
+
+Keep your 0.4.1 cache. The `one-click-3` format is unchanged and no rebuild is required. Open `Shift+Home` and expand `Experimental (opt-in)` to try the new performance options. All start off. The matching settings are listed in `SkyrimNanite.ini`.
+
+- Nanite Shadow LOD (`NaniteShadowLod=true`) selects detail by projected size. At the default `NaniteShadowErrorTexels=1.0`, shadow passes ran about 1.8x to 3x faster in GPU replays than the mod's previous passes without LOD. Reaching 3.5x required `NaniteShadowErrorTexels=2.0`. With Community Shaders, also enable `DistantSunShadows` or directional shadow batching for shadow LOD to take effect.
+- Both the VSM-Lite cache and software rasterizer require directional shadow batching (`EnableShadowCascadeBatching=true`) and 1024 px or less per cascade. Setting `iShadowMapResolution=4096` automatically disables both.
+- With the camera stationary in GPU replays, the VSM-Lite page cache (`NaniteVsmPageCache=true`) ran shadow passes 6.6x to 7.6x faster than Shadow LOD alone and 15x to 16x faster than the mod's previous flat shadow batcher. The cache has yet to be benchmarked in live gameplay.
+- Experimental GPU software rasterization for tiny shadow triangles (`NaniteShadowSwRaster=true`) improved only the farthest cascade (C3) in GPU replays. C3 took 6.5% to 10.3% less time, but all four cascades combined took 1.4% to 5.4% more time.
+- The active-cell static whitelist (`ActiveCellWhitelist=true`) replaces eligible rocks, cliffs and buildings with objects rendered using Nanite's distant materials. The default `ActiveCellWhitelistMinRing=1` skips your current cell to avoid nearby seams and physics issues. With ENB, replaced walls may overwrite smoke, fog or decals in front of them.
+- The whitelist cut about 210 to 840 native draw calls per frame at the default `ActiveCellWhitelistScope=1` and up to 880 at scope 2 in Whiterun and Riverwood tests. FPS varies by scene and lighting mod. In settled Community Shaders scenes, FPS was mostly flat, though one Markarth run was about 10% slower before a later fix. On cards with 8 GB of VRAM or less, opaque distant atlases automatically run at half size, so `ActiveCellWhitelist=true` can soften close-up rock and cliff detail unless you also enable `StreamedMaterials=true`.
+- On cards with 8 GB of VRAM or less, the opaque atlas bank now automatically stays BC1 when unused alpha textures fit in the first bank. On those cards, the mip floor fix applies only if you opt in with `StreamedMaterials=true`. With automatic sizing, streamed materials use the smaller atlas bank as their mip floor.
+
+### Changes in 0.4.1
 
 - Adjusted GroundNoise for LoreRim and Nolvus. With an existing 0.4.0 LoreRim cache, turn off `Even distant ground` or choose `Rebuild at the next launch` once to use the new calibration. Non-seasonal caches stay compatible.
 - With Seasons of Skyrim, open `Shift+Home` to see the active season, cached folders and pending calendar changes. Choose a season, return to `Auto (SoS)` or use `Apply calendar now` outdoors. If the builder is waiting for the winter snow list, reach the main menu and restart once.
@@ -44,7 +56,7 @@ shader bit. If a mesh uses only that bit and a conventional texture path, it nee
 a fresh geometry cook to pick up the fix. The TruePBR correction preserves the geometry cache format and reuse key.
 
 Version 0.3.5 adds **3D World Map LOD** (`WorldMap=auto`, toggleable in `Shift+Home` and
-`SkyrimNanite.ini` — renders 3D landmarks, buildings, and trees on the 3D World Map using
+`SkyrimNanite.ini`, renders 3D landmarks, buildings, and trees on the 3D World Map using
 the loaded exterior cache, automatically skips Flat/Paper World Maps such as FWMF, never
 affects the Local Map, and keeps the game's map indoors) and **experimental runtime &
 store-aware builder support** for Steam `1.6.640`, Steam `1.7.104`, GOG `1.6.659`, and
@@ -54,14 +66,14 @@ path plumbing; see [docs/RUNTIME_SUPPORT.md](docs/RUNTIME_SUPPORT.md)). Existing
 `0.2.1–0.3.4` caches are reused when mods and build settings stay unchanged.
 
 Version 0.3.4 fixes **distant mountain tips and far-horizon silhouettes losing fog and
-mist** under Community Shaders — including with **Terrain Blending** enabled (merging
+mist** under Community Shaders, including with **Terrain Blending** enabled (merging
 Nanite depth into both CS's `R32_FLOAT` and `R16_UNORM` blended depth copies on
 standard-Z, plus `kSkyDepthMargin = 65/16777216` clearing CS `1e-6` fog/composite,
-Skyrim's `worldMaxDepth`, `3e-6` sun rays, and `ExtendedHorizon`) — adds **Community
+Skyrim's `worldMaxDepth`, `3e-6` sun rays, and `ExtendedHorizon`), adds **Community
 Shaders 1.0.0–1.4.x compatibility** (header-probed legacy `Color`/`SharedData`/
 `ShadowSampling` fallbacks, unguarded `TerrainShadows`/`CloudShadows` includes, and
 legacy `SSGI` ambient handling), fixes **overly bright distant snow** with parallax and
-tinted snow mods (such as Vanaheimr Landscapes — reading `projecteddiffuse.dds` RGB
+tinted snow mods (such as Vanaheimr Landscapes, reading `projecteddiffuse.dds` RGB
 with `ReadDiffuseTail` and applying single-pass `SnowLODMaterialHD` tint), and fixes
 false `"Invalid compressed record"` build failures on valid padded zlib records while
 logging the exact `<4CC> <FormID>` when decompression fails. Existing `0.2.1–0.3.3`
@@ -106,10 +118,10 @@ integration (`CSSnowCover=true`), fixed dark backlit distant pine trees under CS
 `NativeLighting=true`, updated opt-in **Virtual Terrain** (`VirtualTerrain=false` default),
 and embedded Win32 `VERSIONINFO` metadata in all shipped binaries.
 
-Version 0.3.0 added three opt-in experimental renderer features — clustered
+Version 0.3.0 added three opt-in experimental renderer features, clustered
 **Virtual Terrain** (`VirtualTerrain=false`), the updated adaptive/coverage
 **Software Rasterizer** (`SoftwareRaster=false`), and **Active-Cell CS Static
-Nanite** (`ActiveCellStaticNanite=false`, AE + Community Shaders) — along with
+Nanite** (`ActiveCellStaticNanite=false`, AE + Community Shaders), along with
 `ExcludeTrees=true`, smooth `NativeGrassLimit=auto` grass cross-fade, `Ctrl+Shift+F9`
 Quick-Load prevention, PGPatcher landscape paths, and unique-transform DynDOLOD handoff.
 See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).

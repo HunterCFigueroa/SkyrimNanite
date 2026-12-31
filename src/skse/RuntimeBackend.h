@@ -77,6 +77,7 @@ struct SkyrimFrameSnapshot {
     const ActiveCellMask* grassActiveCells{}; // Real loaded grid during the photo handoff.
     std::span<const std::uint32_t> hiddenFormIds{}; // Outside-5x5 REFR FormIDs currently rendered natively in 3D.
     std::span<const viewer::ObjectPlacement> objectHandoff{};
+    std::span<const std::uint32_t> activeCellWhitelistForms{}; // Scoped active-cell static-opaque whitelist FormIDs.
     std::span<const viewer::ObjectPlacement> objectDissolve{}; // still ours, blended over the game's copy
     float dissolveWeight{1.f};
     std::span<const viewer::GrassLeaving> grassLeaving{}; // cells whose grass thins out over the game's
@@ -293,10 +294,16 @@ class IRuntimeNaniteBackend {
     virtual viewer::PlacementCoverage PhotoCoverage(std::uint32_t, std::uint32_t) const {
         return viewer::PlacementCoverage::Missing;
     }
+    virtual viewer::CookedPlacementQuery QueryCookedPlacement(
+        std::uint32_t, std::uint32_t, const std::array<float, 3>&, const std::array<float, 3>&, float) const noexcept {
+        return {};
+    }
+    virtual std::uint32_t ActiveXorInstanceCount() const noexcept { return 0; }
     virtual std::uint32_t HiddenInstanceCount() const { return 0; }
     // Readiness must describe the entire most recently published scene. Borrowed cascade state
     // is valid until OnRenderShadowCascade returns on the immediate-context thread.
-    virtual void OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData>, std::vector<snan::ShadowInstanceData>) {}
+    virtual void OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData>, std::vector<snan::ShadowInstanceData>,
+                                            bool /*useDag*/ = false) {}
     virtual void OnActiveShadowSceneCleared() {}
     virtual void OnShadowInstanceEvicted(std::uint32_t) {}
     virtual void OnRenderShadowCascade(const ShadowCascadeSnapshot&) {}

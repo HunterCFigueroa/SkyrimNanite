@@ -16,14 +16,17 @@
 // the SKSE hook wraps it in its own state guard. Shader SRVs/UAVs and the DSV it bound are unbound on exit.
 
 #include "core/ShadowBatchFormat.h"
+#include "core/SnanFormat.h"
 
 #include <DirectXMath.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -31,6 +34,9 @@
 
 namespace snan::viewer
 {
+    struct PreparedDagScene;
+    struct PreparedDagSceneDeleter { void operator()(PreparedDagScene* p) const noexcept; };
+    using PreparedDagScenePtr = std::unique_ptr<PreparedDagScene, PreparedDagSceneDeleter>;
     struct ShadowCascadeDesc
     {
         std::uint32_t cascadeIndex = 0;              // 0..kMaxShadowCascades-1 (timing ring / stats slot)
@@ -57,6 +63,15 @@ namespace snan::viewer
         // Local lights can reuse a query ring multiple times within a frame.
         std::uint64_t sourceFrame = 0;
         std::uint64_t sourcePass = 0;
+        // Track A M1 (Cluster-DAG shadow LOD cut, only used when the scene was uploaded via UploadDagScene /
+        // UploadSceneWithDag): geometric error target in shadow-map texels (clamped to [0.25, 8.0]).
+        float errorTexels = 1.0f;
+        bool enableConeCull = true;
+        // Track A M2 (strictly opt-in, default-OFF): SW micro-tri compute shadow depth rasterization &
+        // VSM-Lite 64x64 dirty-page static shadow page cache (directional ortho DAG cascades).
+        bool enableSwRaster = false;
+        float swMaxClusterExtentPx = 12.0f;
+        bool enableVsmPageCache = false;
     };
 
     struct ShadowCascadeStats
@@ -68,12 +83,23 @@ namespace snan::viewer
         std::uint32_t visibleOpaqueInstances = 0;
         std::uint32_t visibleDoubleSidedInstances = 0;
         std::uint32_t visibleAlphaTestInstances = 0;
-        std::uint32_t opaqueChunks = 0;
-        std::uint32_t doubleSidedChunks = 0;
-        std::uint32_t alphaTestChunks = 0;
+        std::uint32_t opaqueChunks = 0;       // Legacy: 64-tri chunks. DAG mode: surviving opaque clusters.
+        std::uint32_t doubleSidedChunks = 0;  // Legacy: 64-tri chunks. DAG mode: surviving double-sided clusters.
+        std::uint32_t alphaTestChunks = 0;    // Legacy: 64-tri chunks. DAG mode: surviving alpha-tested clusters.
+        std::uint32_t opaqueTris = 0;         // DAG mode: exact emitted triangles in bucket 0.
+        std::uint32_t doubleSidedTris = 0;    // DAG mode: exact emitted triangles in bucket 1.
+        std::uint32_t alphaTestTris = 0;      // DAG mode: exact emitted triangles in bucket 2.
+        std::uint32_t swChunks = 0;           // M2 SW shadow raster: surviving opaque clusters rasterized in compute.
+        std::uint32_t swTris = 0;             // M2 SW shadow raster: exact triangles rasterized in compute.
+        std::uint32_t vsmDirtyPages = 0;      // M2 VSM-Lite: number of 64x64 pages rasterized this cascade (0..256).
+        std::uint32_t vsmCachedPages = 0;     // M2 VSM-Lite: number of 64x64 pages reused from cache (0..256).
         std::uint32_t indirectDraws = 0;
-        std::uint32_t overflowFlags = 0;   // bit b set: bucket b overflowed its chunk capacity
+        std::uint32_t overflowFlags = 0;   // Legacy: bit b bucket overflow. DAG: bit0 chunks, bit1 survivors, bit2 indices, bit3 fallback, bit4 sw.
+        double cullMs = 0.0;
+        double drawMs = 0.0;
         double gpuMs = 0.0;
+        bool dagMode = false;
+        bool vsmCacheHit = false;             // M2 VSM-Lite: true when 0 dirty pages and full cull/raster was skipped.
         bool valid = false;                // GPU counters / timings resolved for this record
     };
 
@@ -99,7 +125,46 @@ namespace snan::viewer
         // An empty instance list clears the scene and succeeds.
         bool UploadScene(std::span<const ShadowMeshData> meshes, std::span<const ShadowInstanceData> instances,
             std::string* outError = nullptr);
+        // Track A M1 (opt-in NaniteShadowLod=true): precompile DAG HLSL blobs into the process-local DXBC cache
+        // (pure CPU, thread-safe, zero D3D device calls) or prewarm D3D shader objects on the device.
+        static bool PrecompileDagShaderBlobs(const std::filesystem::path& shaderDir, std::string* outError = nullptr,
+            bool includeM2 = false);
+        bool PrewarmDagShaders(std::string* outError = nullptr) { return EnsureDagShaders(outError); }
+        bool PrewarmM2Shaders(bool swRaster, bool vsmCache, std::string* outError = nullptr);
+        // Thread-safe O(N) CPU-side packing of Cluster-DAG GPU buffers (callable on a background worker so the
+        // render thread only runs D3D buffer creation in UploadPreparedDagScene).
+        static PreparedDagScenePtr PrepareDagSceneCpu(std::span<const std::shared_ptr<const SnanAsset>> assets,
+            std::span<const std::vector<std::uint32_t>> assetDiffuseSlices,
+            std::span<const ShadowDagInstanceData> instances, std::string* outError = nullptr,
+            const std::atomic<std::uint64_t>* cancelGen = nullptr, std::uint64_t expectedGen = 0);
+        static PreparedDagScenePtr PrepareDagSceneCpu(std::span<const SnanAsset> assets,
+            std::span<const std::vector<std::uint32_t>> assetDiffuseSlices,
+            std::span<const ShadowDagInstanceData> instances, std::string* outError = nullptr);
+        bool UploadPreparedDagScene(const PreparedDagScene& prepared, std::string* outError = nullptr);
+        // Track A M1 (opt-in NaniteShadowLod=true): uploads pre-built SnanAsset cluster DAGs directly.
+        bool UploadDagScene(std::span<const SnanAsset> assets,
+            std::span<const std::vector<std::uint32_t>> assetDiffuseSlices,
+            std::span<const ShadowDagInstanceData> instances, std::string* outError = nullptr);
+        // Track A M1 convenience overload: builds Cluster-DAGs from raw ShadowMeshData meshes (meshes with > 128
+        // triangles or > 64 vertices use BuildSnanAsset with a per-mesh flat root-cluster fallback; smaller meshes
+        // pack directly into a 1-cluster DAG) and uploads them.
+        bool UploadSceneWithDag(std::span<const ShadowMeshData> meshes, std::span<const ShadowInstanceData> instances,
+            std::string* outError = nullptr);
+        // Thread-safe CPU-only conversion from one ShadowMeshData to a shadow Cluster-DAG SnanAsset (used by
+        // UploadSceneWithDag and NaniteRuntimeBackend's background shadow DAG worker).
+        static bool BuildShadowDagFromMesh(const ShadowMeshData& src, SnanAsset& outAsset, std::string* outError = nullptr);
+        // Test-only override to shrink GPU scratch capacities so overflow zeroing can be verified deterministically.
+        void SetDagCapacityOverrideForTests(std::uint32_t maxGroupChunks, std::uint32_t maxSurvivors,
+            std::uint32_t maxIndexTris) noexcept
+        {
+            m_dagTestGroupChunkCap = maxGroupChunks;
+            m_dagTestSurvivorCap = maxSurvivors;
+            m_dagTestIndexTriCap = maxIndexTris;
+        }
         void ClearScene();
+        void InvalidateVsmCache() noexcept;
+
+        bool IsDagMode() const noexcept { return m_dagMode; }
 
         // O(1) CPU update; the 1-bit-per-instance hidden mask is re-uploaded lazily (a few bytes) on the next
         // RenderCascade. Returns false for an out-of-range index or without a scene.
@@ -135,11 +200,45 @@ namespace snan::viewer
         {
             ComPtr<ID3D11Query> disjoint;
             ComPtr<ID3D11Query> begin;
+            ComPtr<ID3D11Query> afterCull;
             ComPtr<ID3D11Query> end;
             ComPtr<ID3D11Buffer> counters;   // staging copy of the bucket counters
             ShadowCascadeStats partial{};    // CPU-known fields (total instances, draws)
             std::uint64_t sequence = 0;      // submission order: only a newer slot may replace `latest`
+            bool dagMode = false;
+            bool vsmSkipReadback = false;    // stationary VSM hit: no CS counter copy needed
             bool pending = false;
+        };
+
+        struct VsmCascadeState
+        {
+            bool valid = false;
+            bool hasPrevLinear = false;
+            double prevInvLin[9]{};
+            // Immutable anchor from the last full redraw (never rebased on reuse/pan -> zero drift).
+            double anchorInvLin[9]{};
+            double anchorTrans[3]{};
+            double anchorPosAdjust[3]{};
+            std::int64_t accumShiftX = 0;
+            std::int64_t accumShiftY = 0;
+            // Current frame projection (used only by SetInstanceHidden to project evicted spheres into current pixels).
+            DirectX::XMFLOAT4X4 viewProjRel{};
+            DirectX::XMFLOAT3 posAdjust{};
+            std::uint32_t quadOriginX = 0;
+            std::uint32_t quadOriginY = 0;
+            std::uint32_t quadW = 0;
+            std::uint32_t quadH = 0;
+            bool reverseDepth = false;
+            bool clampedPancake = true;
+            bool enableConeCull = true;
+            bool frontCCW = false;
+            float errorTexels = 1.0f;
+            INT depthBias = 0;
+            float depthBiasClamp = 0.0f;
+            float slopeScaledDepthBias = 0.0f;
+            std::uint32_t activeListCount = 0;
+            std::uint64_t activeListHash = 0;
+            std::array<std::uint32_t, 8> pendingDirtyMask{};
         };
 
         struct CascadeRing
@@ -152,7 +251,12 @@ namespace snan::viewer
         };
 
         bool CompileShaders(const std::filesystem::path& shaderDir, std::string* outError);
+        bool EnsureDagShaders(std::string* outError);
+        bool EnsureSwRasterResources(std::uint32_t quadW, std::uint32_t quadH, std::string* outError);
+        bool EnsureVsmResources(std::uint32_t cascadeIndex, std::uint32_t quadW, std::uint32_t quadH,
+            std::string* outError);
         bool CreateStaticResources(std::string* outError);
+        bool RenderCascadeDag(const ShadowCascadeDesc& cascade, ShadowCascadeStats* outStats);
         bool ResolveSlot(std::uint32_t cascadeIndex, QuerySlot& slot, bool blocking);
         ID3D11RasterizerState* GetRasterizerState(const D3D11_RASTERIZER_DESC& desc);
         void UploadHiddenMaskIfDirty();
@@ -160,6 +264,7 @@ namespace snan::viewer
 
         ComPtr<ID3D11Device> m_device;
         ComPtr<ID3D11DeviceContext> m_context;
+        std::filesystem::path m_shaderDir;
 
         ComPtr<ID3D11ComputeShader> m_csCull;
         ComPtr<ID3D11ComputeShader> m_csArgs;
@@ -168,6 +273,104 @@ namespace snan::viewer
         ComPtr<ID3D11VertexShader> m_vsParabolicDepth;
         ComPtr<ID3D11VertexShader> m_vsParabolicAlpha;
         ComPtr<ID3D11PixelShader> m_psAlpha;
+
+        // Track A M1: lazily compiled Cluster-DAG shadow shaders & static buffers (untouched when default-OFF).
+        bool m_dagShadersCompiled = false;
+        bool m_dagMode = false;
+        ComPtr<ID3D11ComputeShader> m_csDagInstCull;
+        ComPtr<ID3D11ComputeShader> m_csDagBuildGroupArgs;
+        ComPtr<ID3D11ComputeShader> m_csDagGroupClusterCull;
+        ComPtr<ID3D11ComputeShader> m_csDagPrefixArgs;
+        ComPtr<ID3D11ComputeShader> m_csDagCoarseFallback;
+        ComPtr<ID3D11ComputeShader> m_csDagFinalizeRetry;
+        ComPtr<ID3D11ComputeShader> m_csDagEmitIndices;
+        ComPtr<ID3D11VertexShader> m_vsDagDepth;
+        ComPtr<ID3D11VertexShader> m_vsDagAlpha;
+        ComPtr<ID3D11VertexShader> m_vsDagParabolicDepth;
+        ComPtr<ID3D11VertexShader> m_vsDagParabolicAlpha;
+        ComPtr<ID3D11PixelShader> m_psDagAlpha;
+        ComPtr<ID3D11Buffer> m_dagCascadeCB;
+        ComPtr<ID3D11Buffer> m_dagCounters;
+        ComPtr<ID3D11ShaderResourceView> m_dagCountersSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_dagCountersUav;
+        ComPtr<ID3D11Buffer> m_dagArgs;
+        ComPtr<ID3D11UnorderedAccessView> m_dagArgsUav;
+
+        // Track A M1: DAG scene buffers (only allocated by UploadDagScene / UploadSceneWithDag).
+        ComPtr<ID3D11Buffer> m_dagSceneCB;
+        ComPtr<ID3D11Buffer> m_dagAssets;
+        ComPtr<ID3D11ShaderResourceView> m_dagAssetsSrv;
+        ComPtr<ID3D11Buffer> m_dagLevels;
+        ComPtr<ID3D11ShaderResourceView> m_dagLevelsSrv;
+        ComPtr<ID3D11Buffer> m_dagSortedGroups;
+        ComPtr<ID3D11ShaderResourceView> m_dagSortedGroupsSrv;
+        ComPtr<ID3D11Buffer> m_dagGroups;
+        ComPtr<ID3D11ShaderResourceView> m_dagGroupsSrv;
+        ComPtr<ID3D11Buffer> m_dagClusters;
+        ComPtr<ID3D11ShaderResourceView> m_dagClustersSrv;
+        ComPtr<ID3D11Buffer> m_dagMaterials;
+        ComPtr<ID3D11ShaderResourceView> m_dagMaterialsSrv;
+        ComPtr<ID3D11Buffer> m_dagVertices;
+        ComPtr<ID3D11ShaderResourceView> m_dagVerticesSrv;
+        ComPtr<ID3D11Buffer> m_dagPackedTris;
+        ComPtr<ID3D11ShaderResourceView> m_dagPackedTrisSrv;
+        ComPtr<ID3D11Buffer> m_dagInstances;
+        ComPtr<ID3D11ShaderResourceView> m_dagInstancesSrv;
+        ComPtr<ID3D11Buffer> m_dagGroupChunks;
+        ComPtr<ID3D11ShaderResourceView> m_dagGroupChunksSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_dagGroupChunksUav;
+        ComPtr<ID3D11Buffer> m_dagSurvivors;
+        ComPtr<ID3D11ShaderResourceView> m_dagSurvivorsSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_dagSurvivorsUav;
+        ComPtr<ID3D11Buffer> m_dagVisibleIndices;
+        ComPtr<ID3D11UnorderedAccessView> m_dagVisibleIndicesUav;
+        std::uint32_t m_dagGroupChunkCapacity = 0;
+        std::uint32_t m_dagSurvivorCapacity = 0;
+        std::uint32_t m_dagIndexTriCapacity = 0;
+        std::uint32_t m_dagTestGroupChunkCap = 0;
+        std::uint32_t m_dagTestSurvivorCap = 0;
+        std::uint32_t m_dagTestIndexTriCap = 0;
+        std::array<bool, kBucketCount> m_dagBucketUsed{};
+        std::vector<std::array<float, 4>> m_dagWorldSpheres;
+
+        // Track A M2: lazily allocated SW micro-tri shadow depth rasterizer (0 VRAM when default-OFF).
+        bool m_swShadersCompiled = false;
+        ComPtr<ID3D11ComputeShader> m_csSwRaster;
+        ComPtr<ID3D11VertexShader> m_vsSwCopyTiles;
+        ComPtr<ID3D11PixelShader> m_psSwDepthCopy;
+        ComPtr<ID3D11Texture2D> m_swDepthTex;
+        ComPtr<ID3D11UnorderedAccessView> m_swDepthUav;
+        std::uint32_t m_swDepthW = 0;
+        std::uint32_t m_swDepthH = 0;
+        bool m_swDepthClean = false;
+        UINT m_swDepthClearBits = 0x3F800000u;
+        ComPtr<ID3D11Buffer> m_dagSwSurvivors;
+        ComPtr<ID3D11ShaderResourceView> m_dagSwSurvivorsSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_dagSwSurvivorsUav;
+        std::uint32_t m_dagSwSurvivorCapacity = 0;
+        ComPtr<ID3D11DepthStencilState> m_dssLess;
+        ComPtr<ID3D11DepthStencilState> m_dssGreater;
+        ComPtr<ID3D11DepthStencilState> m_dssAlways;
+        ComPtr<ID3D11RasterizerState> m_rsFullscreenScissor;
+
+        // Track A M2: lazily allocated VSM-Lite dirty-page static shadow cache (0 VRAM when default-OFF).
+        struct VsmQuadTarget
+        {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<ID3D11DepthStencilView> dsv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+        };
+        bool m_vsmShadersCompiled = false;
+        ComPtr<ID3D11VertexShader> m_vsVsmFullscreen;
+        ComPtr<ID3D11VertexShader> m_vsVsmClearPages;
+        ComPtr<ID3D11PixelShader> m_psVsmShift;
+        ComPtr<ID3D11PixelShader> m_psVsmComposite;
+        ComPtr<ID3D11Buffer> m_vsmCB;
+        std::array<VsmQuadTarget, kMaxShadowCascades> m_vsmQuads{};
+        VsmQuadTarget m_vsmScratch{};
+        std::array<VsmCascadeState, kMaxShadowCascades> m_vsmStates{};
 
         ComPtr<ID3D11Buffer> m_cascadeCB;
         ComPtr<ID3D11Buffer> m_counters;
@@ -212,6 +415,7 @@ namespace snan::viewer
         std::uint32_t m_dispatchY = 0;
         std::uint64_t m_sceneBytes = 0;
         std::uint64_t m_staticBytes = 0;
+        std::uint64_t m_m2Bytes = 0;
         std::uint64_t m_gpuBytes = 0;
 
         std::vector<std::pair<D3D11_RASTERIZER_DESC, ComPtr<ID3D11RasterizerState>>> m_rsCache;

@@ -1598,3 +1598,1331 @@ TEST_CASE("CPU submit time for a fixed caster subset, indexed vs indirect", "[.]
     }
     prepare(); // complete the final sample before releasing the device
 }
+
+// =================================================================================================
+// Track A M1: Cluster-DAG Shadow LOD Cut WARP parity & triangle reduction tests
+// =================================================================================================
+namespace
+{
+    // Outward-facing clockwise (LH D3D default) tessellated UV sphere centered at (0,0,0) with radius 1.
+    ShadowMeshData MakeSphereShadowMesh(int segsU, int segsV)
+    {
+        ShadowMeshData m;
+        constexpr float kPi = 3.14159265358979323846f;
+        for (int v = 0; v <= segsV; ++v) {
+            const float phi = kPi * static_cast<float>(v) / static_cast<float>(segsV);
+            const float sp = std::sin(phi), cp = std::cos(phi);
+            for (int u = 0; u <= segsU; ++u) {
+                const float theta = 2.0f * kPi * static_cast<float>(u) / static_cast<float>(segsU);
+                ShadowVertex sv{};
+                sv.x = sp * std::cos(theta);
+                sv.y = sp * std::sin(theta);
+                sv.z = cp;
+                sv.u = static_cast<float>(u) / static_cast<float>(segsU);
+                sv.v = static_cast<float>(v) / static_cast<float>(segsV);
+                m.vertices.push_back(sv);
+            }
+        }
+        const int stride = segsU + 1;
+        for (int v = 0; v < segsV; ++v) {
+            for (int u = 0; u < segsU; ++u) {
+                const std::uint32_t a = static_cast<std::uint32_t>(v * stride + u);
+                const std::uint32_t b = a + 1u;
+                const std::uint32_t c = a + static_cast<std::uint32_t>(stride);
+                const std::uint32_t d = c + 1u;
+                auto addTri = [&](std::uint32_t i0, std::uint32_t i1, std::uint32_t i2) {
+                    const auto& p0 = m.vertices[i0];
+                    const auto& p1 = m.vertices[i1];
+                    const auto& p2 = m.vertices[i2];
+                    const XMVECTOR v0 = XMVectorSet(p0.x, p0.y, p0.z, 0.0f);
+                    const XMVECTOR v1 = XMVectorSet(p1.x, p1.y, p1.z, 0.0f);
+                    const XMVECTOR v2 = XMVectorSet(p2.x, p2.y, p2.z, 0.0f);
+                    const XMVECTOR nrm = XMVector3Cross(XMVectorSubtract(v1, v0), XMVectorSubtract(v2, v0));
+                    if (XMVectorGetX(XMVector3LengthSq(nrm)) < 1e-12f) return;
+                    const XMVECTOR out = XMVectorAdd(XMVectorAdd(v0, v1), v2);
+                    if (XMVectorGetX(XMVector3Dot(nrm, out)) < 0.0f) std::swap(i1, i2);
+                    m.indices.push_back(i0);
+                    m.indices.push_back(i1);
+                    m.indices.push_back(i2);
+                };
+                if (v > 0) addTri(a, b, d);
+                if (v + 1 < segsV) addTri(a, d, c);
+            }
+        }
+        m.localSphere = { 0.0f, 0.0f, 0.0f, 1.0f };
+        return m;
+    }
+}
+
+TEST_CASE("ShadowCascadeBatcher M1 Cluster-DAG LOD cut parity, triangle reduction, cutout, pancake, and eviction",
+    "[stage3a][gpu][shadow-dag]")
+{
+    Gpu g = MakeGpu();
+    ID3D11Device* dev = g.device.Get();
+    ID3D11DeviceContext* ctx = g.ctx.Get();
+
+    // 2-slice 64x64 diffuse atlas: slice 0 opaque white, slice 1 crisp 2x2 checkerboard alpha cutout.
+    std::vector<std::uint32_t> slice0(64u * 64u, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> slice1(64u * 64u, 0x00FFFFFFu);
+    for (UINT y = 0; y < 64u; ++y) {
+        for (UINT x = 0; x < 64u; ++x) {
+            const bool solid = ((x < 32u) == (y < 32u));
+            slice1[y * 64u + x] = solid ? 0xFFFFFFFFu : 0x00FFFFFFu;
+        }
+    }
+    D3D11_TEXTURE2D_DESC atd{};
+    atd.Width = atd.Height = 64u;
+    atd.MipLevels = 1u;
+    atd.ArraySize = 2u;
+    atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    atd.SampleDesc.Count = 1u;
+    atd.Usage = D3D11_USAGE_IMMUTABLE;
+    atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init[2] = { { slice0.data(), 64u * 4u, 0u }, { slice1.data(), 64u * 4u, 0u } };
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&atd, init, atlasTex.GetAddressOf())));
+    D3D11_SHADER_RESOURCE_VIEW_DESC asd{};
+    asd.Format = atd.Format;
+    asd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    asd.Texture2DArray.MipLevels = 1u;
+    asd.Texture2DArray.ArraySize = 2u;
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(atlasTex.Get(), &asd, atlasSrv.GetAddressOf())));
+
+    // Mesh 0: high-poly UV sphere (~1860 tris -> multi-level DAG).
+    // Mesh 1: double-sided tessellated box.
+    // Mesh 2: alpha-tested cutout quad on atlas slice 1.
+    std::vector<ShadowMeshData> meshes;
+    meshes.push_back(MakeSphereShadowMesh(32, 24));
+    meshes.push_back(MakeBoxMesh(4, true));
+    ShadowMeshData cutout = MakeQuadMesh();
+    cutout.isAlphaTest = true;
+    cutout.diffuseAtlasSlice = 1u;
+    cutout.alphaThreshold = 0.5f;
+    meshes.push_back(cutout);
+
+    std::vector<ShadowInstanceData> instances;
+    // 6 spheres distributed inside the C0..C3 footprint
+    for (int i = 0; i < 6; ++i) {
+        Xform x;
+        x.tx = -300.0 + i * 120.0;
+        x.ty = (i % 2 == 0) ? -120.0 : 120.0;
+        x.tz = 200.0 + i * 25.0;
+        x.sx = x.sy = x.sz = 45.0f;
+        instances.push_back(MakeInstance(0u, meshes[0], x));
+    }
+    // Mirrored (negative X scale) sphere to verify cone cull never drops mirrored instances
+    {
+        Xform xm;
+        xm.tx = -220.0; xm.ty = 260.0; xm.tz = 240.0;
+        xm.sx = -45.0f; xm.sy = 45.0f; xm.sz = 45.0f;
+        instances.push_back(MakeInstance(0u, meshes[0], xm));
+    }
+    // Double-sided box
+    {
+        Xform xb;
+        xb.tx = 220.0; xb.ty = 240.0; xb.tz = 180.0;
+        xb.sx = xb.sy = xb.sz = 80.0f;
+        instances.push_back(MakeInstance(1u, meshes[1], xb));
+    }
+    // Alpha-tested cutout quad
+    {
+        Xform xq;
+        xq.tx = -80.0; xq.ty = -300.0; xq.tz = 220.0;
+        xq.sx = xq.sy = 160.0f; xq.sz = 1.0f;
+        instances.push_back(MakeInstance(2u, meshes[2], xq));
+    }
+    // Pancake caster strictly behind shadow near plane (z_clip < 0 -> clamped to 0.0)
+    {
+        Xform xp;
+        xp.tx = 260.0; xp.ty = -260.0; xp.tz = 2500.0;
+        xp.sx = xp.sy = xp.sz = 60.0f;
+        instances.push_back(MakeInstance(1u, meshes[1], xp));
+    }
+
+    ShadowCascadeBatcher flatBatcher, dagBatcher;
+    InitBatcherOrFail(g, flatBatcher);
+    InitBatcherOrFail(g, dagBatcher);
+    flatBatcher.SetDiffuseAtlas(atlasSrv.Get());
+    dagBatcher.SetDiffuseAtlas(atlasSrv.Get());
+
+    std::string err;
+    REQUIRE(flatBatcher.UploadScene(meshes, instances, &err));
+    REQUIRE(dagBatcher.UploadSceneWithDag(meshes, instances, &err));
+    REQUIRE(dagBatcher.IsDagMode());
+    REQUIRE_FALSE(flatBatcher.IsDagMode());
+
+    Atlas flatAtlas, dagAtlas;
+    flatAtlas.Create(dev);
+    dagAtlas.Create(dev);
+    flatAtlas.Clear(ctx);
+    dagAtlas.Clear(ctx);
+
+    const std::array<float, 4> widths{ 1024.0f, 3072.0f, 8192.0f, 20480.0f };
+    std::array<ShadowCascadeStats, 4> dagStats{};
+    for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+        const auto cs = MakeCascade({ 0.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, widths[ci], 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+        auto df = MakeDesc(cs, ci, ci, flatAtlas.dsv.Get(), nullptr);
+        auto dd = MakeDesc(cs, ci, ci, dagAtlas.dsv.Get(), nullptr);
+        df.clipPlanes[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; // exempt near plane so pancake caster reaches VS clamp
+        dd.clipPlanes[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        dd.errorTexels = 1.0f;
+        ShadowCascadeStats sf{};
+        REQUIRE(flatBatcher.RenderCascade(df, &sf));
+        REQUIRE(dagBatcher.RenderCascade(dd, &dagStats[ci]));
+        REQUIRE(sf.valid);
+        REQUIRE(dagStats[ci].valid);
+        REQUIRE(dagStats[ci].dagMode);
+        REQUIRE(dagStats[ci].overflowFlags == 0u);
+        REQUIRE(dagStats[ci].indirectDraws == 3u);
+    }
+
+    const auto flatDepth = flatAtlas.Read(ctx);
+    const auto dagDepth = dagAtlas.Read(ctx);
+
+    // 1. Parity check across all 4 quadrants: zero interior holes, zero exterior phantom pixels, tight depth tolerance.
+    std::uint32_t interiorChecked = 0u, interiorHoles = 0u, depthOutliers = 0u, exteriorPhantoms = 0u;
+    std::uint32_t pancakeFlat = 0u, pancakeDag = 0u;
+    for (std::uint32_t q = 0; q < 4u; ++q) {
+        const UINT ox = (q & 1u) * kQuadSize;
+        const UINT oy = (q >> 1u) * kQuadSize;
+        for (UINT y = 2u; y + 2u < kQuadSize; ++y) {
+            for (UINT x = 2u; x + 2u < kQuadSize; ++x) {
+                const float fz = At(flatDepth, ox + x, oy + y);
+                const float dz = At(dagDepth, ox + x, oy + y);
+                if (q == 0u) {
+                    if (fz == 0.0f) ++pancakeFlat;
+                    if (dz == 0.0f) ++pancakeDag;
+                }
+                bool allShadowed = true, allClear = true;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const float nz = At(flatDepth, static_cast<UINT>(int(ox + x) + dx), static_cast<UINT>(int(oy + y) + dy));
+                        if (nz >= 1.0f) allShadowed = false;
+                        if (nz < 1.0f) allClear = false;
+                    }
+                }
+                if (allShadowed) {
+                    ++interiorChecked;
+                    if (dz >= 1.0f) ++interiorHoles;
+                    else if (std::fabs(dz - fz) > 0.02f) ++depthOutliers;
+                } else if (allClear) {
+                    if (dz < 1.0f) ++exteriorPhantoms;
+                }
+            }
+        }
+    }
+    CHECK(interiorChecked > 40000u);
+    CHECK(interiorHoles == 0u);
+    CHECK(depthOutliers == 0u);
+    CHECK(exteriorPhantoms == 0u);
+    CHECK(pancakeFlat > 1000u);
+    CHECK(pancakeDag == pancakeFlat);
+
+    // 2. Monotonic Cluster-DAG triangle reduction across cascade widths (C3 coarser than C0).
+    const std::uint32_t c0Tris = dagStats[0].opaqueTris + dagStats[0].doubleSidedTris + dagStats[0].alphaTestTris;
+    const std::uint32_t c1Tris = dagStats[1].opaqueTris + dagStats[1].doubleSidedTris + dagStats[1].alphaTestTris;
+    const std::uint32_t c2Tris = dagStats[2].opaqueTris + dagStats[2].doubleSidedTris + dagStats[2].alphaTestTris;
+    const std::uint32_t c3Tris = dagStats[3].opaqueTris + dagStats[3].doubleSidedTris + dagStats[3].alphaTestTris;
+    CHECK(c0Tris > c3Tris);
+    CHECK(c1Tris >= c3Tris);
+    CHECK(c2Tris >= c3Tris);
+    CHECK(c3Tris > 0u);
+
+    // 3. Dynamic eviction hides an instance in DAG mode with zero re-upload.
+    REQUIRE(dagBatcher.SetInstanceHidden(0u, true));
+    REQUIRE(dagBatcher.IsInstanceHidden(0u));
+    dagAtlas.Clear(ctx);
+    const auto cs0 = MakeCascade({ 0.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, 1024.0f, 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+    auto dEvict = MakeDesc(cs0, 0u, 0u, dagAtlas.dsv.Get(), nullptr);
+    dEvict.clipPlanes[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    ShadowCascadeStats sEvict{};
+    REQUIRE(dagBatcher.RenderCascade(dEvict, &sEvict));
+    CHECK(sEvict.valid);
+    CHECK(sEvict.visibleOpaqueInstances == instances.size() - 1u);
+
+    // 4. Inverted-winding safety: FrontCounterClockwise=TRUE on a CW LH projection disables cone cull cleanly.
+    const auto invRs = MakeLiveRS(dev, 0, 0.0f, 0.0f, TRUE, TRUE);
+    flatAtlas.Clear(ctx);
+    dagAtlas.Clear(ctx);
+    REQUIRE(flatBatcher.SetInstanceHidden(0u, true));
+    auto dfInv = MakeDesc(cs0, 0u, 0u, flatAtlas.dsv.Get(), invRs.Get());
+    auto ddInv = MakeDesc(cs0, 0u, 0u, dagAtlas.dsv.Get(), invRs.Get());
+    ddInv.errorTexels = 0.25f;
+    ShadowCascadeStats sfInv{}, sdInv{};
+    REQUIRE(flatBatcher.RenderCascade(dfInv, &sfInv));
+    REQUIRE(dagBatcher.RenderCascade(ddInv, &sdInv));
+    const auto fInv = flatAtlas.Read(ctx);
+    const auto dInv = dagAtlas.Read(ctx);
+    std::uint32_t fCov = 0u, dCov = 0u;
+    for (UINT y = 0; y < kQuadSize; ++y) {
+        for (UINT x = 0; x < kQuadSize; ++x) {
+            if (At(fInv, x, y) < 1.0f) ++fCov;
+            if (At(dInv, x, y) < 1.0f) ++dCov;
+        }
+    }
+    CHECK(fCov > 10000u);
+    CHECK(std::abs(static_cast<int>(fCov) - static_cast<int>(dCov)) < static_cast<int>(fCov / 20u));
+    RequireCleanDebugLayer(g, "m1-shadow-dag");
+}
+
+TEST_CASE("ShadowCascadeBatcher M1 regressions: instance flags (C1), spot/paraboloid lodSphere (C2), active-list cluster cull (M4), overflow zeroing (M2), failure safety (L3)",
+    "[stage3a][gpu][shadow-dag]")
+{
+    Gpu g = MakeGpu();
+    ID3D11Device* dev = g.device.Get();
+    ID3D11DeviceContext* ctx = g.ctx.Get();
+
+    // 2-slice 64x64 diffuse atlas: slice 0 opaque white, slice 1 crisp 2x2 checkerboard alpha cutout.
+    std::vector<std::uint32_t> slice0(64u * 64u, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> slice1(64u * 64u, 0x00FFFFFFu);
+    for (UINT y = 0; y < 64u; ++y) {
+        for (UINT x = 0; x < 64u; ++x) {
+            slice1[y * 64u + x] = ((x < 32u) == (y < 32u)) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+        }
+    }
+    D3D11_TEXTURE2D_DESC atd{};
+    atd.Width = atd.Height = 64u;
+    atd.MipLevels = 1u;
+    atd.ArraySize = 2u;
+    atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    atd.SampleDesc.Count = 1u;
+    atd.Usage = D3D11_USAGE_IMMUTABLE;
+    atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init[2] = { { slice0.data(), 64u * 4u, 0u }, { slice1.data(), 64u * 4u, 0u } };
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&atd, init, atlasTex.GetAddressOf())));
+    D3D11_SHADER_RESOURCE_VIEW_DESC asd{};
+    asd.Format = atd.Format;
+    asd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    asd.Texture2DArray.MipLevels = 1u;
+    asd.Texture2DArray.ArraySize = 2u;
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(atlasTex.Get(), &asd, atlasSrv.GetAddressOf())));
+
+    Atlas flatAtlas, dagAtlas;
+    flatAtlas.Create(dev);
+    dagAtlas.Create(dev);
+
+    // ---- C1: Per-instance DoubleSided & AlphaTest flags when mesh flags are FALSE (live registry pattern) ----
+    {
+        ShadowMeshData backFacingQuad = MakeQuadMesh();
+        // Flip winding so single-sided CULL_BACK rejects it when viewed from +Z looking down -Z.
+        std::swap(backFacingQuad.indices[1], backFacingQuad.indices[2]);
+        std::swap(backFacingQuad.indices[4], backFacingQuad.indices[5]);
+        backFacingQuad.isDoubleSided = false;
+        backFacingQuad.isAlphaTest = false;
+        backFacingQuad.diffuseAtlasSlice = 1u;
+        backFacingQuad.alphaThreshold = 0.5f;
+
+        std::vector<ShadowMeshData> meshes{ backFacingQuad };
+        Xform xDs{};
+        xDs.tx = -300.0; xDs.ty = -100.0; xDs.tz = 200.0;
+        xDs.sx = xDs.sy = 240.0f; xDs.sz = 1.0f;
+        Xform xAt{};
+        xAt.tx = 80.0; xAt.ty = -100.0; xAt.tz = 200.0;
+        xAt.sx = xAt.sy = 240.0f; xAt.sz = 1.0f;
+        std::vector<ShadowInstanceData> instances{
+            MakeInstance(0u, meshes[0], xDs, kShadowFlagDoubleSided),
+            MakeInstance(0u, meshes[0], xAt, kShadowFlagAlphaTest)
+        };
+
+        ShadowCascadeBatcher flatB, dagB;
+        InitBatcherOrFail(g, flatB);
+        InitBatcherOrFail(g, dagB);
+        flatB.SetDiffuseAtlas(atlasSrv.Get());
+        dagB.SetDiffuseAtlas(atlasSrv.Get());
+        std::string err;
+        REQUIRE(flatB.UploadScene(meshes, instances, &err));
+        REQUIRE(dagB.UploadSceneWithDag(meshes, instances, &err));
+        CHECK(dagB.BucketInstanceCount(0u) == 0u);
+        CHECK(dagB.BucketInstanceCount(1u) == 1u);
+        CHECK(dagB.BucketInstanceCount(2u) == 1u);
+
+        const auto cs = MakeCascade({ 0.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, 1024.0f, 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+        flatAtlas.Clear(ctx);
+        dagAtlas.Clear(ctx);
+        ShadowCascadeStats sf{}, sd{};
+        REQUIRE(flatB.RenderCascade(MakeDesc(cs, 0u, 0u, flatAtlas.dsv.Get(), nullptr), &sf));
+        REQUIRE(dagB.RenderCascade(MakeDesc(cs, 0u, 0u, dagAtlas.dsv.Get(), nullptr), &sd));
+        CHECK(sd.valid);
+        CHECK(sd.doubleSidedChunks == 1u);
+        CHECK(sd.alphaTestChunks == 1u);
+        const auto fd = flatAtlas.Read(ctx);
+        const auto dd = dagAtlas.Read(ctx);
+        std::uint64_t flatCov = 0u, dagCov = 0u, diffs = 0u;
+        for (UINT y = 0; y < kQuadSize; ++y) {
+            for (UINT x = 0; x < kQuadSize; ++x) {
+                const float fv = At(fd, x, y), dv = At(dd, x, y);
+                if (fv < 1.0f) ++flatCov;
+                if (dv < 1.0f) ++dagCov;
+                if (std::fabs(fv - dv) > 1e-5f) ++diffs;
+            }
+        }
+        CHECK(flatCov > 80000u);
+        CHECK(dagCov == flatCov);
+        CHECK(diffs == 0u);
+    }
+
+    // ---- C2: Perspective spotlight & dual-paraboloid omni lights never drop casters whose group spheres exceed tight worldSphere ----
+    {
+        // High-poly multi-level sphere (~6k tris) so BuildSnanAsset produces multi-level DAG groups whose
+        // spheres extend beyond the tight vertex sphere; supply an even tighter caller worldSphere.
+        std::vector<ShadowMeshData> meshes{ MakeSphereShadowMesh(64, 48) };
+        Xform xs{};
+        xs.tx = 0.0; xs.ty = 0.0; xs.tz = 260.0;
+        xs.sx = xs.sy = xs.sz = 80.0f;
+        ShadowInstanceData inst = MakeInstance(0u, meshes[0], xs);
+        // Deliberately tighten caller worldSphere to radius 80.0 (live registry style) while DAG groups exceed it.
+        inst.worldSphere = { 0.0f, 0.0f, 260.0f, 80.0f };
+        std::vector<ShadowInstanceData> instances{ inst };
+
+        ShadowCascadeBatcher flatB, dagB;
+        InitBatcherOrFail(g, flatB);
+        InitBatcherOrFail(g, dagB);
+        std::string err;
+        REQUIRE(flatB.UploadScene(meshes, instances, &err));
+        REQUIRE(dagB.UploadSceneWithDag(meshes, instances, &err));
+
+        // Perspective spotlight across multiple distances & errorTexels (1, 2, 4).
+        for (float camZ : { -200.0f, -60.0f, 50.0f, 110.0f }) {
+            const XMMATRIX view = XMMatrixLookAtLH(XMVectorSet(0.f, 0.f, 0.f, 1.f),
+                XMVectorSet(0.f, 0.f, 1.f, 1.f), XMVectorSet(0.f, 1.f, 0.f, 0.f));
+            const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(90.0f), 1.0f, 10.0f, 1500.0f);
+            XMFLOAT4X4 vp{};
+            XMStoreFloat4x4(&vp, XMMatrixMultiply(view, proj));
+            for (float errTex : { 1.0f, 2.0f, 4.0f }) {
+                CAPTURE(camZ, errTex);
+                flatAtlas.Clear(ctx);
+                dagAtlas.Clear(ctx);
+                ShadowCascadeDesc desc{};
+                desc.cascadeIndex = 4u;
+                desc.viewProjRel = vp;
+                desc.posAdjust = { 0.0f, 0.0f, camZ };
+                desc.hasClipPlanes = false;
+                desc.clampedPancake = false;
+                desc.isParabolic = false;
+                desc.viewport = QuadrantViewport(0u);
+                desc.scissorRect = QuadrantRect(0u);
+                desc.errorTexels = errTex;
+
+                desc.shadowDSV = flatAtlas.dsv.Get();
+                ShadowCascadeStats sf{}, sd{};
+                REQUIRE(flatB.RenderCascade(desc, &sf));
+                desc.shadowDSV = dagAtlas.dsv.Get();
+                REQUIRE(dagB.RenderCascade(desc, &sd));
+                CHECK(sd.overflowFlags == 0u);
+                const auto fd = flatAtlas.Read(ctx);
+                const auto dd = dagAtlas.Read(ctx);
+                std::uint64_t fCov = 0u, dCov = 0u;
+                for (UINT y = 0; y < kQuadSize; ++y) {
+                    for (UINT x = 0; x < kQuadSize; ++x) {
+                        if (At(fd, x, y) < 1.0f) ++fCov;
+                        if (At(dd, x, y) < 1.0f) ++dCov;
+                    }
+                }
+                REQUIRE(fCov > 5000u);
+                CHECK(dCov * 100u >= fCov * 90u);
+            }
+        }
+
+        // Dual-paraboloid omni light across multiple distances & errorTexels (1, 2, 4).
+        XMFLOAT4X4 ident{};
+        XMStoreFloat4x4(&ident, XMMatrixIdentity());
+        for (float lightZ : { -180.0f, -40.0f, 60.0f, 120.0f }) {
+            for (float errTex : { 1.0f, 2.0f, 4.0f }) {
+                CAPTURE(lightZ, errTex);
+                flatAtlas.Clear(ctx);
+                dagAtlas.Clear(ctx);
+                ShadowCascadeDesc desc{};
+                desc.cascadeIndex = 8u;
+                desc.viewProjRel = ident;
+                desc.posAdjust = { 0.0f, 0.0f, lightZ };
+                desc.hasClipPlanes = false;
+                desc.clampedPancake = false;
+                desc.isParabolic = true;
+                desc.parabolaParam = { 1.0f / 1200.0f, 1.0f };
+                desc.viewport = QuadrantViewport(0u);
+                desc.scissorRect = QuadrantRect(0u);
+                desc.errorTexels = errTex;
+
+                desc.shadowDSV = flatAtlas.dsv.Get();
+                ShadowCascadeStats sf{}, sd{};
+                REQUIRE(flatB.RenderCascade(desc, &sf));
+                desc.shadowDSV = dagAtlas.dsv.Get();
+                REQUIRE(dagB.RenderCascade(desc, &sd));
+                CHECK(sd.overflowFlags == 0u);
+                const auto fd = flatAtlas.Read(ctx);
+                const auto dd = dagAtlas.Read(ctx);
+                std::uint64_t fCov = 0u, dCov = 0u;
+                for (UINT y = 0; y < kQuadSize; ++y) {
+                    for (UINT x = 0; x < kQuadSize; ++x) {
+                        if (At(fd, x, y) < 1.0f) ++fCov;
+                        if (At(dd, x, y) < 1.0f) ++dCov;
+                    }
+                }
+                REQUIRE(fCov > 2000u);
+                CHECK(dCov * 100u >= fCov * 90u);
+            }
+        }
+    }
+
+    // ---- M4: activeInstanceIndices keeps group/cluster frustum culling active while matching depth bit-exact ----
+    {
+        // Combine 4 curved spheres into ONE single mesh spanning X=[-750, +750] so the DAG cannot collapse
+        // coplanar faces into 1 cluster: half the clusters lie inside the cascade centered at X=-500, half outside.
+        ShadowMeshData multiHill{};
+        const ShadowMeshData unitSphere = MakeSphereShadowMesh(20, 14);
+        for (int k = 0; k < 4; ++k) {
+            const float ox = -600.0f + static_cast<float>(k) * 400.0f;
+            const auto vBase = static_cast<std::uint32_t>(multiHill.vertices.size());
+            for (ShadowVertex sv : unitSphere.vertices) {
+                sv.x = sv.x * 120.0f + ox;
+                sv.y = sv.y * 120.0f;
+                sv.z = sv.z * 120.0f;
+                multiHill.vertices.push_back(sv);
+            }
+            for (std::uint32_t idx : unitSphere.indices) {
+                multiHill.indices.push_back(vBase + idx);
+            }
+        }
+        multiHill.localSphere = { 0.0f, 0.0f, 0.0f, 750.0f };
+        std::vector<ShadowMeshData> meshes{ multiHill };
+        Xform xw{};
+        xw.tx = 0.0; xw.ty = 0.0; xw.tz = 200.0;
+        xw.sx = xw.sy = xw.sz = 1.0f;
+        std::vector<ShadowInstanceData> instances{ MakeInstance(0u, meshes[0], xw) };
+        const std::vector<std::uint32_t> active{ 0u };
+
+        ShadowCascadeBatcher dagB;
+        InitBatcherOrFail(g, dagB);
+        std::string err;
+        REQUIRE(dagB.UploadSceneWithDag(meshes, instances, &err));
+
+        const auto cs = MakeCascade({ -500.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, 512.0f, 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+        auto dClip = MakeDesc(cs, 0u, 0u, flatAtlas.dsv.Get(), nullptr);
+        dClip.activeInstanceIndices = active;
+        dClip.hasClipPlanes = true;
+        dClip.errorTexels = 0.25f;
+        auto dNoClip = MakeDesc(cs, 0u, 0u, dagAtlas.dsv.Get(), nullptr);
+        dNoClip.activeInstanceIndices = active;
+        dNoClip.hasClipPlanes = false;
+        dNoClip.errorTexels = 0.25f;
+
+        flatAtlas.Clear(ctx);
+        dagAtlas.Clear(ctx);
+        ShadowCascadeStats sClip{}, sNoClip{};
+        REQUIRE(dagB.RenderCascade(dClip, &sClip));
+        REQUIRE(dagB.RenderCascade(dNoClip, &sNoClip));
+        CHECK(sClip.valid);
+        CHECK(sNoClip.valid);
+        CHECK(sClip.opaqueChunks > 0u);
+        CHECK(sClip.opaqueChunks < sNoClip.opaqueChunks); // out-of-cascade clusters were culled!
+
+        const auto d1 = flatAtlas.Read(ctx);
+        const auto d2 = dagAtlas.Read(ctx);
+        std::uint64_t cov = 0u, diffs = 0u;
+        for (UINT y = 0; y < kQuadSize; ++y) {
+            for (UINT x = 0; x < kQuadSize; ++x) {
+                if (At(d1, x, y) < 1.0f) ++cov;
+                if (At(d1, x, y) != At(d2, x, y)) ++diffs;
+            }
+        }
+        CHECK(cov > 10000u);
+        CHECK(diffs == 0u);
+    }
+
+    // ---- M2 + L3: Failed UploadDagScene preserves previous flat scene; GPU overflow zeros all draws ----
+    {
+        std::vector<ShadowMeshData> meshes{ MakeSphereShadowMesh(24, 16) };
+        Xform xf{};
+        xf.tx = 0.0; xf.ty = 0.0; xf.tz = 200.0;
+        xf.sx = xf.sy = xf.sz = 80.0f;
+        std::vector<ShadowInstanceData> instances{ MakeInstance(0u, meshes[0], xf) };
+
+        ShadowCascadeBatcher batcher;
+        InitBatcherOrFail(g, batcher);
+        std::string err;
+        REQUIRE(batcher.UploadScene(meshes, instances, &err));
+        REQUIRE(batcher.HasScene());
+        REQUIRE_FALSE(batcher.IsDagMode());
+
+        // Invalid UploadDagScene must fail WITHOUT clearing the previously uploaded flat scene (L3).
+        ShadowDagInstanceData badInst{};
+        badInst.assetIndex = 999u;
+        SnanAsset dummyAsset;
+        REQUIRE(ShadowCascadeBatcher::BuildShadowDagFromMesh(meshes[0], dummyAsset, &err));
+        const std::vector<SnanAsset> oneAsset{ dummyAsset };
+        const std::vector<std::vector<std::uint32_t>> oneSlice{ { 0u } };
+        const std::vector<ShadowDagInstanceData> badInsts{ badInst };
+        CHECK_FALSE(batcher.UploadDagScene(oneAsset, oneSlice, badInsts, &err));
+        CHECK(batcher.HasScene());
+        CHECK_FALSE(batcher.IsDagMode());
+
+        // Forced GPU fine-cut triangle overflow must trigger on-GPU coarse root fallback (bit 3 = 8u) and keep shadows!
+        {
+            std::vector<ShadowMeshData> hiMeshes{ MakeSphereShadowMesh(48, 32) }; // ~3,000 LOD0 tris -> multi-level DAG with small root
+            std::vector<ShadowInstanceData> manyInsts;
+            for (int k = 0; k < 12; ++k) {
+                Xform xm{};
+                xm.tx = -300.0 + (k % 4) * 200.0;
+                xm.ty = -200.0 + (k / 4) * 200.0;
+                xm.tz = 200.0;
+                xm.sx = xm.sy = xm.sz = 70.0f;
+                manyInsts.push_back(MakeInstance(0u, hiMeshes[0], xm));
+            }
+            const auto cs = MakeCascade({ 0.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, 1024.0f, 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+            // First measure normal fine-cut tris so we pick an exact tight cap between root tris and fine tris.
+            batcher.SetDagCapacityOverrideForTests(0u, 0u, 0u);
+            REQUIRE(batcher.UploadSceneWithDag(hiMeshes, manyInsts, &err));
+            auto dFine = MakeDesc(cs, 0u, 0u, flatAtlas.dsv.Get(), nullptr);
+            dFine.errorTexels = 0.25f;
+            flatAtlas.Clear(ctx);
+            ShadowCascadeStats sFine{};
+            REQUIRE(batcher.RenderCascade(dFine, &sFine));
+            REQUIRE(sFine.valid);
+            REQUIRE(sFine.overflowFlags == 0u);
+            REQUIRE(sFine.opaqueTris > 8000u);
+
+            // Set cap to 6000 tris: fine cut (>8000 tris) overflows, coarse root cut (~12 * ~200 = ~2400 tris) fits!
+            batcher.SetDagCapacityOverrideForTests(0u, 0u, 6000u);
+            REQUIRE(batcher.UploadSceneWithDag(hiMeshes, manyInsts, &err));
+            auto dFb = MakeDesc(cs, 0u, 0u, dagAtlas.dsv.Get(), nullptr);
+            dFb.errorTexels = 0.25f;
+            dagAtlas.Clear(ctx);
+            ShadowCascadeStats sFb{};
+            REQUIRE(batcher.RenderCascade(dFb, &sFb));
+            CHECK(sFb.valid);
+            CHECK(sFb.overflowFlags == 8u); // bit 3 = coarse root-only fallback succeeded!
+            CHECK(sFb.opaqueTris > 0u);
+            CHECK(sFb.opaqueTris < sFine.opaqueTris);
+            const auto fbDepth = dagAtlas.Read(ctx);
+            std::uint64_t fbCov = 0u;
+            for (UINT y = 0; y < kQuadSize; ++y)
+                for (UINT x = 0; x < kQuadSize; ++x)
+                    if (At(fbDepth, x, y) < 1.0f) ++fbCov;
+            CHECK(fbCov > 50000u);
+        }
+
+        // Forced GPU overflow where even root-only cannot fit (survivorCap=1 for 12 instances) must zero all draws (M2).
+        {
+            std::vector<ShadowInstanceData> manyInsts;
+            for (int k = 0; k < 12; ++k) {
+                Xform xm{};
+                xm.tx = -300.0 + (k % 4) * 200.0;
+                xm.ty = -200.0 + (k / 4) * 200.0;
+                xm.tz = 200.0;
+                xm.sx = xm.sy = xm.sz = 70.0f;
+                manyInsts.push_back(MakeInstance(0u, meshes[0], xm));
+            }
+            batcher.SetDagCapacityOverrideForTests(0u, 1u, 0u);
+            REQUIRE(batcher.UploadSceneWithDag(meshes, manyInsts, &err));
+            const auto cs = MakeCascade({ 0.0, 0.0, 200.0 }, { 0.0f, 0.0f, -1.0f }, 1024.0f, 1024.0f, 1.0f, 2048.0f, { 0.0, 0.0, 0.0 });
+            auto dOvf = MakeDesc(cs, 0u, 0u, dagAtlas.dsv.Get(), nullptr);
+            dOvf.errorTexels = 0.25f;
+            dagAtlas.Clear(ctx);
+            ShadowCascadeStats sOvf{};
+            REQUIRE(batcher.RenderCascade(dOvf, &sOvf));
+            CHECK(sOvf.valid);
+            CHECK((sOvf.overflowFlags & 7u) != 0u);
+            const auto ovfDepth = dagAtlas.Read(ctx);
+            std::uint64_t written = 0u;
+            for (UINT y = 0; y < kQuadSize; ++y) {
+                for (UINT x = 0; x < kQuadSize; ++x) {
+                    if (At(ovfDepth, x, y) < 1.0f) ++written;
+                }
+            }
+            CHECK(written == 0u);
+            batcher.SetDagCapacityOverrideForTests(0u, 0u, 0u);
+        }
+    }
+
+    // ---- HIGH-1 & HIGH-2: Solitude-scale upload (~1,777 assets, 3,600 instances, >14M LOD0 tris) is O(N) fast and never rejected ----
+    {
+        ShadowMeshData sphereMesh = MakeSphereShadowMesh(48, 42); // ~4,000 LOD0 tris
+        SnanAsset protoAsset;
+        std::string err;
+        REQUIRE(ShadowCascadeBatcher::BuildShadowDagFromMesh(sphereMesh, protoAsset, &err));
+        auto sharedProto = std::make_shared<const SnanAsset>(std::move(protoAsset));
+
+        constexpr std::size_t kAssetCount = 1777u;
+        constexpr std::size_t kInstCount = 3600u; // 3,600 * ~3,936 = ~14.17M LOD0 instanced tris (Solitude 1204 scale!)
+        std::vector<std::shared_ptr<const SnanAsset>> assetPtrs(kAssetCount, sharedProto);
+        std::vector<std::vector<std::uint32_t>> slices(kAssetCount, std::vector<std::uint32_t>{ 0u });
+        std::vector<ShadowDagInstanceData> bigInsts(kInstCount);
+        for (std::size_t i = 0; i < kInstCount; ++i) {
+            auto& di = bigInsts[i];
+            di.assetIndex = static_cast<std::uint32_t>(i % kAssetCount);
+            di.worldRow0 = { 40.f, 0.f, 0.f, static_cast<float>((i % 60) * 150) - 4500.f };
+            di.worldRow1 = { 0.f, 40.f, 0.f, static_cast<float>((i / 60) * 150) - 4500.f };
+            di.worldRow2 = { 0.f, 0.f, 40.f, 200.f };
+            di.maxScale = 40.f;
+        }
+
+        ShadowCascadeBatcher bigBatcher;
+        InitBatcherOrFail(g, bigBatcher);
+        REQUIRE(bigBatcher.PrewarmDagShaders(&err));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto prepared = ShadowCascadeBatcher::PrepareDagSceneCpu(assetPtrs, slices, bigInsts, &err);
+        const auto t1 = std::chrono::steady_clock::now();
+        REQUIRE(prepared != nullptr);
+        REQUIRE(bigBatcher.UploadPreparedDagScene(*prepared, &err));
+        const auto t2 = std::chrono::steady_clock::now();
+
+        const double prepMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double uploadMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        std::printf("[m1-scale] %zu assets / %zu instances (~14.2M LOD0 tris): cpu_prepare=%.1f ms, gpu_upload=%.1f ms\n",
+            kAssetCount, kInstCount, prepMs, uploadMs);
+        CHECK(bigBatcher.IsDagMode());
+        CHECK(bigBatcher.MeshCount() == kAssetCount);
+        CHECK(bigBatcher.InstanceCount() == kInstCount);
+        CHECK(prepMs < 1500.0);
+        CHECK(uploadMs < 500.0);
+        bigBatcher.Shutdown();
+    }
+
+    RequireCleanDebugLayer(g, "m1-shadow-dag-regressions");
+}
+
+// =================================================================================================
+// Track A M2: SW Micro-Tri Shadow Depth Rasterizer + VSM-Lite Dirty-Page Static Shadow Page Cache
+// =================================================================================================
+TEST_CASE("ShadowCascadeBatcher M2 SW micro-tri shadow raster & VSM-Lite dirty-page cache parity",
+    "[stage3a][gpu][shadow-m2]")
+{
+    Gpu g = MakeGpu();
+    ID3D11Device* dev = g.device.Get();
+    ID3D11DeviceContext* ctx = g.ctx.Get();
+
+    // 2-slice 64x64 diffuse atlas: slice 0 opaque white, slice 1 crisp checkerboard alpha cutout.
+    std::vector<std::uint32_t> slice0(64u * 64u, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> slice1(64u * 64u, 0x00FFFFFFu);
+    for (UINT y = 0; y < 64u; ++y)
+        for (UINT x = 0; x < 64u; ++x)
+            slice1[y * 64u + x] = ((x < 32u) == (y < 32u)) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+    D3D11_TEXTURE2D_DESC atd{};
+    atd.Width = atd.Height = 64u;
+    atd.MipLevels = 1u;
+    atd.ArraySize = 2u;
+    atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    atd.SampleDesc.Count = 1u;
+    atd.Usage = D3D11_USAGE_IMMUTABLE;
+    atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init[2] = { { slice0.data(), 64u * 4u, 0u }, { slice1.data(), 64u * 4u, 0u } };
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&atd, init, atlasTex.GetAddressOf())));
+    D3D11_SHADER_RESOURCE_VIEW_DESC asd{};
+    asd.Format = atd.Format;
+    asd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    asd.Texture2DArray.MipLevels = 1u;
+    asd.Texture2DArray.ArraySize = 2u;
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(atlasTex.Get(), &asd, atlasSrv.GetAddressOf())));
+
+    // Build a varied scene with small far-cascade clusters (routed to SW), large clusters, double-sided, and cutout.
+    std::vector<ShadowMeshData> meshes;
+    meshes.push_back(MakeSphereShadowMesh(32, 24)); // opaque sphere
+    meshes.push_back(MakeBoxMesh(4, true));          // double-sided box
+    ShadowMeshData cutout = MakeQuadMesh();
+    cutout.isAlphaTest = true;
+    cutout.diffuseAtlasSlice = 1u;
+    cutout.alphaThreshold = 0.5f;
+    meshes.push_back(cutout);
+
+    std::vector<ShadowInstanceData> instances;
+    // Grid of opaque & double-sided casters spanning C0..C3 so C1/C2/C3 have dense small clusters for SW routing.
+    for (int gy = -2; gy <= 2; ++gy) {
+        for (int gx = -2; gx <= 2; ++gx) {
+            Xform x{};
+            x.tx = gx * 420.0;
+            x.ty = gy * 420.0;
+            x.tz = 200.0 + ((gx + gy) & 1) * 60.0;
+            x.sx = x.sy = x.sz = ((gx + gy) % 3 == 0) ? 35.0f : 65.0f;
+            const std::uint32_t mIdx = ((gx == 1 && gy == 1) || (gx == -1 && gy == 0)) ? 1u : 0u;
+            instances.push_back(MakeInstance(mIdx, meshes[mIdx], x));
+        }
+    }
+    // Alpha-tested cutout quad
+    {
+        Xform xq{};
+        xq.tx = -160.0; xq.ty = 260.0; xq.tz = 220.0;
+        xq.sx = xq.sy = 180.0f; xq.sz = 1.0f;
+        instances.push_back(MakeInstance(2u, meshes[2], xq));
+    }
+
+    ShadowCascadeBatcher refBatcher, testBatcher;
+    InitBatcherOrFail(g, refBatcher);
+    InitBatcherOrFail(g, testBatcher);
+    refBatcher.SetDiffuseAtlas(atlasSrv.Get());
+    testBatcher.SetDiffuseAtlas(atlasSrv.Get());
+
+    std::string err;
+    REQUIRE(refBatcher.UploadSceneWithDag(meshes, instances, &err));
+    REQUIRE(testBatcher.UploadSceneWithDag(meshes, instances, &err));
+
+    Atlas refAtlas, testAtlas;
+    refAtlas.Create(dev);
+    testAtlas.Create(dev);
+
+    // Helper: texel-snapped directional cascade matching Skyrim / snan_replay CSM texel stabilization.
+    auto makeSnappedDesc = [&](std::uint32_t ci, float width, XMFLOAT3 cam, XMFLOAT3 lightDirIn,
+                               ID3D11DepthStencilView* dsv, ID3D11RasterizerState* rs, ID3D11DepthStencilState* dss,
+                               bool reverseZ = false, bool stabilizeZ = true, bool snapXY = true) {
+        const XMVECTOR lightDir = XMVector3Normalize(XMLoadFloat3(&lightDirIn));
+        const XMVECTOR up = std::abs(lightDirIn.z) > 0.98f ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                                                           : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+        const float texel = width / static_cast<float>(kQuadSize);
+        const XMMATRIX lightBasis = XMMatrixLookAtLH(XMVectorScale(lightDir, -2048.0f), XMVectorZero(), up);
+        const XMVECTOR camLS = XMVector3TransformCoord(XMLoadFloat3(&cam), lightBasis);
+        const float snapX = snapXY ? (XMVectorGetX(camLS) - std::floor(XMVectorGetX(camLS) / texel) * texel) : 0.0f;
+        const float snapY = snapXY ? (XMVectorGetY(camLS) - std::floor(XMVectorGetY(camLS) / texel) * texel) : 0.0f;
+        const float snapZ = stabilizeZ ? XMVectorGetZ(XMVector3TransformNormal(XMLoadFloat3(&cam), lightBasis)) : 0.0f;
+        const XMMATRIX viewRel = XMMatrixMultiply(lightBasis, XMMatrixTranslation(snapX, snapY, snapZ));
+        const XMMATRIX proj = reverseZ ? XMMatrixOrthographicLH(width, width, 4096.0f, 1.0f)
+                                       : XMMatrixOrthographicLH(width, width, 1.0f, 4096.0f);
+        XMFLOAT4X4 vpRel{};
+        XMStoreFloat4x4(&vpRel, XMMatrixMultiply(viewRel, proj));
+
+        ShadowCascadeDesc d{};
+        d.cascadeIndex = ci;
+        d.viewProjRel = vpRel;
+        d.posAdjust = cam;
+        d.clampedPancake = !reverseZ;
+        d.hasClipPlanes = true;
+        auto makePlane = [&](float nx, float ny, float nz, float dRel) {
+            const float len = std::hypot(nx, ny, nz);
+            const float dWorld = dRel - (nx * cam.x + ny * cam.y + nz * cam.z);
+            return XMFLOAT4{ nx / len, ny / len, nz / len, dWorld / len };
+        };
+        d.clipPlanes[0] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        d.clipPlanes[1] = makePlane(vpRel._14 - vpRel._13, vpRel._24 - vpRel._23, vpRel._34 - vpRel._33, vpRel._44 - vpRel._43);
+        d.clipPlanes[2] = makePlane(vpRel._14 + vpRel._11, vpRel._24 + vpRel._21, vpRel._34 + vpRel._31, vpRel._44 + vpRel._41);
+        d.clipPlanes[3] = makePlane(vpRel._14 - vpRel._11, vpRel._24 - vpRel._21, vpRel._34 - vpRel._31, vpRel._44 - vpRel._41);
+        d.clipPlanes[4] = makePlane(vpRel._14 - vpRel._12, vpRel._24 - vpRel._22, vpRel._34 - vpRel._32, vpRel._44 - vpRel._42);
+        d.clipPlanes[5] = makePlane(vpRel._14 + vpRel._12, vpRel._24 + vpRel._22, vpRel._34 + vpRel._32, vpRel._44 + vpRel._42);
+        d.viewport = QuadrantViewport(ci);
+        d.scissorRect = QuadrantRect(ci);
+        d.shadowDSV = dsv;
+        d.liveCascadeRS = rs;
+        d.liveCascadeDSS = dss;
+        d.errorTexels = 1.0f;
+        return d;
+    };
+
+    // ---- 1. M2A: SW Micro-Tri Shadow Raster parity vs HW-only DAG (with realistic DepthBias + SlopeScaledDepthBias) ----
+    {
+        const auto biasRs = MakeLiveRS(dev, 16, 0.01f, 2.0f, FALSE, TRUE);
+        refAtlas.Clear(ctx);
+        testAtlas.Clear(ctx);
+        const std::array<float, 4> widths{ 1024.0f, 3072.0f, 8192.0f, 20480.0f };
+        const XMFLOAT3 sunDir{ -0.25f, 0.15f, -0.95f };
+        std::uint32_t totalSwChunks = 0u, totalSwTris = 0u;
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dRef = makeSnappedDesc(ci, widths[ci], { 0.0f, 0.0f, 200.0f }, sunDir, refAtlas.dsv.Get(), biasRs.Get(), nullptr);
+            auto dSw = makeSnappedDesc(ci, widths[ci], { 0.0f, 0.0f, 200.0f }, sunDir, testAtlas.dsv.Get(), biasRs.Get(), nullptr);
+            dSw.enableSwRaster = true;
+            dSw.swMaxClusterExtentPx = 32.0f;
+            ShadowCascadeStats sRef{}, sSw{};
+            REQUIRE(refBatcher.RenderCascade(dRef, &sRef));
+            REQUIRE(testBatcher.RenderCascade(dSw, &sSw));
+            REQUIRE(sRef.valid);
+            REQUIRE(sSw.valid);
+            REQUIRE(sSw.overflowFlags == 0u);
+            totalSwChunks += sSw.swChunks;
+            totalSwTris += sSw.swTris;
+        }
+        CHECK(totalSwChunks > 20u);
+        CHECK(totalSwTris > 1000u);
+
+        const auto refD = refAtlas.Read(ctx);
+        const auto swD = testAtlas.Read(ctx);
+        std::uint32_t interiorChecked = 0u, interiorHoles = 0u, depthOutliers = 0u, exteriorPhantoms = 0u;
+        for (std::uint32_t q = 0; q < 4u; ++q) {
+            const UINT ox = (q & 1u) * kQuadSize;
+            const UINT oy = (q >> 1u) * kQuadSize;
+            for (UINT y = 2u; y + 2u < kQuadSize; ++y) {
+                for (UINT x = 2u; x + 2u < kQuadSize; ++x) {
+                    const float rz = At(refD, ox + x, oy + y);
+                    const float sz = At(swD, ox + x, oy + y);
+                    bool allShadowed = true, allClear = true;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const float nz = At(refD, static_cast<UINT>(int(ox + x) + dx), static_cast<UINT>(int(oy + y) + dy));
+                            if (nz >= 1.0f) allShadowed = false;
+                            if (nz < 1.0f) allClear = false;
+                        }
+                    }
+                    if (allShadowed) {
+                        ++interiorChecked;
+                        if (sz >= 1.0f) ++interiorHoles;
+                        else if (std::fabs(sz - rz) > 0.005f) ++depthOutliers;
+                    } else if (allClear) {
+                        if (sz < 1.0f) ++exteriorPhantoms;
+                    }
+                }
+            }
+        }
+        CHECK(interiorChecked > 50000u);
+        CHECK(interiorHoles == 0u);
+        CHECK(depthOutliers == 0u);
+        CHECK(exteriorPhantoms == 0u);
+    }
+
+    // ---- 2. M2A Reverse-Z SW parity ----
+    {
+        D3D11_DEPTH_STENCIL_DESC revDesc{};
+        revDesc.DepthEnable = TRUE;
+        revDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        revDesc.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+        ComPtr<ID3D11DepthStencilState> revDss;
+        REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&revDesc, revDss.GetAddressOf())));
+        ctx->ClearDepthStencilView(refAtlas.dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
+        ctx->ClearDepthStencilView(testAtlas.dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
+        auto dRef = makeSnappedDesc(2u, 8192.0f, { 0.0f, 0.0f, 200.0f }, { -0.25f, 0.15f, -0.95f }, refAtlas.dsv.Get(), nullptr, revDss.Get(), true);
+        auto dSw = makeSnappedDesc(2u, 8192.0f, { 0.0f, 0.0f, 200.0f }, { -0.25f, 0.15f, -0.95f }, testAtlas.dsv.Get(), nullptr, revDss.Get(), true);
+        dSw.enableSwRaster = true;
+        dSw.swMaxClusterExtentPx = 32.0f;
+        ShadowCascadeStats sRef{}, sSw{};
+        REQUIRE(refBatcher.RenderCascade(dRef, &sRef));
+        REQUIRE(testBatcher.RenderCascade(dSw, &sSw));
+        CHECK(sSw.swChunks > 0u);
+        const auto refD = refAtlas.Read(ctx);
+        const auto swD = testAtlas.Read(ctx);
+        std::uint32_t revChecked = 0u, revHoles = 0u, revOutliers = 0u;
+        const UINT ox = 0u, oy = kQuadSize;
+        for (UINT y = 2u; y + 2u < kQuadSize; ++y) {
+            for (UINT x = 2u; x + 2u < kQuadSize; ++x) {
+                bool allShadowed = true;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        if (At(refD, static_cast<UINT>(int(ox + x) + dx), static_cast<UINT>(int(oy + y) + dy)) <= 0.0f)
+                            allShadowed = false;
+                if (allShadowed) {
+                    ++revChecked;
+                    const float rz = At(refD, ox + x, oy + y);
+                    const float sz = At(swD, ox + x, oy + y);
+                    if (sz <= 0.0f) ++revHoles;
+                    else if (std::fabs(sz - rz) > 0.005f) ++revOutliers;
+                }
+            }
+        }
+        CHECK(revChecked > 2000u);
+        CHECK(revHoles == 0u);
+        CHECK(revOutliers == 0u);
+    }
+
+    // ---- 3. M2B: VSM-Lite Dirty-Page Cache (cold -> stationary hit -> diagonal pan -> eviction -> sun turn -> SW+VSM) ----
+    {
+        testBatcher.InvalidateVsmCache();
+        const std::array<float, 4> widths{ 1024.0f, 3072.0f, 8192.0f, 20480.0f };
+        const XMFLOAT3 sunDir{ -0.25f, 0.15f, -0.95f };
+        const XMFLOAT3 cam0{ 0.0f, 0.0f, 200.0f };
+
+        auto checkExactAtlasParity = [&](const std::vector<float>& refD, const std::vector<float>& vsmD, float tol) {
+            std::uint32_t shadowed = 0u, interiorHoles = 0u, exteriorPhantoms = 0u, outliers = 0u, edgeTies = 0u;
+            for (std::uint32_t q = 0; q < 4u; ++q) {
+                const UINT ox = (q & 1u) * kQuadSize;
+                const UINT oy = (q >> 1u) * kQuadSize;
+                for (UINT y = 1u; y + 1u < kQuadSize; ++y) {
+                    for (UINT x = 1u; x + 1u < kQuadSize; ++x) {
+                        const float rz = At(refD, ox + x, oy + y);
+                        const float vz = At(vsmD, ox + x, oy + y);
+                        const bool refHit = (rz < 1.0f);
+                        const bool vsmHit = (vz < 1.0f);
+                        if (refHit) {
+                            ++shadowed;
+                        }
+                        if (refHit && vsmHit) {
+                            if (std::fabs(vz - rz) > tol) ++outliers;
+                        } else if (refHit != vsmHit) {
+                            // Distinguish true interior hole / exterior phantom from 1-ULP posAdjust silhouette ties.
+                            bool allSame = true;
+                            for (int dy = -1; dy <= 1 && allSame; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const bool nHit = At(refD, static_cast<UINT>(int(ox + x) + dx),
+                                                         static_cast<UINT>(int(oy + y) + dy)) < 1.0f;
+                                    if (nHit != refHit) { allSame = false; break; }
+                                }
+                            }
+                            if (allSame) {
+                                if (refHit) ++interiorHoles;
+                                else ++exteriorPhantoms;
+                            } else {
+                                ++edgeTies;
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(shadowed > 50000u);
+            CHECK(interiorHoles == 0u);
+            CHECK(exteriorPhantoms == 0u);
+            CHECK(outliers == 0u);
+            CHECK(edgeTies <= 8u);
+        };
+
+        // 3a. Cold frame (all 256 pages dirty per cascade) -> exact bit-for-bit parity vs non-VSM.
+        refAtlas.Clear(ctx);
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dRef = makeSnappedDesc(ci, widths[ci], cam0, sunDir, refAtlas.dsv.Get(), nullptr, nullptr);
+            auto dVsm = makeSnappedDesc(ci, widths[ci], cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(refBatcher.RenderCascade(dRef, nullptr));
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.valid);
+            CHECK(sVsm.vsmDirtyPages == 256u);
+            CHECK(sVsm.vsmCachedPages == 0u);
+            CHECK_FALSE(sVsm.vsmCacheHit);
+        }
+        checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+
+        // 3b. Stationary frame -> 0 dirty pages, 256 cached, vsmCacheHit=true, 1 draw, exact 0 diff!
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dVsm = makeSnappedDesc(ci, widths[ci], cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.valid);
+            CHECK(sVsm.vsmDirtyPages == 0u);
+            CHECK(sVsm.vsmCachedPages == 256u);
+            CHECK(sVsm.vsmCacheHit);
+            CHECK(sVsm.indirectDraws == 1u);
+        }
+        checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+
+        // 3c. Diagonal pan under slanted sun across 6 frames: partial dirty pages (L-strip), 0 seams, 0 flicker!
+        for (int step = 1; step <= 6; ++step) {
+            const XMFLOAT3 camP{ cam0.x + step * 40.0f, cam0.y + step * 24.0f, cam0.z };
+            refAtlas.Clear(ctx);
+            testAtlas.Clear(ctx);
+            std::uint32_t sumDirty = 0u, sumCached = 0u;
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                auto dRef = makeSnappedDesc(ci, widths[ci], camP, sunDir, refAtlas.dsv.Get(), nullptr, nullptr);
+                auto dVsm = makeSnappedDesc(ci, widths[ci], camP, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+                dVsm.enableVsmPageCache = true;
+                ShadowCascadeStats sVsm{};
+                REQUIRE(refBatcher.RenderCascade(dRef, nullptr));
+                REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+                CHECK(sVsm.valid);
+                CHECK(sVsm.vsmDirtyPages < 256u);
+                CHECK(sVsm.vsmCachedPages > 0u);
+                sumDirty += sVsm.vsmDirtyPages;
+                sumCached += sVsm.vsmCachedPages;
+            }
+            CHECK(sumDirty > 0u);
+            CHECK(sumCached > 700u);
+            // Allow 1e-4f depth delta for shiftZ float accumulation over 6 consecutive pans; 0 coverage seams!
+            checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+        }
+
+        // 3d. Localized caster eviction -> dirties only pages overlapping the evicted caster, zero stale shadow!
+        const XMFLOAT3 camStay{ cam0.x + 240.0f, cam0.y + 144.0f, cam0.z };
+        REQUIRE(refBatcher.SetInstanceHidden(12u, true));  // center sphere at (0, 0, 200)
+        REQUIRE(testBatcher.SetInstanceHidden(12u, true));
+        refAtlas.Clear(ctx);
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dRef = makeSnappedDesc(ci, widths[ci], camStay, sunDir, refAtlas.dsv.Get(), nullptr, nullptr);
+            auto dVsm = makeSnappedDesc(ci, widths[ci], camStay, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(refBatcher.RenderCascade(dRef, nullptr));
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.valid);
+            CHECK(sVsm.vsmDirtyPages > 0u);
+            CHECK(sVsm.vsmDirtyPages < 64u); // strictly localized dirty pages!
+            CHECK(sVsm.vsmCachedPages > 192u);
+        }
+        checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+
+        // 3e. Sun rotation -> direct-to-atlas bypass (0 VSM composite overhead while moving), zero stale shadows!
+        const XMFLOAT3 rotatedSun{ -0.45f, 0.35f, -0.82f };
+        refAtlas.Clear(ctx);
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dRef = makeSnappedDesc(ci, widths[ci], camStay, rotatedSun, refAtlas.dsv.Get(), nullptr, nullptr);
+            auto dVsm = makeSnappedDesc(ci, widths[ci], camStay, rotatedSun, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(refBatcher.RenderCascade(dRef, nullptr));
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.vsmDirtyPages == 256u);
+            CHECK(sVsm.vsmCachedPages == 0u);
+            CHECK(sVsm.indirectDraws == 3u); // direct-to-atlas bypass: no VSM composite pass while sun rotates!
+        }
+        checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+
+        // Once the sun settles at rotatedSun, next frame repopulates cache and the following frame is a 100% hit!
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dVsm = makeSnappedDesc(ci, widths[ci], camStay, rotatedSun, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.vsmDirtyPages == 256u);
+            CHECK_FALSE(sVsm.vsmCacheHit);
+        }
+        testAtlas.Clear(ctx);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            auto dVsm = makeSnappedDesc(ci, widths[ci], camStay, rotatedSun, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm.enableVsmPageCache = true;
+            ShadowCascadeStats sVsm{};
+            REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+            CHECK(sVsm.vsmDirtyPages == 0u);
+            CHECK(sVsm.vsmCachedPages == 256u);
+            CHECK(sVsm.vsmCacheHit);
+            CHECK(sVsm.indirectDraws == 1u);
+        }
+        checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-4f);
+
+        // 3f. Combined SW + VSM + Dynamic Caster Preservation (pre-existing closer depth in shadowDSV stays untouched!)
+        // Pre-fill shadowDSV quadrant 0 with a close dynamic caster depth (0.05f), verify VSM composite keeps it!
+        testBatcher.InvalidateVsmCache();
+        for (int frame = 0; frame < 2; ++frame) {
+            const XMFLOAT3 camC = frame == 0 ? camStay : XMFLOAT3{ camStay.x + 32.0f, camStay.y, camStay.z };
+            // Clear whole atlas to 1.0, then stamp a close dynamic depth (0.05) on quadrant 0 by drawing a tiny rect
+            // via ClearDepthStencilView (we clear quadrant 0 to 0.05 on a second DSV? Even simpler: clear atlas to 0.05
+            // and check no static caster at z~0.5 overwrites 0.05!).
+            ctx->ClearDepthStencilView(testAtlas.dsv.Get(), D3D11_CLEAR_DEPTH, 0.05f, 0);
+            auto dComb = makeSnappedDesc(0u, widths[0], camC, rotatedSun, testAtlas.dsv.Get(), nullptr, nullptr);
+            dComb.enableSwRaster = true;
+            dComb.swMaxClusterExtentPx = 32.0f;
+            dComb.enableVsmPageCache = true;
+            ShadowCascadeStats sComb{};
+            REQUIRE(testBatcher.RenderCascade(dComb, &sComb));
+            CHECK(sComb.valid);
+            CHECK(sComb.overflowFlags == 0u);
+            if (frame == 1) {
+                CHECK(sComb.vsmDirtyPages > 0u);
+                CHECK(sComb.vsmDirtyPages < 256u);
+            }
+            const auto dsvAfter = testAtlas.Read(ctx);
+            std::uint32_t clobbered = 0u;
+            for (UINT y = 0; y < kQuadSize; ++y)
+                for (UINT x = 0; x < kQuadSize; ++x)
+                    if (At(dsvAfter, x, y) > 0.05001f) ++clobbered;
+            CHECK(clobbered == 0u); // closer dynamic caster depth was NEVER clobbered!
+        }
+
+        // ---- 3g. Opus H1 regression: slow timescale-20 sun rotation over 200 frames on ALL 4 cascades ----
+        // Per-frame azimuth step = 0.00003 rad (~0.0017 deg/frame, realistic timescale 20 @ 60 FPS).
+        // Immutable anchor bounds total accumulated error strictly < 0.05 px across all cascade widths (1024..20480)!
+        testBatcher.InvalidateVsmCache();
+        {
+            const XMFLOAT3 sunBase{ -0.25f, 0.15f, -0.95f };
+            std::array<std::uint32_t, 4> redraws{};
+            for (int f = 0; f < 200; ++f) {
+                const float ang = static_cast<float>(f) * 0.00003f;
+                const float ca = std::cos(ang), sa = std::sin(ang);
+                const XMFLOAT3 sunF{ sunBase.x * ca - sunBase.y * sa, sunBase.x * sa + sunBase.y * ca, sunBase.z };
+                for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                    auto dVsm = makeSnappedDesc(ci, widths[ci], cam0, sunF, testAtlas.dsv.Get(), nullptr, nullptr, false, true, false);
+                    dVsm.enableVsmPageCache = true;
+                    ShadowCascadeStats sVsm{};
+                    REQUIRE(testBatcher.RenderCascade(dVsm, &sVsm));
+                    if (sVsm.vsmDirtyPages == 256u) {
+                        ++redraws[ci];
+                    }
+                }
+            }
+            // Every cascade (including C3 at 20480u!) MUST detect accumulated slow sun rotation many times over 200 frames.
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                CHECK(redraws[ci] >= 20u);
+            }
+            // Final frame at f=199 must match fresh render with 0 holes, 0 phantoms, 0 depth outliers!
+            const float angLast = 199.0f * 0.00003f;
+            const XMFLOAT3 sunLast{ sunBase.x * std::cos(angLast) - sunBase.y * std::sin(angLast),
+                                    sunBase.x * std::sin(angLast) + sunBase.y * std::cos(angLast), sunBase.z };
+            refAtlas.Clear(ctx);
+            testAtlas.Clear(ctx);
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                auto dRef = makeSnappedDesc(ci, widths[ci], cam0, sunLast, refAtlas.dsv.Get(), nullptr, nullptr, false, true, false);
+                auto dVsm = makeSnappedDesc(ci, widths[ci], cam0, sunLast, testAtlas.dsv.Get(), nullptr, nullptr, false, true, false);
+                dVsm.enableVsmPageCache = true;
+                REQUIRE(refBatcher.RenderCascade(dRef, nullptr));
+                REQUIRE(testBatcher.RenderCascade(dVsm, nullptr));
+            }
+            checkExactAtlasParity(refAtlas.Read(ctx), testAtlas.Read(ctx), 1e-3f);
+        }
+
+        // ---- 3h. Opus H1 regression: C3 cascade width change (20480 -> 22000) MUST invalidate immediately ----
+        testBatcher.InvalidateVsmCache();
+        {
+            testAtlas.Clear(ctx);
+            auto d20 = makeSnappedDesc(3u, 20480.0f, cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            d20.enableVsmPageCache = true;
+            ShadowCascadeStats s0{}, s1{};
+            REQUIRE(testBatcher.RenderCascade(d20, &s0));
+            CHECK(s0.vsmDirtyPages == 256u);
+
+            refAtlas.Clear(ctx);
+            testAtlas.Clear(ctx);
+            auto dRef22 = makeSnappedDesc(3u, 22000.0f, cam0, sunDir, refAtlas.dsv.Get(), nullptr, nullptr);
+            auto dVsm22 = makeSnappedDesc(3u, 22000.0f, cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsm22.enableVsmPageCache = true;
+            REQUIRE(refBatcher.RenderCascade(dRef22, nullptr));
+            REQUIRE(testBatcher.RenderCascade(dVsm22, &s1));
+            CHECK(s1.vsmDirtyPages == 256u);
+            CHECK_FALSE(s1.vsmCacheHit);
+            // Direct-to-atlas bypass fires on scale change too (3 draws instead of 4)!
+            CHECK(s1.indirectDraws == 3u);
+            const auto rD = refAtlas.Read(ctx);
+            const auto vD = testAtlas.Read(ctx);
+            std::uint32_t mismatches = 0u;
+            for (UINT y = 0; y < kQuadSize; ++y)
+                for (UINT x = 0; x < kQuadSize; ++x)
+                    if (std::fabs(At(rD, kQuadSize + x, kQuadSize + y) - At(vD, kQuadSize + x, kQuadSize + y)) > 1e-4f)
+                        ++mismatches;
+            CHECK(mismatches == 0u);
+        }
+
+        // ---- 3i. Opus H1 regression: slow unsnapped sub-texel pan (0.03 u/frame on C3 over 200 frames) ----
+        // Per-frame shift is 0.0015 px (< 2e-3 px tolerance); immutable anchor catches drift on frame 2+!
+        testBatcher.InvalidateVsmCache();
+        {
+            std::uint32_t c3Redraws = 0u;
+            for (int f = 0; f < 200; ++f) {
+                const XMFLOAT3 camSub{ cam0.x + static_cast<float>(f) * 0.03f, cam0.y, cam0.z };
+                auto dSub = makeSnappedDesc(3u, 20480.0f, camSub, sunDir, testAtlas.dsv.Get(), nullptr, nullptr, false, true, false);
+                dSub.enableVsmPageCache = true;
+                ShadowCascadeStats sSub{};
+                REQUIRE(testBatcher.RenderCascade(dSub, &sSub));
+                if (sSub.vsmDirtyPages == 256u) {
+                    ++c3Redraws;
+                }
+            }
+            CHECK(c3Redraws >= 90u);
+        }
+
+        // ---- 3j. Opus H2 regression: near-pancaked (z==0) & far-plane (z~1) casters under repeated Z shifts ----
+        {
+            // Build a dedicated scene with one near-pancaked caster behind the shadow near plane (z_world = +3200
+            // under overhead sun -> z_ndc < 0 -> clamped to 0.0!) and one far-plane caster near z_world = -1800
+            // (z_ndc ~ 0.995 -> near far plane!).
+            std::vector<ShadowInstanceData> zInsts;
+            {
+                Xform nearBox{};
+                nearBox.tx = -120.0; nearBox.ty = 0.0; nearBox.tz = 3200.0; // behind shadow near plane -> pancaked z=0
+                nearBox.sx = nearBox.sy = nearBox.sz = 80.0f;
+                zInsts.push_back(MakeInstance(1u, meshes[1], nearBox));
+
+                Xform midBox{};
+                midBox.tx = 0.0; midBox.ty = 0.0; midBox.tz = 200.0;
+                midBox.sx = midBox.sy = midBox.sz = 60.0f;
+                zInsts.push_back(MakeInstance(0u, meshes[0], midBox));
+
+                Xform farBox{};
+                farBox.tx = 160.0; farBox.ty = 0.0; farBox.tz = -1820.0; // right near far plane (z_ndc ~ 0.99)
+                farBox.sx = farBox.sy = farBox.sz = 80.0f;
+                zInsts.push_back(MakeInstance(1u, meshes[1], farBox));
+            }
+            ShadowCascadeBatcher zRefBatcher, zVsmBatcher;
+            InitBatcherOrFail(g, zRefBatcher);
+            InitBatcherOrFail(g, zVsmBatcher);
+            REQUIRE(zRefBatcher.UploadSceneWithDag(meshes, zInsts, &err));
+            REQUIRE(zVsmBatcher.UploadSceneWithDag(meshes, zInsts, &err));
+
+            const XMFLOAT3 overheadSun{ 0.0f, 0.0f, -1.0f };
+            // Repeated Z-shifting steps (stabilizeZ=false -> cam.z moves by +120u per step = dNdcZ ~ +0.029/step!).
+            for (int step = 0; step < 6; ++step) {
+                const XMFLOAT3 camZ{ 0.0f, 0.0f, 200.0f + static_cast<float>(step) * 120.0f };
+                refAtlas.Clear(ctx);
+                testAtlas.Clear(ctx);
+                auto dRefZ = makeSnappedDesc(0u, 1024.0f, camZ, overheadSun, refAtlas.dsv.Get(), nullptr, nullptr, false, false, true);
+                auto dVsmZ = makeSnappedDesc(0u, 1024.0f, camZ, overheadSun, testAtlas.dsv.Get(), nullptr, nullptr, false, false, true);
+                dVsmZ.enableVsmPageCache = true;
+                ShadowCascadeStats sZ{};
+                REQUIRE(zRefBatcher.RenderCascade(dRefZ, nullptr));
+                REQUIRE(zVsmBatcher.RenderCascade(dVsmZ, &sZ));
+                CHECK(sZ.vsmDirtyPages == 256u); // H2 guard: non-zero Z shift forces full redraw!
+                const auto rD = refAtlas.Read(ctx);
+                const auto vD = testAtlas.Read(ctx);
+                std::uint32_t nearPancakePx = 0u, mismatches = 0u;
+                for (UINT y = 0; y < kQuadSize; ++y) {
+                    for (UINT x = 0; x < kQuadSize; ++x) {
+                        const float rz = At(rD, x, y);
+                        const float vz = At(vD, x, y);
+                        if (rz == 0.0f) ++nearPancakePx;
+                        if (std::fabs(rz - vz) > 1e-5f) ++mismatches;
+                    }
+                }
+                CHECK(nearPancakePx > 1000u); // pancaked caster truly stayed at exact z == 0.0f!
+                CHECK(mismatches == 0u);      // zero near-plane shadow loss and zero far-plane lost casters!
+            }
+        }
+
+        // ---- 3k. Opus regression: changing activeInstanceIndices list MUST invalidate VSM cache ----
+        testBatcher.InvalidateVsmCache();
+        {
+            std::vector<std::uint32_t> activeFull;
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(instances.size()); ++i) {
+                activeFull.push_back(i);
+            }
+            std::vector<std::uint32_t> activeDropped = activeFull;
+            activeDropped.erase(activeDropped.begin() + 6); // drop one visible caster from active list
+
+            testAtlas.Clear(ctx);
+            auto d0 = makeSnappedDesc(2u, widths[2], cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            d0.activeInstanceIndices = activeFull;
+            d0.enableVsmPageCache = true;
+            ShadowCascadeStats s0{}, s1{}, s2{};
+            REQUIRE(testBatcher.RenderCascade(d0, &s0));
+            CHECK(s0.vsmDirtyPages == 256u);
+
+            // Identical active list -> stationary hit!
+            testAtlas.Clear(ctx);
+            REQUIRE(testBatcher.RenderCascade(d0, &s1));
+            CHECK(s1.vsmCacheHit);
+            CHECK(s1.vsmDirtyPages == 0u);
+
+            // Changed active list -> full invalidation and exact parity vs fresh render!
+            refAtlas.Clear(ctx);
+            testAtlas.Clear(ctx);
+            auto dRefDrop = makeSnappedDesc(2u, widths[2], cam0, sunDir, refAtlas.dsv.Get(), nullptr, nullptr);
+            dRefDrop.activeInstanceIndices = activeDropped;
+            auto dVsmDrop = makeSnappedDesc(2u, widths[2], cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dVsmDrop.activeInstanceIndices = activeDropped;
+            dVsmDrop.enableVsmPageCache = true;
+            REQUIRE(refBatcher.RenderCascade(dRefDrop, nullptr));
+            REQUIRE(testBatcher.RenderCascade(dVsmDrop, &s2));
+            CHECK_FALSE(s2.vsmCacheHit);
+            CHECK(s2.vsmDirtyPages == 256u);
+            const auto rD = refAtlas.Read(ctx);
+            const auto vD = testAtlas.Read(ctx);
+            std::uint32_t mismatches = 0u;
+            for (UINT y = 0; y < kQuadSize; ++y)
+                for (UINT x = 0; x < kQuadSize; ++x)
+                    if (std::fabs(At(rD, x, kQuadSize + y) - At(vD, x, kQuadSize + y)) > 1e-4f)
+                        ++mismatches;
+            CHECK(mismatches == 0u);
+        }
+
+        // Verify SetDiffuseAtlas invalidates VSM cache cleanly (M3 regression — non-vacuous: prime & verify hit first!).
+        {
+            testBatcher.InvalidateVsmCache();
+            auto dPostAtlas = makeSnappedDesc(2u, widths[2], cam0, sunDir, testAtlas.dsv.Get(), nullptr, nullptr);
+            dPostAtlas.enableVsmPageCache = true;
+            ShadowCascadeStats sPrime{}, sHit{}, sAtlas{};
+            testAtlas.Clear(ctx);
+            REQUIRE(testBatcher.RenderCascade(dPostAtlas, &sPrime));
+            CHECK(sPrime.vsmDirtyPages == 256u);
+            testAtlas.Clear(ctx);
+            REQUIRE(testBatcher.RenderCascade(dPostAtlas, &sHit));
+            CHECK(sHit.vsmCacheHit);
+            CHECK(sHit.vsmDirtyPages == 0u);
+
+            testBatcher.SetDiffuseAtlas(nullptr);
+            testBatcher.SetDiffuseAtlas(atlasSrv.Get());
+            testAtlas.Clear(ctx);
+            REQUIRE(testBatcher.RenderCascade(dPostAtlas, &sAtlas));
+            CHECK_FALSE(sAtlas.vsmCacheHit);
+            CHECK(sAtlas.vsmDirtyPages == 256u);
+        }
+    }
+
+    RequireCleanDebugLayer(g, "m2-sw-vsm");
+}

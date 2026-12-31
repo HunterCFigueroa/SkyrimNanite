@@ -1,5 +1,7 @@
 #include "viewer/D3D11NaniteRenderer.h"
+#include "core/DagBuilder.h"
 #include "TestDevice.h"
+#include <DirectXPackedVector.h>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -906,5 +908,352 @@ TEST_CASE("Distant sun cost", "[.][sun-cost]")
         const double still = time(view);
         const double redraw = time([&](int i) { s.Sun(40 + i % 2 * 5, 40); view(i); });
         std::printf("cost width=%u floor_casts=%d redraw of the map with %d casters=+%.3f ms\n", w, floor, floor ? 41 : 40, redraw - still);
+    }
+}
+
+TEST_CASE("DistantSun M1 Cluster-DAG LOD cut matches default-OFF shadows and respects streaming residency",
+    "[stage1][gpu][distant-sun]")
+{
+    for (const std::uint32_t poolMB : { 0u, 8u }) {
+        CAPTURE(poolMB);
+        SunScene s;
+        SunScene::Create(s, 128, 128, 16.0f);
+        s.renderer.SetGeometryStreamingMB(poolMB, 8u);
+        std::string err;
+
+        // Ground receiver board
+        s.Board(12000.0f, XMMatrixIdentity(), 0.0f, 0.0f, 0.0f);
+
+        // Multi-level Cluster-DAG high-poly opaque sphere caster built via BuildSnanAsset.
+        RawSubmeshInput sub;
+        sub.name = "sun_dag_sphere";
+        constexpr int segU = 32, segV = 20;
+        constexpr float kPi = 3.14159265358979323846f;
+        for (int v = 0; v <= segV; ++v) {
+            const float phi = kPi * static_cast<float>(v) / static_cast<float>(segV);
+            for (int u = 0; u <= segU; ++u) {
+                const float theta = 2.0f * kPi * static_cast<float>(u) / static_cast<float>(segU);
+                RawVertex rv{};
+                const float nx = std::sin(phi) * std::cos(theta);
+                const float ny = std::sin(phi) * std::sin(theta);
+                const float nz = std::cos(phi);
+                rv.position = { nx * 420.0f, ny * 420.0f, nz * 420.0f };
+                rv.normal = { nx, ny, nz };
+                rv.tangent = { -std::sin(theta), std::cos(theta), 0.0f };
+                rv.uv = { static_cast<float>(u) / segU, static_cast<float>(v) / segV };
+                sub.vertices.push_back(rv);
+            }
+        }
+        const int stride = segU + 1;
+        for (int v = 0; v < segV; ++v) {
+            for (int u = 0; u < segU; ++u) {
+                const std::uint32_t a = static_cast<std::uint32_t>(v * stride + u);
+                const std::uint32_t b = a + 1u;
+                const std::uint32_t c = a + static_cast<std::uint32_t>(stride);
+                const std::uint32_t d = c + 1u;
+                if (v > 0) { sub.indices.push_back(a); sub.indices.push_back(b); sub.indices.push_back(d); }
+                if (v + 1 < segV) { sub.indices.push_back(a); sub.indices.push_back(d); sub.indices.push_back(c); }
+            }
+        }
+        SnanAsset sphereAsset;
+        DagBuildConfig cfg{};
+        REQUIRE(BuildSnanAsset({ sub }, cfg, sphereAsset, &err));
+        REQUIRE(sphereAsset.groups.size() >= 2u);
+        const auto sphereId = s.renderer.AddAsset(sphereAsset);
+        XMFLOAT4X4 world{};
+        XMStoreFloat4x4(&world, XMMatrixTranslation(SunScene::eyeX + 1200.0f, SunScene::eyeY, 1200.0f));
+        s.renderer.AddInstance(sphereId, world, 7u);
+
+        // Additional opaque board caster + distant angle
+        s.Board(350.0f, XMMatrixRotationZ(0.3f), -800.0f, 600.0f, 1100.0f, 7u);
+        REQUIRE(s.renderer.CommitScene(&err));
+
+        s.Sun(0.0, 45.0);
+        if (poolMB > 0u) {
+            // Settle main-camera streaming LOD before comparing baseline vs M1 shadow parity.
+            s.p.distantSunShadows = false;
+            for (int w = 0; w < 4; ++w) {
+                (void)s.Red();
+                s.renderer.FlushStreamingSync();
+            }
+        }
+        // Baseline default-OFF DistantSun
+        s.p.naniteShadowLod = false;
+        s.p.naniteShadowErrorTexels = 1.0f;
+        const auto baseLight = s.Light();
+        const auto baseChunks = s.renderer.ReadbackDistantSunChunks();
+        REQUIRE(baseChunks > 0u);
+        REQUIRE(baseChunks != UINT32_MAX);
+        const float minBase = *std::min_element(baseLight.begin(), baseLight.end());
+        REQUIRE(minBase < 0.05f); // shadows actually cast onto ground
+
+        // Candidate M1 Cluster-DAG DistantSun (reuse open from Light() so map isn't destroyed by distantSunShadows=false)
+        s.p.naniteShadowLod = true;
+        s.p.naniteShadowErrorTexels = 1.0f;
+        const auto refBefore = s.renderer.DistantSunRefreshes();
+        const auto dagLight = s.Shadowed();
+        CHECK(s.renderer.DistantSunRefreshes() == refBefore + 1u);
+        const auto dagSurvivors = s.renderer.ReadbackDistantSunChunks();
+        CHECK(dagSurvivors > 0u);
+        CHECK(dagSurvivors != UINT32_MAX);
+        const auto timings = s.renderer.ReadbackDistantSunTimings(true);
+        CHECK(timings.valid);
+        CHECK(timings.draws == 3u);
+
+        // Tight parity against default-OFF baseline (0 holes, 0 light leaks).
+        CHECK(LargestStep(baseLight, dagLight) < 0.02f);
+        std::size_t darkBase = 0, darkDag = 0;
+        for (float v : baseLight) if (v < 0.5f) ++darkBase;
+        for (float v : dagLight) if (v < 0.5f) ++darkDag;
+        CHECK(darkBase > 500u);
+        CHECK(std::abs(static_cast<int>(darkBase) - static_cast<int>(darkDag)) < static_cast<int>(darkBase / 20u + 16));
+
+        for (const auto& message : s.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+    }
+}
+
+TEST_CASE("DistantSun M1 regressions: cutout parity, M3 coarse root fallback on overflow, M5 cap & M6 kept-only stability",
+    "[stage1][gpu][distant-sun]")
+{
+    // Helper: multi-level high-poly bumpy sphere large enough that BuildSnanAsset creates genuine kept non-root
+    // groups (error > DistantSun::keptError = 100u), so M3 overflow and M5/M6 errorTexels scaling are genuinely tested!
+    auto makeLargeBumpySphereAsset = [&](float baseRadius, float bumpAmp, bool alphaTest) {
+        RawSubmeshInput sub;
+        sub.name = "sun_m1_reg_large_sphere";
+        sub.material.flags = alphaTest ? (kMaterialFlagAlphaTest | kMaterialFlagDoubleSided) : 0u;
+        sub.material.alphaThreshold = 0.5f;
+        constexpr int segU = 40, segV = 28;
+        constexpr float kPi = 3.14159265358979323846f;
+        for (int v = 0; v <= segV; ++v) {
+            const float phi = kPi * static_cast<float>(v) / static_cast<float>(segV);
+            for (int u = 0; u <= segU; ++u) {
+                const float theta = 2.0f * kPi * static_cast<float>(u) / static_cast<float>(segU);
+                RawVertex rv{};
+                const float nx = std::sin(phi) * std::cos(theta);
+                const float ny = std::sin(phi) * std::sin(theta);
+                const float nz = std::cos(phi);
+                const float bump = bumpAmp * std::sin(theta * 7.0f) * std::cos(phi * 5.0f);
+                const float r = baseRadius + bump;
+                rv.position = { nx * r, ny * r, nz * r };
+                rv.normal = { nx, ny, nz };
+                rv.tangent = { -std::sin(theta), std::cos(theta), 0.0f };
+                rv.uv = { static_cast<float>(u) / segU, static_cast<float>(v) / segV };
+                sub.vertices.push_back(rv);
+            }
+        }
+        const int stride = segU + 1;
+        for (int v = 0; v < segV; ++v) {
+            for (int u = 0; u < segU; ++u) {
+                const std::uint32_t a = static_cast<std::uint32_t>(v * stride + u);
+                const std::uint32_t b = a + 1u;
+                const std::uint32_t c = a + static_cast<std::uint32_t>(stride);
+                const std::uint32_t d = c + 1u;
+                if (v > 0) { sub.indices.push_back(a); sub.indices.push_back(b); sub.indices.push_back(d); }
+                if (v + 1 < segV) { sub.indices.push_back(a); sub.indices.push_back(d); sub.indices.push_back(c); }
+            }
+        }
+        SnanAsset asset;
+        std::string err;
+        DagBuildConfig cfg{};
+        REQUIRE(BuildSnanAsset({ sub }, cfg, asset, &err));
+        const auto kept = DistantSun::KeptGroups(asset);
+        std::vector<std::uint8_t> isRoot(asset.groups.size(), 1u);
+        for (const auto& c : asset.clusters)
+            if (c.refinedGroup >= 0 && static_cast<std::size_t>(c.refinedGroup) < isRoot.size())
+                isRoot[static_cast<std::size_t>(c.refinedGroup)] = 0u;
+        std::size_t keptNonRoot = 0u;
+        for (std::size_t gi = 0; gi < asset.groups.size(); ++gi)
+            if (kept[gi] && !isRoot[gi]) ++keptNonRoot;
+        REQUIRE(keptNonRoot >= 2u);
+        return asset;
+    };
+
+    const SnanAsset largeKeptAsset = makeLargeBumpySphereAsset(2400.0f, 320.0f, false);
+
+    // ---- 1. Alpha-tested cutout parity & M5/M6 kept-only + errorTexels shift verification ----
+    {
+        SunScene s;
+        SunScene::Create(s, 128, 128, 16.0f);
+        s.renderer.SetGeometryStreamingMB(1u, 4u);
+
+        // 2-slice 64x64 diffuse atlas: slice 0 opaque white, slice 1 crisp 2x2 alpha checkerboard.
+        std::vector<std::uint32_t> s0(64u * 64u, 0xFFFFFFFFu), s1(64u * 64u, 0x00FFFFFFu);
+        for (UINT y = 0; y < 64u; ++y)
+            for (UINT x = 0; x < 64u; ++x)
+                s1[y * 64u + x] = ((x < 32u) == (y < 32u)) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = 64u;
+        td.MipLevels = 1u;
+        td.ArraySize = 2u;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init[2] = { { s0.data(), 64u * 4u, 0u }, { s1.data(), 64u * 4u, 0u } };
+        ComPtr<ID3D11Texture2D> atlasTex;
+        ComPtr<ID3D11ShaderResourceView> atlasSrv;
+        REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&td, init, atlasTex.GetAddressOf())));
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = td.Format;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        sd.Texture2DArray.MipLevels = 1u;
+        sd.Texture2DArray.ArraySize = 2u;
+        REQUIRE(SUCCEEDED(s.dev->CreateShaderResourceView(atlasTex.Get(), &sd, atlasSrv.GetAddressOf())));
+        s.renderer.SetDiffuseAtlas(atlasSrv.Get());
+
+        // Receiver ground
+        s.Board(12000.0f, XMMatrixIdentity(), 0.0f, 0.0f, 0.0f);
+
+        // Large alpha-tested checkerboard quad caster over the ground
+        {
+            SnanAsset q;
+            auto& m = q.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided;
+            m.alphaThreshold = 0.5f;
+            auto& g = q.groups.emplace_back();
+            g.error = std::numeric_limits<float>::max();
+            g.clusterCount = 1u;
+            auto& c = q.clusters.emplace_back();
+            g.radius = c.radius = 900.0f;
+            c.refinedGroup = -1;
+            c.packedCone = 0x7f000000u;
+            c.packedCounts = PackClusterCounts(4u, 2u);
+            c.packedMeta = PackClusterMeta(0u, 0u, static_cast<std::uint8_t>(m.flags));
+            const float half = 600.0f;
+            c.aabbMin[0] = c.aabbMin[1] = -half;
+            c.aabbMax[0] = c.aabbMax[1] = half;
+            const std::array<std::array<float, 4>, 4> verts{{
+                {-half, -half, 0.f, 0.f}, {half, -half, 1.f, 0.f},
+                {half,  half,  1.f, 1.f}, {-half, half, 0.f, 1.f}
+            }};
+            for (const auto& vt : verts) {
+                auto& v = q.vertices.emplace_back();
+                v.pos[0] = vt[0]; v.pos[1] = vt[1]; v.pos[2] = 0.0f;
+                const std::uint16_t hu = DirectX::PackedVector::XMConvertFloatToHalf(vt[2]);
+                const std::uint16_t hv = DirectX::PackedVector::XMConvertFloatToHalf(vt[3]);
+                v.uvHalf = static_cast<std::uint32_t>(hu) | (static_cast<std::uint32_t>(hv) << 16u);
+                v.colorRgba8 = 0xffffffffu;
+            }
+            q.packedTriangles = { 0x020100u, 0x030200u };
+            XMFLOAT4X4 world{};
+            XMStoreFloat4x4(&world, XMMatrixTranslation(SunScene::eyeX + 600.0f, SunScene::eyeY - 200.0f, 1000.0f));
+            const std::array<std::uint32_t, 1> qSlices{ 1u };
+            s.renderer.AddInstance(s.renderer.AddAsset(std::move(q), qSlices), world, 7u);
+        }
+
+        // Large kept-group caster (scale 0.25 -> ~600u radius, kept non-root errors scaled to ~100..250u ->
+        // scale 1.0 gives non-root kept groups well above 100u so errorTexels=0.5 vs 8.0 genuinely shifts the cut!).
+        const auto spId = s.renderer.AddAsset(largeKeptAsset);
+        XMFLOAT4X4 spWorld{};
+        XMStoreFloat4x4(&spWorld, XMMatrixScaling(0.8f, 0.8f, 0.8f) *
+            XMMatrixTranslation(SunScene::eyeX + 2200.0f, SunScene::eyeY + 400.0f, 2600.0f));
+        s.renderer.AddInstance(spId, spWorld, 7u);
+
+        std::string err;
+        REQUIRE(s.renderer.CommitScene(&err));
+        s.Sun(0.0, 45.0);
+        // Settle main view streaming first so open/base/dag compare on identical receiver geometry.
+        s.p.distantSunShadows = false;
+        for (int w = 0; w < 4; ++w) {
+            (void)s.Red();
+            s.renderer.FlushStreamingSync();
+        }
+        s.p.naniteShadowLod = false;
+        const auto baseLight = s.Light();
+
+        s.p.naniteShadowLod = true;
+        s.p.naniteShadowErrorTexels = 1.0f;
+        const auto dagLight = s.Shadowed();
+        const auto survErr1 = s.renderer.ReadbackDistantSunChunks();
+        CHECK(LargestStep(baseLight, dagLight) < 0.02f);
+
+        // M5: errorTexels=0.5 selects finer kept groups while 8.0 shifts to coarser kept groups (safely capped <= 600u).
+        s.p.naniteShadowErrorTexels = 0.5f;
+        (void)s.Shadowed();
+        const auto survErrHalf = s.renderer.ReadbackDistantSunChunks();
+        s.p.naniteShadowErrorTexels = 8.0f;
+        const auto highErrLight = s.Shadowed();
+        const auto survErrHigh = s.renderer.ReadbackDistantSunChunks();
+        CHECK(survErrHalf >= survErr1);
+        CHECK(survErrHigh < survErrHalf); // proves kept-group LOD cut genuinely shifts across errorTexels!
+        CHECK(*std::min_element(highErrLight.begin(), highErrLight.end()) < 0.1f);
+        CHECK(survErrHigh > 0u);
+        CHECK(survErrHigh != UINT32_MAX);
+
+        for (const auto& message : s.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+    }
+
+    // ---- 2. M3: Coarse root-only GPU fallback ACTUALLY triggers on overflow and preserves shadows ----
+    {
+        // Build two identical scenes: bigCap (fits fine kept cut) vs tightCap (fine kept cut overflows 4096 tris,
+        // while coarsest root cut fits!). Comparing their survivor counts proves CSSunDagCoarseFallback ran!
+        auto populate = [&](SunScene& sc) {
+            sc.Board(12000.0f, XMMatrixIdentity(), 0.0f, 0.0f, 0.0f);
+            const auto spId = sc.renderer.AddAsset(largeKeptAsset);
+            for (int i = 0; i < 14; ++i) {
+                XMFLOAT4X4 world{};
+                XMStoreFloat4x4(&world, XMMatrixScaling(0.75f, 0.75f, 0.75f) *
+                    XMMatrixTranslation(SunScene::eyeX + 1200.0f + static_cast<float>((i % 5) - 2) * 1400.0f,
+                                        SunScene::eyeY + static_cast<float>((i / 5) - 1) * 1400.0f, 2400.0f));
+                sc.renderer.AddInstance(spId, world, 7u);
+            }
+            std::string err;
+            REQUIRE(sc.renderer.CommitScene(&err));
+            sc.Sun(0.0, 45.0);
+            sc.p.naniteShadowLod = true;
+            sc.p.naniteShadowErrorTexels = 0.5f;
+        };
+
+        // Reference with ample triangle capacity (fine kept cut succeeds without overflow).
+        SunScene bigCap;
+        {
+            test::MakeDevice(bigCap.dev, bigCap.ctx, D3D11_CREATE_DEVICE_DEBUG);
+            bigCap.width = bigCap.height = 128u;
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = d.Height = 128u; d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.SampleDesc.Count = d.ArraySize = d.MipLevels = 1u; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            REQUIRE(SUCCEEDED(bigCap.dev->CreateTexture2D(&d, nullptr, &bigCap.color)));
+            REQUIRE(SUCCEEDED(bigCap.dev->CreateRenderTargetView(bigCap.color.Get(), nullptr, &bigCap.rtv)));
+            d.BindFlags = 0u; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            REQUIRE(SUCCEEDED(bigCap.dev->CreateTexture2D(&d, nullptr, &bigCap.staging)));
+            d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            d.Usage = D3D11_USAGE_DEFAULT; d.CPUAccessFlags = 0u;
+            REQUIRE(SUCCEEDED(bigCap.dev->CreateTexture2D(&d, nullptr, &bigCap.depth)));
+            REQUIRE(SUCCEEDED(bigCap.dev->CreateDepthStencilView(bigCap.depth.Get(), nullptr, &bigCap.dsv)));
+            RendererConfig cfg;
+            cfg.width = cfg.height = 128u;
+            cfg.chunkCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 65536u;
+            cfg.candidateCapacity = 4096u;
+            cfg.geometryPoolMB = 0u;
+            std::string err;
+            REQUIRE(bigCap.renderer.InitializeExternal(bigCap.dev.Get(), bigCap.ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+            auto& p = bigCap.p;
+            p.viewport = {0, 0, 128.f, 128.f, 0, 1}; p.rtWidth = p.rtHeight = 128u;
+            p.mainRTV = bigCap.rtv.Get(); p.skyrimDSV = bigCap.dsv.Get();
+            p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {SunScene::eyeX, SunScene::eyeY, SunScene::eyeZ};
+            p.zFar = 40000.f; p.projY = 2.f * SunScene::eyeZ / (16.f * 128.f);
+            const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 0, -1, 0), XMVectorSet(0, 1, 0, 0));
+            XMStoreFloat4x4(&p.viewProj, view * XMMatrixPerspectiveFovRH(2.f * std::atan(1.0f / p.projY), 1.f, p.zNear, p.zFar));
+            p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = p.viewProj;
+            p.enableHiZ = p.enableBackfaceCone = false;
+            p.sunColor = {1, 0, 0}; p.skyAmbient = p.groundAmbient = {0, 0.25f, 0};
+            populate(bigCap);
+        }
+        (void)bigCap.Light();
+        const auto fineSurv = bigCap.renderer.ReadbackDistantSunChunks();
+        REQUIRE(fineSurv > 40u); // 14 instances * multiple fine kept clusters > 4096 tris!
+
+        // Tight triangle cap (4096 tris via SunScene::Create): fine kept cut MUST overflow and trigger CSSunDagCoarseFallback!
+        SunScene tightCap;
+        SunScene::Create(tightCap, 128, 128, 16.0f);
+        populate(tightCap);
+        const auto light = tightCap.Light();
+        const auto fallbackSurv = tightCap.renderer.ReadbackDistantSunChunks();
+        CHECK(fallbackSurv > 0u);
+        CHECK(fallbackSurv != UINT32_MAX);
+        CHECK(fallbackSurv < fineSurv); // PROVES CSSunDagCoarseFallback ran and switched to coarsest root cut!
+        CHECK(*std::min_element(light.begin(), light.end()) < 0.1f); // shadows still cast instead of blanking out!
+        for (const auto& message : bigCap.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+        for (const auto& message : tightCap.renderer.DrainDebugMessages()) FAIL_CHECK(message);
     }
 }

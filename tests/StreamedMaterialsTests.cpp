@@ -882,6 +882,45 @@ TEST_CASE("MaterialStreamCache falls back cleanly on corrupt/missing DDS with bo
     CHECK(rStream->ValidateMaterialStreamingInvariants());
 }
 
+TEST_CASE("Streaming accepts 128px diffuse and normal mips over a 64px second bank", "[stage1][gpu][streamed-mat][h1-floor]")
+{
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = cfg.height = 256;
+    cfg.streamedMaterials = true;
+    cfg.materialStreamPoolMB = 8;
+    std::string err;
+    test::CheckInitialized(r.Initialize(cfg, &err), err);
+    const auto full = MakeRgba8ArraySrv(r.Device(), 128, 128, { std::vector<std::uint32_t>(128 * 128, 0xFFFF8080u) });
+    const auto half = MakeRgba8ArraySrv(r.Device(), 64, 64, { std::vector<std::uint32_t>(64 * 64, 0xFFFF8080u) });
+    r.SetDiffuseAtlas(full.Get(), half.Get());
+    r.SetNormalAtlas(full.Get(), half.Get());
+    constexpr std::uint32_t slice = pipeline::kAtlasBankSize;
+    const auto asset = r.AddAsset(MakeTexturedQuad(80.f, 80.f), { &slice, 1 }, {}, { &slice, 1 });
+    r.AddInstance(asset, StoreM(XMMatrixTranslation(0.f, 150.f, 0.f)));
+    REQUIRE(r.CommitScene(&err));
+
+    auto cat = std::make_shared<PhotoCatalog>();
+    cat->paths.resize(kPhotoSlots);
+    cat->paths[slice] = "textures\\test\\opaque.dds";
+    cat->paths[pipeline::kMaxAtlasSlices + slice] = "textures\\test\\opaque_n.dds";
+    auto files = std::make_shared<std::unordered_map<std::string, std::vector<std::uint8_t>>>();
+    files->emplace(cat->paths[slice], MakeSolidBc3Dds(128, 8, 0xF800u));
+    files->emplace(cat->paths[pipeline::kMaxAtlasSlices + slice], MakeTiltedBc5SnormDds(128, 8, 90, 45));
+    r.SetMaterialStreamCatalog(cat, MakeMemoryLoader(files));
+    Camera cam;
+    cam.position = { 0, 0, 0 }; cam.forward = { 0, 1, 0 }; cam.zNear = 10.f; cam.zFar = 5000.f;
+    RenderSettings rs;
+    rs.reverseZ = true; rs.enableHiZ = false; rs.streamedMaterials = true;
+    for (int i = 0; i < 3; ++i) {
+        r.RenderFrame(cam, rs);
+        r.FlushMaterialStreamingSync(8u);
+    }
+    const auto stats = r.MaterialStreamingStats();
+    CHECK(stats.residentDiffuseKeys == 1u);
+    CHECK(stats.residentNormalKeys == 1u);
+}
+
 TEST_CASE("MaterialStreamCache enforces .satl resolution floor (H1) and never demotes to or below fallback", "[stage1][gpu][streamed-mat][h1-floor]")
 {
     constexpr UINT w = 256, h = 256;

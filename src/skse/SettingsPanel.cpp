@@ -480,6 +480,24 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
             r.ToggleRebuild(v.rebuildAsked);
     }
 
+    if (ImGui::CollapsingHeader("Experimental (opt-in)")) {
+        Note("Off by default. Enable to test upcoming performance features.");
+        toggle("Active-cell static whitelist", s.activeCellWhitelist, "ActiveCellWhitelist",
+               "Replace eligible rocks, cliffs and buildings in nearby cells. The player cell is excluded by default.");
+        toggle("Nanite Shadow LOD", s.naniteShadowLod, "NaniteShadowLod",
+               "Choose shadow detail for distant sunlight and batched shadows based on projected size.");
+        toggle("Batch directional shadows", s.enableShadowCascadeBatching, "EnableShadowCascadeBatching",
+               "Batch static sun shadows. The two options below only apply to batched sun shadows.");
+        ImGui::Indent();
+        ImGui::BeginDisabled(!s.enableShadowCascadeBatching);
+        toggle("VSM-Lite shadow page cache", s.naniteVsmPageCache, "NaniteVsmPageCache",
+               "Reuse unchanged regions of the static shadow map.");
+        toggle("Software raster for tiny shadow triangles", s.naniteShadowSwRaster, "NaniteShadowSwRaster",
+               "Use a GPU compute shader to draw small opaque shadow triangles.");
+        ImGui::EndDisabled();
+        ImGui::Unindent();
+    }
+
     ImGui::Separator();
     if (ImGui::Button("Undo my changes")) {
         r.reset = true;

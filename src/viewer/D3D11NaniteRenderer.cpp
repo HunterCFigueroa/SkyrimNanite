@@ -722,6 +722,58 @@ namespace snan::viewer
 
     D3D11NaniteRenderer::D3D11NaniteRenderer() = default;
 
+    bool D3D11NaniteRenderer::CompileCachedShaderFile(const std::filesystem::path& shaderDir, const wchar_t* file,
+                                                      const char* entry, const char* target,
+                                                      const D3D_SHADER_MACRO* macros,
+                                                      std::vector<std::uint8_t>& outBytecode, std::string* outError)
+    {
+        outBytecode.clear();
+        if (shaderDir.empty() || !file || !entry || !target) {
+            if (outError) *outError = "Invalid shader compile arguments.";
+            return false;
+        }
+        const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        std::vector<std::pair<const char*, const char*>> macroPairs;
+        if (macros) {
+            for (const D3D_SHADER_MACRO* m = macros; m->Name != nullptr; ++m) {
+                macroPairs.emplace_back(m->Name, m->Definition ? m->Definition : "");
+            }
+        }
+        std::unordered_map<std::wstring, std::uint64_t> dirHashes;
+        std::string dirFingerprint;
+        std::string scanErr;
+        if (!ScanShaderDirectory(shaderDir, false, dirHashes, dirFingerprint, &scanErr)) {
+            dirFingerprint.clear();
+        }
+        ShaderBytecodeKey key;
+        if (!dirFingerprint.empty()) {
+            key = MakeShaderCacheKey(dirFingerprint, file, {}, entry, target, macroPairs, flags);
+            if (auto cached = GetShaderBytecodeCache().Find(key)) {
+                outBytecode = *cached;
+                return true;
+            }
+        }
+        const std::filesystem::path path = shaderDir / file;
+        ComPtr<ID3DBlob> blob, errors;
+        const HRESULT hr = D3DCompileFromFile(path.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
+                                              flags, 0, blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+        if (FAILED(hr) || !blob || blob->GetBufferSize() == 0) {
+            std::string msg = "Shader compilation failed: " + path.string() + " [" + entry + " / " + target + "] " + HrToString(hr);
+            if (errors && errors->GetBufferPointer()) {
+                msg += "\n";
+                msg.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+            }
+            if (outError) *outError = msg;
+            return false;
+        }
+        const auto* begin = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+        outBytecode.assign(begin, begin + blob->GetBufferSize());
+        if (!dirFingerprint.empty()) {
+            GetShaderBytecodeCache().Store(std::move(key), std::make_shared<const std::vector<std::uint8_t>>(outBytecode));
+        }
+        return true;
+    }
+
     D3D11NaniteRenderer::~D3D11NaniteRenderer()
     {
         Shutdown();
@@ -1023,6 +1075,19 @@ namespace snan::viewer
         m_vsSun.Reset();
         m_psSun.Reset();
         m_psSunRange.Reset();
+        m_csSunDagInstCull.Reset();
+        m_csSunDagBuildArgs.Reset();
+        m_csSunDagGroupCull.Reset();
+        m_csSunDagPrefixArgs.Reset();
+        m_csSunDagCoarseFallback.Reset();
+        m_csSunDagFinalizeRetry.Reset();
+        m_csSunDagEmitIndices.Reset();
+        m_vsSunDagDepth.Reset();
+        m_vsSunDagAlpha.Reset();
+        m_psSunDagAlpha.Reset();
+        m_sunDagShadersCompiled = false;
+        m_sunDagShadersFailed = false;
+        m_sunDagLastError.clear();
         m_csBuildArgs.Reset();
         m_csInstanceCull.Reset();
         m_csPredict.Reset();
@@ -1115,7 +1180,22 @@ namespace snan::viewer
             SetError(outError, "Renderer device or shader directory not initialized.");
             return false;
         }
-        return CompileShaders(outError);
+        const bool ok = CompileShaders(outError);
+        if (ok) {
+            m_csSunDagInstCull.Reset();
+            m_csSunDagBuildArgs.Reset();
+            m_csSunDagGroupCull.Reset();
+            m_csSunDagPrefixArgs.Reset();
+            m_csSunDagCoarseFallback.Reset();
+            m_csSunDagFinalizeRetry.Reset();
+            m_csSunDagEmitIndices.Reset();
+            m_vsSunDagDepth.Reset();
+            m_vsSunDagAlpha.Reset();
+            m_psSunDagAlpha.Reset();
+            m_sunDagShadersCompiled = false;
+            m_sunDagShadersFailed = false;
+        }
+        return ok;
     }
 
     bool D3D11NaniteRenderer::CompileShaders(std::string* outError)
@@ -2156,9 +2236,13 @@ namespace snan::viewer
         m_lastAnimTime = 0.0f;
         m_animDirty = false;
         m_formInstances.clear();
+        m_instanceCookedMeta.clear();
         m_persistentRefs.clear();
         m_objectPlacements.clear();
         m_objectHandoff.clear();
+        m_activeXorInstances.clear();
+        m_scratchXorInstances.clear();
+        m_hadWhitelistForms = false;
         m_objectDissolve.clear();
         m_hiddenInstances.clear();
         m_hiddenFormIdSet.clear();
@@ -2237,8 +2321,8 @@ namespace snan::viewer
                             r.m_grassArgs, r.m_grassIndexBuffer, r.m_grassStats, r.m_grassStatsStaging,
                             r.m_summary, r.m_sceneCommitted, r.m_originalBatches,
                             r.m_animatedInstances, r.m_lastAnimTime, r.m_animDirty,
-                            r.m_formInstances, r.m_persistentRefs, r.m_hiddenInstances,
-                            r.m_objectPlacements, r.m_objectHandoff, r.m_objectDissolve,
+                            r.m_formInstances, r.m_instanceCookedMeta, r.m_persistentRefs, r.m_hiddenInstances,
+                            r.m_objectPlacements, r.m_objectHandoff, r.m_activeXorInstances, r.m_hadWhitelistForms, r.m_objectDissolve,
                             r.m_bvhNodes, r.m_bvhRoots, r.m_assetBvhMeta, r.m_bvhStats,
                             r.m_bvhStatsStaging, r.m_bvhSceneReady, r.m_bvhRanLastFrame, r.m_bvhFallbackReason);
         };
@@ -2628,9 +2712,14 @@ namespace snan::viewer
         m_lastAnimTime = 0.0f;
         m_animDirty = false;
         m_formInstances.clear();
+        m_instanceCookedMeta.clear();
+        m_instanceCookedMeta.reserve(m_pendingInstances.size());
         m_persistentRefs.clear();
         m_objectPlacements.clear();
         m_objectHandoff.clear();
+        m_activeXorInstances.clear();
+        m_scratchXorInstances.clear();
+        m_hadWhitelistForms = false;
         m_objectDissolve.clear();
         m_cellCount = 0;
         for (const auto& pi : m_pendingInstances) {
@@ -2736,6 +2825,7 @@ namespace snan::viewer
                     m_animDirty = true;
                 }
             }
+            bool addedObjectPlacement = false;
             if (pi.formId != 0u) {
                 m_formInstances.push_back({pi.formId, instIdx, pi.cellIndex, box.condition});
                 if (fullLod || (pi.worldFlags & 0x400u)) {
@@ -2745,8 +2835,23 @@ namespace snan::viewer
                 } else if (pi.cellIndex < gridBits && !pi.questTree && !pi.spin.Active()) {
                     m_objectPlacements.push_back({pi.cellIndex, pi.formId, instIdx});
                     gi.flags |= kInstanceFlagShadowOverlap;
+                    addedObjectPlacement = true;
                 }
             }
+            InstanceCookedMeta cookedMeta{};
+            cookedMeta.baseFormId = pi.baseFormId;
+            cookedMeta.worldFlags = pi.worldFlags;
+            cookedMeta.pos = { pi.world._41, pi.world._42, pi.world._43 };
+            cookedMeta.rot = pi.rotation;
+            cookedMeta.scale = pi.scale > 0.0f ? pi.scale : 1.0f;
+            for (std::uint32_t mIdx = 0; mIdx < gi.materialCount; ++mIdx) {
+                cookedMeta.materialFlagsOr |= materials[gi.materialBase + mIdx].flags;
+            }
+            if (pi.snow.x != 0.0f || pi.snow.y != 0.0f) cookedMeta.flags |= InstanceCookedMeta::kHasSnow;
+            if (pi.spin.Active()) cookedMeta.flags |= InstanceCookedMeta::kAnimated;
+            if (pi.questTree) cookedMeta.flags |= InstanceCookedMeta::kQuestTree;
+            if (addedObjectPlacement) cookedMeta.flags |= InstanceCookedMeta::kObjectPlacement;
+            m_instanceCookedMeta.push_back(cookedMeta);
             instances.push_back(gi);
             bounds.push_back(box);
         }
@@ -3242,23 +3347,176 @@ namespace snan::viewer
         return PlacementCoverage::Eligible;
     }
 
-    void D3D11NaniteRenderer::UpdateObjectHandoff(std::span<const ObjectPlacement> objects,
-                                                  std::span<const ObjectPlacement> dissolve)
+    CookedPlacementQuery D3D11NaniteRenderer::QueryCookedPlacement(
+        std::uint32_t formId, std::uint32_t baseFormId,
+        const std::array<float, 3>& pos, const std::array<float, 3>& rot, float scale) const noexcept
     {
-        auto update = [&](std::vector<ObjectPlacement>& current, std::span<const ObjectPlacement> next, std::size_t base) {
-            if (std::ranges::equal(current, next)) return;
-            for (const auto& obj : current)
-                m_cellBits[base + (obj.instance >> 5)] &= ~(1u << (obj.instance & 31u));
-            current.clear();
-            for (const auto& obj : next) {
-                if (!std::binary_search(m_objectPlacements.begin(), m_objectPlacements.end(), obj)) continue;
-                m_cellBits[base + (obj.instance >> 5)] |= 1u << (obj.instance & 31u);
-                current.push_back(obj);
-            }
-            m_cellMaskDirty = true;
+        CookedPlacementQuery out{};
+        if (!m_sceneCommitted || !formId) return out;
+        auto it = std::lower_bound(m_formInstances.begin(), m_formInstances.end(), FormInstance{formId, 0, 0, 0});
+        if (it == m_formInstances.end() || it->form != formId) return out;
+
+        if (!std::isfinite(scale) || !(scale > 0.0f)) {
+            out.status = CookedMatchStatus::TransformMismatch;
+            return out;
+        }
+        const float normScale = scale;
+        const float scaleTol = std::max(0.005f, 0.02f * normScale);
+        constexpr float kPosTol = 2.0f;
+        constexpr float kRotTol = 0.02f;
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        auto angleMatch = [](float a, float b) noexcept {
+            const float diff = std::remainder(a - b, kTwoPi);
+            return std::abs(diff) <= kRotTol;
         };
-        update(m_objectHandoff, objects, m_instanceMaskOffset + m_instanceMaskWords);
-        update(m_objectDissolve, dissolve, m_instanceMaskOffset + 2u * m_instanceMaskWords);
+        bool allObjPlacement = true;
+        for (; it != m_formInstances.end() && it->form == formId; ++it) {
+            // Strict fail-closed: any cooked enable-parent condition (even if currently enabled) is quest/state-toggled
+            // and must stay on vanilla Creation Engine draws.
+            if (it->condition != 0u) {
+                out.status = CookedMatchStatus::DisabledCondition;
+                return out;
+            }
+            if (it->instance >= m_instanceCookedMeta.size()) {
+                out.status = CookedMatchStatus::Missing;
+                return out;
+            }
+            const auto& meta = m_instanceCookedMeta[it->instance];
+            if ((meta.flags & (InstanceCookedMeta::kAnimated | InstanceCookedMeta::kQuestTree)) != 0u) {
+                out.status = CookedMatchStatus::AnimatedOrQuest;
+                return out;
+            }
+            if (baseFormId == 0u || meta.baseFormId == 0u || meta.baseFormId != baseFormId) {
+                out.status = CookedMatchStatus::BaseMismatch;
+                return out;
+            }
+            if (!(std::abs(meta.pos[0] - pos[0]) <= kPosTol) ||
+                !(std::abs(meta.pos[1] - pos[1]) <= kPosTol) ||
+                !(std::abs(meta.pos[2] - pos[2]) <= kPosTol) ||
+                !angleMatch(meta.rot[0], rot[0]) ||
+                !angleMatch(meta.rot[1], rot[1]) ||
+                !angleMatch(meta.rot[2], rot[2]) ||
+                !(std::abs(meta.scale - normScale) <= scaleTol)) {
+                out.status = CookedMatchStatus::TransformMismatch;
+                return out;
+            }
+            ++out.instanceCount;
+            out.materialFlagsOr |= meta.materialFlagsOr;
+            out.worldFlags |= meta.worldFlags;
+            out.hasSnow = out.hasSnow || ((meta.flags & InstanceCookedMeta::kHasSnow) != 0u);
+            allObjPlacement = allObjPlacement && ((meta.flags & InstanceCookedMeta::kObjectPlacement) != 0u);
+        }
+        out.inObjectPlacements = allObjPlacement && out.instanceCount > 0u;
+        out.status = out.instanceCount > 0u ? CookedMatchStatus::Matched : CookedMatchStatus::Missing;
+        return out;
+    }
+
+    void D3D11NaniteRenderer::UpdateObjectHandoff(std::span<const ObjectPlacement> objects,
+                                                  std::span<const ObjectPlacement> dissolve,
+                                                  std::span<const std::uint32_t> whitelistForms)
+    {
+        if (!m_sceneCommitted || m_instanceMaskWords == 0) return;
+
+        const bool objectsUnchanged = std::ranges::equal(m_objectHandoff, objects);
+        const bool dissolveUnchanged = std::ranges::equal(m_objectDissolve, dissolve);
+        // Fast-path when active-cell whitelist is inactive now and previously (zero default-OFF per-frame sorting).
+        if (whitelistForms.empty() && !m_hadWhitelistForms && objectsUnchanged && dissolveUnchanged) {
+            return;
+        }
+        m_hadWhitelistForms = !whitelistForms.empty();
+
+        // Plane 1: per-instance cell-visibility XOR bitplane (object handoff union active-cell whitelist).
+        if (!objectsUnchanged) {
+            m_objectHandoff.clear();
+            m_objectHandoff.reserve(objects.size());
+            for (const auto& obj : objects) {
+                if (obj.instance < m_instanceCount &&
+                    std::binary_search(m_objectPlacements.begin(), m_objectPlacements.end(), obj)) {
+                    m_objectHandoff.push_back(obj);
+                }
+            }
+        }
+        m_scratchXorInstances.clear();
+        m_scratchXorInstances.reserve(m_objectHandoff.size() + whitelistForms.size());
+        for (const auto& obj : m_objectHandoff) {
+            m_scratchXorInstances.push_back(obj.instance);
+        }
+        m_scratchWhitelistAll.clear();
+        m_scratchWhitelistVisible.clear();
+        if (!whitelistForms.empty()) {
+            constexpr std::uint32_t kGridBits = kCellMaskWords * 32u;
+            m_scratchWhitelistAll.reserve(whitelistForms.size());
+            for (const std::uint32_t formId : whitelistForms) {
+                if (!formId) continue;
+                auto it = std::lower_bound(m_formInstances.begin(), m_formInstances.end(),
+                                           FormInstance{formId, 0, 0, 0});
+                for (; it != m_formInstances.end() && it->form == formId; ++it) {
+                    if (it->instance >= m_instanceCount) continue;
+                    m_scratchWhitelistAll.push_back(it->instance);
+                    // Enforce final visibility (cellVis ^ xorBit) == 1 for every whitelisted instance:
+                    // excluded cells need XOR=1; already-visible cells need XOR=0 (overriding any ObjectHandoff hide).
+                    const bool cellExcluded = it->cell < kGridBits &&
+                        ((m_cellBits[it->cell >> 5u] & (1u << (it->cell & 31u))) == 0u);
+                    if (cellExcluded) {
+                        m_scratchXorInstances.push_back(it->instance);
+                    } else {
+                        m_scratchWhitelistVisible.push_back(it->instance);
+                    }
+                }
+            }
+            std::sort(m_scratchWhitelistAll.begin(), m_scratchWhitelistAll.end());
+            m_scratchWhitelistAll.erase(std::unique(m_scratchWhitelistAll.begin(), m_scratchWhitelistAll.end()),
+                                        m_scratchWhitelistAll.end());
+            if (!m_scratchWhitelistVisible.empty()) {
+                std::sort(m_scratchWhitelistVisible.begin(), m_scratchWhitelistVisible.end());
+                m_scratchWhitelistVisible.erase(
+                    std::unique(m_scratchWhitelistVisible.begin(), m_scratchWhitelistVisible.end()),
+                    m_scratchWhitelistVisible.end());
+                std::erase_if(m_scratchXorInstances, [&](std::uint32_t idx) {
+                    return std::binary_search(m_scratchWhitelistVisible.begin(), m_scratchWhitelistVisible.end(), idx);
+                });
+            }
+        }
+        std::sort(m_scratchXorInstances.begin(), m_scratchXorInstances.end());
+        m_scratchXorInstances.erase(
+            std::unique(m_scratchXorInstances.begin(), m_scratchXorInstances.end()),
+            m_scratchXorInstances.end());
+
+        const std::size_t xorBase = m_instanceMaskOffset + m_instanceMaskWords;
+        if (m_scratchXorInstances != m_activeXorInstances) {
+            for (const std::uint32_t idx : m_activeXorInstances) {
+                m_cellBits[xorBase + (idx >> 5u)] &= ~(1u << (idx & 31u));
+            }
+            for (const std::uint32_t idx : m_scratchXorInstances) {
+                m_cellBits[xorBase + (idx >> 5u)] |= (1u << (idx & 31u));
+            }
+            m_activeXorInstances.swap(m_scratchXorInstances);
+            m_cellMaskDirty = true;
+        }
+
+        // Plane 2: dissolve crossfade mask (never dither-dissolve an instance whose native draw is suppressed).
+        const std::size_t dissolveBase = m_instanceMaskOffset + 2u * m_instanceMaskWords;
+        m_scratchDissolve.clear();
+        if (!dissolve.empty()) {
+            m_scratchDissolve.reserve(dissolve.size());
+            for (const auto& obj : dissolve) {
+                if (!m_scratchWhitelistAll.empty() &&
+                    std::binary_search(m_scratchWhitelistAll.begin(), m_scratchWhitelistAll.end(), obj.instance)) {
+                    continue;
+                }
+                if (std::binary_search(m_objectPlacements.begin(), m_objectPlacements.end(), obj)) {
+                    m_scratchDissolve.push_back(obj);
+                }
+            }
+        }
+        if (m_scratchDissolve != m_objectDissolve) {
+            for (const auto& obj : m_objectDissolve)
+                m_cellBits[dissolveBase + (obj.instance >> 5u)] &= ~(1u << (obj.instance & 31u));
+            m_objectDissolve.swap(m_scratchDissolve);
+            for (const auto& obj : m_objectDissolve)
+                m_cellBits[dissolveBase + (obj.instance >> 5u)] |= 1u << (obj.instance & 31u);
+            m_cellMaskDirty = true;
+        }
     }
 
     void D3D11NaniteRenderer::SetHiddenInstances(std::span<const std::uint32_t> instanceIndices)
@@ -3342,17 +3600,25 @@ namespace snan::viewer
     }
 
     namespace {
-        UINT QuerySrvMinDim(ID3D11ShaderResourceView* srv, UINT fallback = 128u) noexcept
+        UINT QuerySrvMinDim(ID3D11ShaderResourceView* srv) noexcept
         {
-            if (!srv) return fallback;
+            if (!srv) return 0u;
             ComPtr<ID3D11Resource> res;
             srv->GetResource(res.ReleaseAndGetAddressOf());
             ComPtr<ID3D11Texture2D> tex;
-            if (!res || FAILED(res.As(&tex)) || !tex) return fallback;
+            if (!res || FAILED(res.As(&tex)) || !tex) return 0u;
             D3D11_TEXTURE2D_DESC td{};
             tex->GetDesc(&td);
-            const UINT dim = std::min(td.Width, td.Height);
-            return dim > 0u ? dim : fallback;
+            return std::min(td.Width, td.Height);
+        }
+
+        // The stream cache shares one resolution floor across both banks.
+        UINT AtlasFallbackDim(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow) noexcept
+        {
+            const UINT first = QuerySrvMinDim(primary);
+            const UINT second = QuerySrvMinDim(overflow);
+            if (!first) return second ? second : 128u;
+            return second ? std::min(first, second) : first;
         }
     }
 
@@ -3360,7 +3626,7 @@ namespace snan::viewer
     {
         m_normalAtlasSrv = primary;
         m_normalOverflowSrv = overflow;
-        m_normalAtlasDim = QuerySrvMinDim(primary, 128u);
+        m_normalAtlasDim = AtlasFallbackDim(primary, overflow);
         if (m_materialStream) m_materialStream->SetFallbackDims(m_diffuseAtlasDim, m_normalAtlasDim);
     }
 
@@ -3370,7 +3636,7 @@ namespace snan::viewer
             m_distantSun.valid = false;
         m_diffuseAtlasSrv = atlasSrv;
         m_overflowAtlasSrv = overflowSrv;
-        m_diffuseAtlasDim = QuerySrvMinDim(atlasSrv, 128u);
+        m_diffuseAtlasDim = AtlasFallbackDim(atlasSrv, overflowSrv);
         if (m_materialStream) m_materialStream->SetFallbackDims(m_diffuseAtlasDim, m_normalAtlasDim);
     }
 
@@ -5898,8 +6164,13 @@ namespace snan::viewer
         }
         const bool handoff = !reflection && !worldMap && !prewarm && !p.fullGeometry && p.debugMode == DebugMode::Lit &&
                              p.cellVisibleBitmask.size() == kCellMaskWords;
-        UpdateObjectHandoff(handoff ? p.objectHandoff : std::span<const ObjectPlacement>{},
-                            handoff && m_bsDissolve ? p.objectDissolve : std::span<const ObjectPlacement>{});
+        // Reflection shaders ignore the XOR handoff plane; skip updating it during reflection passes so
+        // water reflections do not thrash and re-upload the cell mask twice per frame.
+        if (!reflection) {
+            UpdateObjectHandoff(handoff ? p.objectHandoff : std::span<const ObjectPlacement>{},
+                                handoff && m_bsDissolve ? p.objectDissolve : std::span<const ObjectPlacement>{},
+                                handoff ? p.activeCellWhitelistForms : std::span<const std::uint32_t>{});
+        }
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(p.animationTimeSeconds);
         if (!reflection) {
@@ -5964,7 +6235,7 @@ namespace snan::viewer
         }
         if (!reflection && !worldMap && p.debugMode == DebugMode::Lit && !p.fullGeometry) {
             f.geometryOptions |= (p.wideDetail ? 1u : 0u) | (m_stream.predicting ? 2u : 0u) |
-                                (m_objectHandoff.empty() ? 0u : 4u) | (m_objectDissolve.empty() ? 0u : 128u);
+                                (m_activeXorInstances.empty() ? 0u : 4u) | (m_objectDissolve.empty() ? 0u : 128u);
             f.dissolveWeight = p.dissolveWeight;
         }
 
@@ -5989,7 +6260,7 @@ namespace snan::viewer
         f.windowGlow = { p.windowGlowColor.x, p.windowGlowColor.y, p.windowGlowColor.z, p.nativeShadowRange };
         f.treeWind = p.treeWind;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
-        f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_objectHandoff.empty() && m_objectDissolve.empty() ? 0u :
+        f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_activeXorInstances.empty() && m_objectDissolve.empty() ? 0u :
                                    static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(p.windowGlowColor, p.emittancePalette);
 

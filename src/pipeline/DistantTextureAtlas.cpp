@@ -2476,6 +2476,8 @@ AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgb
     const auto count = uint32_t(source_.paths.size());
     const auto stride = sliceBytes(source_.sliceSize, source_.format);
     const bool normals = source_.kind == AtlasKind::Normal;
+    const bool selective = !keepFull.empty();
+    uint32_t primaryCount = 1; // Fallback slice 0 always stays in bank 0.
     std::vector<uint8_t> eligible(count);
     if (!rgbOnly.empty()) dropped_.resize(count);
     for (uint32_t i = 0; i < count; ++i)
@@ -2483,14 +2485,21 @@ AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgb
         bool nonOpaque = false;
         const bool colorOnly = normals || (!rgbOnly.empty() && i && rgbOnly[i]);
         eligible[i] = compressed && canDropAlpha(std::span(source_.pixels).subspan(i * stride, stride), colorOnly, nonOpaque);
+        if (selective && i && (keepFull[i] || !eligible[i])) ++primaryCount;
         if (!dropped_.empty()) dropped_[i] = eligible[i] && nonOpaque;
     }
 
     // D3D11 requires one size per array. Auto groups by material usage, even
     // when a leaf texture happens to be opaque. Otherwise optimize for BC1.
     // Keep fallback 0 in bank 0. Any bank with overflow cutouts stays full.
-    const bool selective = !keepFull.empty();
-    const auto second = [&](uint32_t i) { return i && (selective ? !keepFull[i] : eligible[i]); };
+    // Unreferenced diffuse slices can still carry alpha. Keep them out of
+    // the BC1 bank when possible, prioritizing full-size cutouts if bank 0 fills.
+    const bool requireBC1 = compressed && !normals && primaryCount <= kAtlasBankSize;
+    const auto second = [&](uint32_t i) {
+        if (!i) return false;
+        if (!selective) return eligible[i] != 0;
+        return !keepFull[i] && (!requireBC1 || eligible[i]);
+    };
     uint32_t candidates = 0;
     for (uint32_t i = 1; i < count; ++i) candidates += second(i);
     const bool split = candidates && count - candidates <= kAtlasBankSize &&
