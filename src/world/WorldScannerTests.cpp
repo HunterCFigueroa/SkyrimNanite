@@ -1221,6 +1221,23 @@ TEST_CASE("Season rules follow the game's switches, order and worldspace list", 
     CHECK(winter.stats.seasonSwapped == 1);
     CHECK(winter.stats.seasonHidden == 1);
     CHECK(winter.loadOrderHash != plain.loadOrderHash);
+    // A real mount before PostLoad and DataLoaded must still apply the user's winter rules.
+    fs::create_directories(tmp.path / "SKSE/Plugins");
+    fs::create_directories(tmp.path / "Seasons");
+    fs::copy_file(tmp.path / "A_WIN.ini", tmp.path / "Seasons/A_WIN.ini");
+    std::ofstream(tmp.path / "SKSE/Plugins/po3_SeasonsOfSkyrim.dll") << "test";
+    std::ofstream(tmp.path / "plugins.txt") << "*Patch.esp\n";
+    Mo2Options options;
+    options.gameData = options.pluginLists = tmp.path;
+    options.season = "win";
+    VirtualFileSystem first;
+    const auto mounted = MountMo2Profile(first, options);
+    CHECK(mounted.season.settings.empty());
+    CHECK(mounted.seasonWarning.contains("MainFormSwap_WIN.ini"));
+    CHECK(scan(&mounted.season).instances == winter.instances);
+    std::ofstream(tmp.path / "Seasons/MainFormSwap_WIN.ini") << "[Trees]\n";
+    VirtualFileSystem second;
+    CHECK(MountMo2Profile(second, options).seasonWarning.empty());
     season.settings = tmp.path / "elsewhere.ini";
     CHECK(scan(&season).instances == plain.instances);
 }

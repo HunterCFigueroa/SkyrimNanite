@@ -2649,7 +2649,7 @@ struct Scanner : LoadOrder {
             return text;
         };
         const auto hash = [&](std::string_view s) { result.loadOrderHash = XXH64(s.data(), s.size(), result.loadOrderHash); };
-        const auto settings = read(seasonFiles->settings);
+        const auto settings = seasonFiles->settings.empty() ? std::string{} : read(seasonFiles->settings);
         season = SeasonSwaps(seasonFiles->season, settings);
         hash(seasonFiles->season);
         hash(settings);

@@ -54,6 +54,8 @@ struct Options {
     bool distantFx{true};
     float snowStrength{1.f}, canopyFadeDistance{};
     bool shadowOverlap{}, staticLights{}, surfaceMasks{}, compactWorkBuffers{}, doubleTriangleCapacity{};
+    bool softwareRaster{}, forceSm5{}, swMasked{}, gpuBvh{}, compactPool{}, unifiedVis{}, streamedMaterials{}, dumpPng{};
+    UINT matPoolMB{256}, matBudgetMB{4};
     bool warp{};
     bool terrain{}, nativeDetail{}, wideDetail{}, predictiveStreaming{}, distantSunShadows{}, groundShadows{}, landSurface{};
     bool collectGrassStats{true};
@@ -78,7 +80,7 @@ struct Options {
 
 Options Parse(int argc, wchar_t** argv) {
     Options o;
-    bool warmupSet{}, framesSet{}, streamLimit{};
+    bool warmupSet{}, framesSet{}, streamLimit{}, matLimitSet{};
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
         auto value = [&]() {
@@ -171,6 +173,24 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a == L"--surface-masks") o.surfaceMasks = true;
         else if (a == L"--compact-work-buffers") o.compactWorkBuffers = true;
         else if (a == L"--double-triangle-capacity") o.doubleTriangleCapacity = o.compactWorkBuffers = true;
+        else if (a == L"--software-raster") o.softwareRaster = true;
+        else if (a == L"--force-sm5") o.forceSm5 = true;
+        else if (a == L"--sw-masked") o.softwareRaster = o.swMasked = true;
+        else if (a == L"--gpu-bvh") o.gpuBvh = true;
+        else if (a == L"--compact-pool") o.compactPool = true;
+        else if (a == L"--unified-vis") o.unifiedVis = true;
+        else if (a == L"--streamed-materials") o.streamedMaterials = true;
+        else if (a == L"--dump-png") o.dumpPng = true;
+        else if (a == L"--mat-pool-mb" || a == L"--mat-budget-mb") {
+            matLimitSet = true;
+            const auto arg = value();
+            std::size_t end{};
+            const auto n = std::stoul(arg, &end);
+            const UINT maxVal = a == L"--mat-pool-mb" ? 8192u : 512u;
+            if (!n || n > maxVal || end != arg.size() || std::to_wstring(n) != arg)
+                throw std::runtime_error("Invalid material streaming limit");
+            (a == L"--mat-pool-mb" ? o.matPoolMB : o.matBudgetMB) = n;
+        }
         else if (a == L"--land-surface") o.landSurface = true;
         else if (a == L"--no-grass") o.grass = false;
         else if (a == L"--no-fx") o.distantFx = false;
@@ -265,10 +285,20 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a.starts_with(L"-")) throw std::runtime_error("Unknown argument " + fs::path(a).string());
         else o.views.emplace_back(a);
     }
+    const bool needSources = o.photo || o.streamedMaterials;
     if ((!o.sources.directory.empty() || !o.sources.profile.empty() || o.sourceMiB != 1536 || o.sourceAllMips) &&
-        (o.sources.directory.empty() || o.sources.profile.empty() || !o.photo || o.views.size() != 1 ||
-         o.output.empty() || (fs::exists(o.output) && (!fs::is_directory(o.output) || !fs::is_empty(o.output)))))
-        throw std::runtime_error("Use --photo --source-mo2 DIR --source-profile NAME with one view and a fresh --out");
+        (o.sources.directory.empty() || o.sources.profile.empty() || !needSources ||
+         (o.photo && (o.views.size() != 1 || o.output.empty() ||
+                      (fs::exists(o.output) && (!fs::is_directory(o.output) || !fs::is_empty(o.output)))))))
+        throw std::runtime_error("Use --source-mo2 DIR --source-profile NAME with --streamed-materials or with --photo (one view and fresh --out)");
+    if (o.streamedMaterials && (o.sources.directory.empty() || o.sources.profile.empty()))
+        throw std::runtime_error("--streamed-materials requires --source-mo2 DIR --source-profile NAME");
+    if (o.streamedMaterials && (o.photo || o.still != Options::Still::Off))
+        throw std::runtime_error("--streamed-materials cannot be combined with --photo or --still");
+    if (o.forceSm5 && !o.softwareRaster)
+        throw std::runtime_error("--force-sm5 requires --software-raster or --sw-masked");
+    if (matLimitSet && !o.streamedMaterials)
+        throw std::runtime_error("--mat-pool-mb and --mat-budget-mb require --streamed-materials");
     if (o.activeForm) {
         if (o.views.size() != 1 || !o.scene || o.motionFrames || o.turnFrames || o.preColor || o.preNormal ||
             o.ignoreParents || o.spotParents || o.legacyParentFlags || o.questBit || !o.hideForms.empty() ||
@@ -343,6 +373,8 @@ Options Parse(int argc, wchar_t** argv) {
                                  "[--hide-form XXXXXXXX] [--active-cell-static-nanite XXXXXXXX] [--probe-post-z] [--lod-water-height Z] "
                                  "[--warp] [--double-triangle-capacity] [--opaque-detail 0|1|2] [--error-px N] [--no-cone] [--still adaptive|finest | --photo] "
                                  "[--source-mo2 DIR --source-profile NAME [--source-mib N] [--source-all-mips]] "
+                                 "[--software-raster] [--force-sm5] [--sw-masked] [--gpu-bvh] [--compact-pool] [--unified-vis] "
+                                 "[--streamed-materials [--mat-pool-mb N] [--mat-budget-mb N]] [--dump-png] "
                                  "[--finer-needles] [--spot-parents] <view.snview> ...");
     return o;
 }
@@ -808,6 +840,12 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     p.finerNeedles = opt.finerNeedles;
     p.errorThresholdPx = opt.errorThresholdPx;
     p.enableBackfaceCone = opt.backfaceCone;
+    p.softwareRaster = opt.softwareRaster;
+    p.forceSm5Raster = opt.forceSm5;
+    p.softwareRasterMasked = opt.swMasked;
+    p.unifiedVisBuffer = opt.unifiedVis;
+    p.streamedMaterials = opt.streamedMaterials;
+    p.gpuBvhCull = opt.gpuBvh;
     std::printf("GEOMETRY full=%u thresholdPx=%.3f cone=%u\n", opt.photo, p.errorThresholdPx,
                 p.enableBackfaceCone && !opt.photo);
     if (opt.photo) {
@@ -884,7 +922,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
         }
     };
     PhotoSources textures;
-    if (!opt.sources.directory.empty()) {
+    if (opt.photo && !opt.sources.directory.empty()) {
         const auto shaders = StandaloneShaders(SNAN_SHADER_DIR);
         PhotoSurvey survey;
         survey.Prepare(dev, shaders);
@@ -967,6 +1005,15 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
         observe(i);
         (void)r.ReadbackLastFrameStats();
         if (!opt.full) r.FlushDiskStreamingForTests();
+    }
+    if (opt.streamedMaterials && !opt.streamStress) {
+        r.FlushMaterialStreamingSync(16u);
+        for (UINT i = 0; i < 4u; ++i) {
+            prepare();
+            Require(r.RenderIntoExternalTargets(p), "Material warm settle failed");
+            (void)r.ReadbackLastFrameStats();
+            r.FlushMaterialStreamingSync(8u);
+        }
     }
     using Clock = std::chrono::steady_clock;
     const auto elapsed = [](Clock::time_point start) {
@@ -1182,6 +1229,43 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
                 stream.totalEvicted - before.totalEvicted, stream.pendingRequests, queuePeak,
                 stream.diskReadsTotal - before.diskReadsTotal, stream.diskReadErrors,
                 stream.feedbackDropped - before.feedbackDropped, stallPeak, uploadPeak, st.OverflowFlags());
+    std::printf("PARITY file=%s sw=%d swMasked=%d nvapi=%d unified=%d streamMat=%d bvh=%d compactPool=%d\n",
+                file.filename().string().c_str(), opt.softwareRaster, r.UsingMaskedSoftwareRaster(),
+                r.UsingNvapiRaster(), r.UsingUnifiedVisBuffer(), r.UsingStreamedMaterials(),
+                r.RanGpuBvhLastFrame(), r.UsingCompactStreamingPool());
+    if (r.RanGpuBvhLastFrame()) {
+        const auto bs = r.ReadbackBvhCullStats();
+        std::printf("BVH file=%s roots=%u nodes=%u prunedErr=%u prunedFrust=%u leaves=%u cands=%u\n",
+                    file.filename().string().c_str(), bs.rootsEmitted, bs.nodesVisited, bs.nodesPrunedError,
+                    bs.nodesPrunedFrustum, bs.leavesVisited, bs.candidatesEmitted);
+    }
+    if (r.UsingUnifiedVisBuffer()) {
+        const auto us = r.ReadbackUnifiedVisStats();
+        std::printf("UNIFIED_VIS file=%s tiles=%u/%u bins=[%u,%u,%u,%u] opaquePx=%u swPx=%u hwPx=%u\n",
+                    file.filename().string().c_str(), us.nonEmptyTiles, us.totalTiles,
+                    us.binTiles[0], us.binTiles[1], us.binTiles[2], us.binTiles[3],
+                    us.opaquePixels, us.swPixels, us.hwPixels);
+    }
+    if (opt.streamedMaterials) {
+        const auto ms = r.MaterialStreamingStats();
+        std::printf("STREAM_MAT file=%s active=%d resident=%u(d=%u,n=%u) banks=%u bankMiB=%.2f/%.2f readMiB=%.2f "
+                    "pending=%u errors=%llu streamed=%llu demoted=%llu evicted=%llu denied=%u\n",
+                    file.filename().string().c_str(), r.UsingStreamedMaterials(), ms.residentKeys,
+                    ms.residentDiffuseKeys, ms.residentNormalKeys, ms.activeBanks,
+                    ms.bankAllocatedBytes / 1048576., ms.poolBudgetBytes / 1048576.,
+                    ms.readBytesTotal / 1048576., ms.pendingReads,
+                    static_cast<unsigned long long>(ms.readErrorsTotal),
+                    static_cast<unsigned long long>(ms.streamedInTotal),
+                    static_cast<unsigned long long>(ms.demotedMip0Total),
+                    static_cast<unsigned long long>(ms.evictedTotal), ms.deniedKeys);
+    }
+    if (stream.compactPool) {
+        const double ratio = stream.compactExactBytes ? double(stream.compactSlottedBytes) / double(stream.compactExactBytes) : 0.0;
+        std::printf("COMPACT_POOL file=%s vPages=%u/%u tPages=%u/%u exactMiB=%.3f slottedMiB=%.3f ratio=%.3f\n",
+                    file.filename().string().c_str(), stream.compactVertexPagesUsed, stream.compactVertexPagesTotal,
+                    stream.compactTrianglePagesUsed, stream.compactTrianglePagesTotal,
+                    stream.compactExactBytes / 1048576., stream.compactSlottedBytes / 1048576., ratio);
+    }
     if (opt.predictiveStreaming || opt.turnFrames)
         std::printf("PREFETCH file=%s enabled=%d totalPrefetched=%llu totalPrefetchHits=%llu prefetchDiscards=%llu "
                     "peakPrefetched=%u peakRequests=%u prefetchedThisFrame=%u prefetchRequests=%u\n",
@@ -1257,7 +1341,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
         normals.Dump(dev, ctx, fs::path(prefix) += ".normal", 4);
         if (opt.groundShadows) sunMask.Dump(dev, ctx, fs::path(prefix) += ".sunmask", 4);
         depth.Dump(dev, ctx, fs::path(prefix) += (f.depthFormat == DXGI_FORMAT_D32_FLOAT ? ".d32" : ".d24"), 4);
-        if (opt.photo) WriteStillPreview(prefix, p.rtWidth, p.rtHeight);
+        if (opt.photo || opt.dumpPng) WriteStillPreview(prefix, p.rtWidth, p.rtHeight);
         if (opt.probePostZ)
             post.Dump(dev, ctx, fs::path(prefix) += (reverseFloat ? ".post.d32" : ".post.d24"), 4);
         // CS uses the synchronized depth directly. The legacy D24 RGB
@@ -1322,10 +1406,33 @@ int wmain(int argc, wchar_t** argv) try {
             cfg.indexedObjects = !opt.unindexed;
             cfg.rebuildFinalHiZ = opt.rebuildHiZ;
             cfg.reuseGrass = opt.reuse;
+            cfg.gpuBvhCull = opt.gpuBvh;
+            cfg.compactStreamingPool = opt.compactPool;
+            cfg.unifiedVisBuffer = opt.unifiedVis;
+            cfg.streamedMaterials = opt.streamedMaterials;
+            cfg.materialStreamPoolMB = opt.matPoolMB;
+            cfg.materialStreamBudgetMBPerFrame = opt.matBudgetMB;
             std::string err;
             Require(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err), err);
             std::printf("Indexed objects=%s\n", r.IndexedObjects() ? "yes" : "no");
             batches = LoadCache(r, opt, f, catalog);
+            if (opt.streamedMaterials) {
+                auto vfs = std::make_shared<world::VirtualFileSystem>();
+                (void)world::MountMo2Profile(*vfs, opt.sources);
+                auto catalogPtr = std::make_shared<const PhotoCatalog>(catalog);
+                r.SetMaterialStreamCatalog(
+                    catalogPtr,
+                    [vfs = std::move(vfs)](const std::string& path, std::span<std::uint8_t> headBuf,
+                                           const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<const std::uint8_t>, std::uint64_t)>& choose,
+                                           std::vector<std::uint8_t>& outBytes, std::uint64_t& outTransferred) -> bool {
+                        return vfs->ReadSelected(path, headBuf,
+                            [&choose](std::span<const std::uint8_t> h, std::uint64_t sz) {
+                                const auto [off, len] = choose(h, sz);
+                                return world::VirtualFileSystem::FileRange{ off, len };
+                            },
+                            outBytes, outTransferred);
+                    });
+            }
         }
         Require(f.world == world, "Cannot mix worldspaces");
         Run(r, ctx.Get(), opt, file, f, batches, catalog);

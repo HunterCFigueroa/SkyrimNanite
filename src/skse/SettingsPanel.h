@@ -40,6 +40,7 @@ class SettingsPanel {
         std::string flatWorldMapReason; // Non-empty when a Flat/Paper World Map mod was detected
         const autocook::Candidates* unbuiltWorlds{}; // Discovered outdoor worlds not yet cooked
         LiveWorldCooker::Status liveCook;
+        std::string_view seasonNotice;
     };
     // Once, before other mods read input. False if the game has no input devices yet.
     static bool ListenToInput();

@@ -26,6 +26,17 @@
 #ifndef NANITE_MATERIAL
 #define NANITE_MATERIAL 0
 #endif
+#ifdef NANITE_UNIFIED_VIS
+#ifndef VIS_ENABLE_SNOW
+#define VIS_ENABLE_SNOW 1
+#endif
+#ifndef VIS_ENABLE_EMIT
+#define VIS_ENABLE_EMIT 1
+#endif
+#ifndef VIS_ENABLE_COMPLEX
+#define VIS_ENABLE_COMPLEX 1
+#endif
+#endif
 
 #ifdef NANITE_RESOLVE
 StructuredBuffer<uint2>          SwSurvivors : register(t0);
@@ -63,6 +74,10 @@ Texture2DArray<float> SurfaceMask0 : register(t5);
 Texture2DArray<float> SurfaceMask1 : register(t6);
 StructuredBuffer<uint> LampGrid : register(t8);
 SamplerState LeafAnisotropic : register(s2);
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+SamplerState AlphaLinearWrap : register(s1);
+SamplerState AlphaSingleSided : register(s3);
+#endif
 
 cbuffer NaniteDrawCB : register(b2)
 {
@@ -84,7 +99,7 @@ struct VSOut
     float4 position : SV_Position;
     float3 worldPos : TEXCOORD0;
     float4 normal   : TEXCOORD1; // w holds the opaque projection mask
-#if NANITE_ALPHA_TEST
+#if NANITE_ALPHA_TEST || (defined(NANITE_RESOLVE) && defined(SW_MASKED))
     float4 albedo   : TEXCOORD2;
 #else
     float3 albedo   : TEXCOORD2;
@@ -104,6 +119,9 @@ struct VSOut
 #if !NANITE_ALPHA_TEST
     nointerpolation float4 ownEmit : TEXCOORD9; // rgb = self-emissive color * scale, w = optional glow atlas slice
     nointerpolation uint surfaceGloss : TEXCOORD10;
+#endif
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    nointerpolation uint alphaMaskFlags : TEXCOORD11; // bit 0: alpha test, bit 1: double sided
 #endif
 #if !NANITE_LIT_MAIN
     float  clipDist : SV_ClipDistance0;
@@ -198,6 +216,35 @@ VSOut VSMain(uint vertexId : SV_VertexID)
     const bool isTreeLeaf = isTree && leafCard;
     o.normal.w = 1.0f;
     o.albedo = material.baseColor * vertexColor;
+#elif defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    const uint matFlags = MaterialFlags(material);
+    const bool isAlphaTest = (matFlags & MATERIAL_FLAG_ALPHA_TEST) != 0u;
+    const bool isDoubleSided = (matFlags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u;
+    const uint leafFlags = MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED | MATERIAL_FLAG_FOLIAGE;
+    const bool leafCard = isAlphaTest && (matFlags & (leafFlags | MATERIAL_FLAG_ALPHA_BLEND)) == leafFlags;
+    const bool isTreeLeaf = isTree && leafCard;
+    o.alphaMaskFlags = (isAlphaTest ? 1u : 0u) | (isDoubleSided ? 2u : 0u);
+    if (isAlphaTest)
+    {
+        o.normal.w = 1.0f;
+        o.albedo = material.baseColor * vertexColor;
+        o.ownEmit = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        o.normal.w = (matFlags & MATERIAL_FLAG_PROJECTION_ALPHA) ? vertexColor.a : 1.0f;
+        if ((matFlags & MATERIAL_FLAG_OWN_EMIT) != 0u)
+        {
+            o.albedo = float4(vertexColor.rgb, 1.0f);
+            const float ownScale = float(material.specGlossHalf >> 8u) * (8.0f / 255.0f);
+            o.ownEmit = float4(material.baseColor.rgb * ownScale, float(material.specGlossHalf & 0xFFu));
+        }
+        else
+        {
+            o.albedo = float4(material.baseColor.rgb * vertexColor.rgb, 1.0f);
+            o.ownEmit = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
 #else
     const bool isTreeLeaf = false;
     o.normal.w = (MaterialFlags(material) & MATERIAL_FLAG_PROJECTION_ALPHA) ? vertexColor.a : 1.0f;
@@ -221,6 +268,7 @@ VSOut VSMain(uint vertexId : SV_VertexID)
     const uint packed = v.aux >> 16u;
     const float density = float((packed >> 12u) & 15u) * (1.0f / 15.0f);
     o.canopy = float3(1.0f, 1.0f, OwnerWeight(Bounds[instanceIndex], instanceIndex));
+#if !defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_COMPLEX
     [branch]
     if (isTree && density > 0.0f)
     {
@@ -246,6 +294,7 @@ VSOut VSMain(uint vertexId : SV_VertexID)
             o.canopy.xy = target;
         }
     }
+#endif
 #if !NANITE_LIT_MAIN
     o.bary = float3(corner == 0, corner == 1, corner == 2);
     o.ids = uint4(instanceIndex, clusterIndex, localTri, ClusterLodLevel(c) | (DrawBucket << 8));
@@ -259,6 +308,32 @@ VSOut VSMain(uint vertexId : SV_VertexID)
         o.mat.z = 0u;
     if (isTreeLeaf)
         o.mat.z |= 0x10000u;
+#elif defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (isAlphaTest)
+    {
+        uint normSlice = material.bucketAndNormal >> 16;
+        if (leafCard && (!isTree || NativeDetail == 0.f))
+            normSlice = 0u;
+        if (isTreeLeaf)
+            normSlice |= 0x10000u;
+        o.mat = uint4(MaterialDiffuseSlice(material), asuint(material.alphaThreshold), normSlice, 0u);
+        o.surfaceGloss = 0u;
+    }
+    else
+    {
+        uint opaqueSlice = MaterialDiffuseSlice(material);
+        if ((matFlags & MATERIAL_FLAG_EXTERNAL_GLOW) != 0u)
+            opaqueSlice |= (material.specGlossHalf << 16u);
+        const uint emittanceIdx = (inst.flags >> INSTANCE_FLAG_EMITTANCE_SHIFT) & 0xFFu;
+        o.mat = uint4(opaqueSlice, asuint(inst.normal0.w),
+                      (material.bucketAndNormal >> 16) | (emittanceIdx << 24u), asuint(inst.normal1.w));
+        o.surfaceGloss = (matFlags & (MATERIAL_FLAG_EXTERNAL_GLOW | MATERIAL_FLAG_OWN_EMIT))
+            ? 0u : ((GeometryOptions & 16u) && !(matFlags & MATERIAL_FLAG_ALPHA_BLEND)
+                    ? asuint(material.alphaThreshold) : material.specGlossHalf);
+        if (!MaterialDiffuseSlice(material) && (matFlags & MATERIAL_MISSING_DIFFUSE) &&
+            (matFlags & MATERIAL_FLAG_FOLIAGE))
+            o.position = 0.f;
+    }
 #else
     uint opaqueSlice = MaterialDiffuseSlice(material);
     if ((MaterialFlags(material) & MATERIAL_FLAG_EXTERNAL_GLOW) != 0u)
@@ -325,7 +400,7 @@ float3 ApplyFog(float3 color, float3 worldPos)
     return lerp(color, FogColor, saturate(fog));
 }
 
-#if !NANITE_ALPHA_TEST
+#if !NANITE_ALPHA_TEST && (!defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_COMPLEX)
 float SurfaceHighlight(VSOut input, float3 n, float bareSurface, float2 dx, float2 dy)
 {
     const uint normalSlice = input.mat.z & 0xffffu;
@@ -438,8 +513,10 @@ float3 ShadeLit(float3 albedo, float3 n, float3 worldPos, float canopySun, float
         color += litAlbedo * SunColor * (leafSpec + sssTint * sss)
                + SunColor * lerp(float3(1.0f, 1.0f, 1.0f), litAlbedo, 0.20f) * glint;
     }
+#if !defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_COMPLEX
     [branch] if (GeometryOptions & 8u)
         color += litAlbedo * StaticIrradiance(worldPos, n);
+#endif
     color += emission;
     return ApplyFog(color, worldPos);
 }
@@ -514,6 +591,29 @@ float4 ReadSource(uint code, float2 uv, float2 dx, float2 dy, SamplerState state
 #undef EIGHT
 #undef PAGE
 }
+#elif defined(NANITE_STREAMED_MATERIALS) && !defined(PHOTO_GATHER) && !defined(PHOTO_SOURCE) && !NANITE_ALPHA_TEST
+// Pure D3D11.0 SM5.0 demand-streamed material page cache. Slot 0 retains the resident .satl fallback.
+Buffer<uint> StreamedMatKeys : register(t24);
+Texture2DArray<float4> StreamedMatBanks[32] : register(t25);
+RWBuffer<uint> StreamedMatDemand : register(u7);
+float4 ReadStreamedMat(uint code, float2 uv, float2 dx, float2 dy, SamplerState state)
+{
+    const float3 tc = float3(uv, code & 2047u);
+#define SM_PAGE(n) case n: return StreamedMatBanks[n].SampleGrad(state, tc, dx, dy);
+#define SM_EIGHT(n) SM_PAGE(n) SM_PAGE(n+1) SM_PAGE(n+2) SM_PAGE(n+3) SM_PAGE(n+4) SM_PAGE(n+5) SM_PAGE(n+6) SM_PAGE(n+7)
+    [forcecase] switch ((code >> 16u) - 1u)
+    {
+        SM_EIGHT(0) SM_EIGHT(8) SM_EIGHT(16) SM_EIGHT(24)
+        default: return 0;
+    }
+#undef SM_EIGHT
+#undef SM_PAGE
+}
+void RequestStreamedMat(uint key, uint stripe, float footprint, float scale)
+{
+    const uint pixels = (uint)ceil(min(4096.0f, scale / max(footprint, 1e-8f)));
+    InterlockedMax(StreamedMatDemand[stripe * 8192u + key], pixels);
+}
 #endif
 
 // Read XY and reconstruct positive Z. This also handles BC5 sources baked into the BC3 normal atlas.
@@ -524,6 +624,10 @@ float3 SurfaceNormal(VSOut input, float3 n, bool treeLeaf, float detail, float2 
     if (slice != 0u && slice < NormalBanks * 2048u && (!treeLeaf || detail > 0.f))
     {
         float2 xy;
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+        const bool isAlphaTest = (input.alphaMaskFlags & 1u) != 0u;
+        const bool isDoubleSided = (input.alphaMaskFlags & 2u) != 0u;
+#endif
 #if defined(PHOTO_SOURCE)
         const uint source = SourceKeys[4096u + slice];
         [branch] if (source)
@@ -532,16 +636,60 @@ float3 SurfaceNormal(VSOut input, float3 n, bool treeLeaf, float detail, float2 
             if (source & 0x8000u) xy = xy * 0.5f + 0.5f; // BC5_SNORM
         }
         else
+#elif defined(NANITE_STREAMED_MATERIALS) && !defined(PHOTO_GATHER) && !NANITE_ALPHA_TEST
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+        const uint streamed = isAlphaTest ? 0u : StreamedMatKeys[4096u + slice];
+#else
+        const uint streamed = StreamedMatKeys[4096u + slice];
 #endif
+        [branch] if (streamed)
+        {
+            xy = ReadStreamedMat(streamed, input.uv, dx, dy, LinearWrap).rg;
+            if (streamed & 0x8000u) xy = xy * 0.5f + 0.5f; // BC5_SNORM
+        }
+        else
+#endif
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+        {
+            [branch]
+            if (!isAlphaTest)
+            {
+                if (slice < 2048u)
+                    xy = NormalAtlas.SampleGrad(LinearWrap, float3(input.uv, float(slice)), dx, dy).rg;
+                else
+                    xy = NormalOverflow.SampleGrad(LinearWrap, float3(input.uv, float(slice - 2048u)), dx, dy).rg;
+            }
+            else if (isDoubleSided)
+            {
+                if (slice < 2048u)
+                    xy = NormalAtlas.SampleGrad(AlphaLinearWrap, float3(input.uv, float(slice)), dx, dy).rg;
+                else
+                    xy = NormalOverflow.SampleGrad(AlphaLinearWrap, float3(input.uv, float(slice - 2048u)), dx, dy).rg;
+            }
+            else
+            {
+                if (slice < 2048u)
+                    xy = NormalAtlas.SampleGrad(AlphaSingleSided, float3(input.uv, float(slice)), dx, dy).rg;
+                else
+                    xy = NormalOverflow.SampleGrad(AlphaSingleSided, float3(input.uv, float(slice - 2048u)), dx, dy).rg;
+            }
+        }
+#else
         [branch]
         if (slice < 2048u)
             xy = NormalAtlas.SampleGrad(LinearWrap, float3(input.uv, slice), dx, dy).rg;
         else
             xy = NormalOverflow.SampleGrad(LinearWrap, float3(input.uv, slice - 2048u), dx, dy).rg;
+#endif
         // Keep the authored crown direction dominant. Full leaf normals
         // increased subpixel variation on minified pine branches.
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+        const float strength = treeLeaf ? 0.5f * detail :
+            (NANITE_MATERIAL || ((input.alphaMaskFlags & 1u) == 0u && (MaterialOptions & 2u)) ? 1.0f : 0.75f);
+#else
         const float strength = treeLeaf ? 0.5f * detail :
             (NANITE_MATERIAL || (!NANITE_ALPHA_TEST && (MaterialOptions & 2u)) ? 1.0f : 0.75f);
+#endif
         xy = (xy * 2.0f - 1.0f) * strength;
         const float3 axis = input.tangent.xyz - n * dot(n, input.tangent.xyz);
         const float3 t = axis * rsqrt(max(dot(axis, axis), 1e-8f));
@@ -560,6 +708,11 @@ float4 ReadSurface(uint slice, float2 uv, float2 dx, float2 dy, SamplerState sta
     [branch] if (source)
         texel = ReadSource(source, uv, dx, dy, state);
     else
+#elif defined(NANITE_STREAMED_MATERIALS) && !defined(PHOTO_GATHER) && !NANITE_ALPHA_TEST
+    const uint streamed = StreamedMatKeys[min(slice, 4095u)];
+    [branch] if (streamed)
+        texel = ReadStreamedMat(streamed, uv, dx, dy, state);
+    else
 #endif
     [branch] if (slice >= 2048u)
         texel = OverflowAtlas.SampleGrad(state, float3(uv, slice - 2048u), dx, dy);
@@ -567,6 +720,17 @@ float4 ReadSurface(uint slice, float2 uv, float2 dx, float2 dy, SamplerState sta
         texel = DiffuseAtlas.SampleGrad(state, float3(uv, slice), dx, dy);
     return texel;
 }
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+float4 ReadSurfaceAtlas(uint slice, float2 uv, float2 dx, float2 dy, SamplerState state)
+{
+    float4 texel;
+    [branch] if (slice >= 2048u)
+        texel = OverflowAtlas.SampleGrad(state, float3(uv, float(slice - 2048u)), dx, dy);
+    else
+        texel = DiffuseAtlas.SampleGrad(state, float3(uv, float(slice)), dx, dy);
+    return texel;
+}
+#endif
 
 #if NANITE_INSPECT
 // Both rasterizers identify a triangle by instance, cluster and local primitive.
@@ -583,15 +747,26 @@ float3 GeometryColor(uint mode, uint3 ids, float3 n, bool software)
 }
 #endif
 
-#ifdef NANITE_RESOLVE
+#ifdef NANITE_UNIFIED_VIS
+PSOut ShadeVisible(VSOut input, bool frontFace, VSOut neighborX, VSOut neighborY, float2 stepXY, uint3 visibleIds, bool isSoftware)
+#elif defined(NANITE_RESOLVE)
 PSOut ShadeVisible(VSOut input, bool frontFace, VSOut neighborX, VSOut neighborY, float2 stepXY, uint3 visibleIds)
 #else
+#if defined(NANITE_STREAMED_MATERIALS) && !NANITE_ALPHA_TEST && !defined(PHOTO_GATHER) && !defined(PHOTO_SOURCE)
+[earlydepthstencil]
+#endif
 PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 #endif
 {
     float3 n = normalize(input.normal.xyz);
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    const bool isAlphaTest = (input.alphaMaskFlags & 1u) != 0u;
+    const bool isDoubleSided = (input.alphaMaskFlags & 2u) != 0u;
+    const bool treeLeaf = isAlphaTest && (input.mat.z & 0x10000u) != 0u;
+#else
     // On a two-sided leaf, both faces use the same authored canopy normal.
     const bool treeLeaf = NANITE_ALPHA_TEST && (input.mat.z & 0x10000u) != 0;
+#endif
     if (!frontFace && !treeLeaf)
     {
         n = -n;
@@ -621,7 +796,56 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         if (normalKey && normalKey < NormalBanks * 2048u)
             RequestSource(normalKey + 4096u, stripe, grad, scale);
     }
+#elif defined(NANITE_STREAMED_MATERIALS) && !defined(PHOTO_SOURCE) && !NANITE_ALPHA_TEST
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    [branch] if (!isAlphaTest)
 #endif
+    {
+        const float smMajor = max(length(dx), length(dy));
+        const float smMinor = min(length(dx), length(dy));
+        const float smFootprint = max(smMinor, smMajor * 0.25f);
+        const uint smStripe = (uint(input.position.x) + uint(input.position.y) * 7u) & 15u;
+        const float smScale = (MaterialOptions & 2u) ? 1.5f : 1.25f;
+        if (slice && slice < 4096u) RequestStreamedMat(slice, smStripe, smFootprint, smScale);
+        const uint smNormKey = input.mat.z & 0xffffu;
+        if (smNormKey && smNormKey < NormalBanks * 2048u)
+            RequestStreamedMat(smNormKey + 4096u, smStripe, smFootprint, smScale);
+    }
+#endif
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    float4 texel;
+    [branch] if (!isAlphaTest)
+        texel = ReadSurface(slice, input.uv, dx, dy, LinearWrap);
+    else if (isDoubleSided)
+        texel = ReadSurfaceAtlas(slice, input.uv, dx * footprint, dy * footprint, AlphaLinearWrap);
+    else
+        texel = ReadSurfaceAtlas(slice, input.uv, dx * footprint, dy * footprint, AlphaSingleSided);
+    [branch] if (isAlphaTest && leafDetail > 0.f && slice)
+    {
+        const float roundness = 2.f * abs(dx.x * dy.y - dx.y * dy.x) / max(dot(dx, dx) + dot(dy, dy), 1e-20f);
+        const float weight = leafDetail * (1.f - smoothstep(0.8f, 1.f, roundness));
+        [branch] if (weight > 0.f)
+        {
+            const float leafFootprint = (MaterialOptions & 8u) != 0u ? (2.f / 3.f) : 1.f;
+            const float4 leaf = ReadSurfaceAtlas(slice, input.uv, dx * leafFootprint, dy * leafFootprint, LeafAnisotropic);
+            texel = lerp(texel, leaf, weight);
+        }
+    }
+    const bool missing = !slice && (input.mat.z & DRAW_MISSING_DIFFUSE);
+    float4 tex;
+    float4 albedo;
+    if (isAlphaTest)
+    {
+        tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
+        albedo = input.albedo * tex;
+    }
+    else
+    {
+        tex = slice > 0 ? texel : (missing ? float4(0.18f, 0.17f, 0.15f, 1.f) : 1.f);
+        albedo = float4(input.albedo.rgb * tex.rgb, 1.0f);
+    }
+    float3 authored = tex.rgb;
+#else
     float4 texel = ReadSurface(slice, input.uv, dx * footprint, dy * footprint, LinearWrap);
 #if NANITE_ALPHA_TEST
     [branch] if (leafDetail > 0.f && slice)
@@ -650,6 +874,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     float4 albedo = float4(input.albedo * tex.rgb, 1.0f);
 #endif
     float3 authored = tex.rgb;
+#endif
 #if NANITE_ALPHA_TEST
     // Shared screen-space rank is independent of draw, phase, front face
     // and animation time. Only overlapping DAG cuts pay the dither cost.
@@ -673,6 +898,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     float highlight = 0.f;
 #if !NANITE_ALPHA_TEST
     float bareSurface = 1.f;
+#if !defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_SNOW
     // A winning STAT projection applies per placement. Derivatives precede the texture branch
     // so neighboring bare, snowy and second-bank surfaces can share a pixel quad.
     // The game's snow layer binds the rock's own normal map: ledges fill, cracks stay bare.
@@ -683,7 +909,11 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     const float2 projDy = ddy(input.worldPos.xy);
 #endif
     [branch]
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (!isAlphaTest && (MaterialOptions & 1u) != 0u && asfloat(input.mat.w) != 0.0f)
+#else
     if ((MaterialOptions & 1u) != 0u && asfloat(input.mat.w) != 0.0f)
+#endif
     {
 #ifdef NANITE_RESOLVE
         // Never mix unrelated surfaces from adjacent visibility pixels.
@@ -733,19 +963,29 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         albedo.rgb = lerp(albedo.rgb, snow * input.albedo.rgb, coverage);
         authored = lerp(authored, snow, coverage);
     }
-#if !NANITE_MATERIAL
+#endif
+#if !NANITE_MATERIAL && (!defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_COMPLEX)
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (!isAlphaTest)
+        highlight = SurfaceHighlight(input, n, bareSurface, dx, dy);
+#else
     highlight = SurfaceHighlight(input, n, bareSurface, dx, dy);
+#endif
 #endif
 #endif
 
     float3 windowEmission = float3(0.0f, 0.0f, 0.0f);
-#if !NANITE_ALPHA_TEST
+#if !NANITE_ALPHA_TEST && (!defined(NANITE_UNIFIED_VIS) || VIS_ENABLE_EMIT)
     const float2 glowDx = dx;
     const float2 glowDy = dy;
     const uint glowPacked = input.mat.x >> 16u;
     const float3 emitRgb = EmittanceColors[input.mat.z >> 24u].rgb;
     [branch]
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (!isAlphaTest && glowPacked != 0u && any(emitRgb > 0.0f))
+#else
     if (glowPacked != 0u && any(emitRgb > 0.0f))
+#endif
     {
         const uint glowSlice = glowPacked & 0xFFu;
         const float emissive = float(glowPacked >> 8u) * (4.0f / 255.0f);
@@ -756,7 +996,11 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         windowEmission = emitRgb * min(glowLin * emissive, 2.2f);
     }
     [branch]
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (!isAlphaTest && any(input.ownEmit.rgb > 0.0f))
+#else
     if (any(input.ownEmit.rgb > 0.0f))
+#endif
     {
         const uint ownSlice = uint(input.ownEmit.w + 0.5f);
         float3 ownMask = tex.rgb;
@@ -770,7 +1014,9 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 #endif
 
 #if NANITE_INSPECT
-#ifdef NANITE_RESOLVE
+#ifdef NANITE_UNIFIED_VIS
+    const float3 inspection = GeometryColor(InspectionMode, visibleIds, n, isSoftware);
+#elif defined(NANITE_RESOLVE)
     const float3 inspection = GeometryColor(InspectionMode, visibleIds, n, true);
 #else
     float3 inspection = GeometryColor(InspectionMode, input.ids.xyz, n, false);
@@ -789,7 +1035,11 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 #if NANITE_MATERIAL
     float2 spec = 0.0f;
 #if !NANITE_ALPHA_TEST
+#if defined(NANITE_RESOLVE) && defined(SW_MASKED)
+    if (!isAlphaTest && input.surfaceGloss != 0u)
+#else
     if (input.surfaceGloss != 0u)
+#endif
         spec = UnpackHalf2(input.surfaceGloss);
     spec.x *= bareSurface;
 #endif

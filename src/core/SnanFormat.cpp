@@ -1,5 +1,6 @@
 #include "core/SnanFormat.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -8,6 +9,26 @@
 
 namespace snan
 {
+    bool SnanMaterialRecord::PbrWithoutGlow(bool pbrShader) const
+    {
+        if (!maskOrGlowPath.empty()) return false;
+        if (pbrShader) return true;
+        // NIF texture paths may be relative to Data or to its textures directory.
+        auto path = diffusePath;
+        for (char& c : path)
+            c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return path.starts_with("textures\\pbr\\") || path.starts_with("pbr\\");
+    }
+
+    void SnanMaterialRecord::RepairLegacyPbrEmission()
+    {
+        // Older cooks stored the emissive tint in place of the neutral diffuse multiplier.
+        if ((flags & kMaterialFlagOwnEmit) && PbrWithoutGlow()) {
+            flags &= ~kMaterialFlagOwnEmit;
+            baseColor[0] = baseColor[1] = baseColor[2] = 1.f;
+        }
+    }
+
     namespace
     {
         struct DiskMaterialEntry

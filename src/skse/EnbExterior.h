@@ -20,8 +20,9 @@ struct ExteriorLighting {
 
     // Optional neutral image pass. Missing or unsupported values must leave
     // the four ordinary lighting controls usable.
-    float fogAmount{}, colorCurve{}, filterAmount{};
+    float fogAmount = -1.f, colorCurve = -1.f, filterAmount = -1.f;
     std::array<float, 3> filter{};
+    bool enableIBL = true;
 
     // The saved direct filter is independent of the deferred fog controls.
     float desaturation = -1.f;
@@ -41,17 +42,32 @@ struct ExteriorLighting {
 
     bool HasImageFog() const noexcept {
         const auto unit = [](float x) { return x >= 0.f && x <= 1.f; };
-        return fogAmount >= 0.05f && fogAmount <= 4.f && colorCurve >= 0.05f && colorCurve <= 4.f &&
+        return fogAmount >= 0.f && fogAmount <= 20.f && colorCurve >= 0.05f && colorCurve <= 16.f &&
                unit(filterAmount) && unit(filter[0]) && unit(filter[1]) && unit(filter[2]);
     }
 
     // Make a separate upload copy from raw BSFogProperty after Apply(f) has
     // adjusted the frame lighting. Leave raw unchanged on every failure.
+    // FogAmountMultiplier scales the distance. It is folded into the near and
+    // far distances here, so the composite's opaque-fog test (clamp 1, beyond
+    // far) agrees with the distance at which ENB's own fog becomes opaque.
+    // Foggy weathers often clamp at 1. They used to fall back to the raw,
+    // ungraded fog, which left a seam against ENB's near scene.
     template<class Fog>
     bool PrepareImageFog(const SkyrimFrameSnapshot& f, Fog& raw) const noexcept {
         const float power = raw.curve.x * fogPower;
-        if (!Valid() || !HasImageFog() || !(raw.curve.y > 0.f && raw.curve.y < 1.f) ||
-            !(power >= 0.05f && power <= 8.f) || raw.sunViewAmount.w != 0.f)
+        if (!Valid() || !HasImageFog() || !(raw.curve.y > 0.f && raw.curve.y <= 1.f) ||
+            !(power >= 0.01f && power <= 32.f) || raw.sunViewAmount.w != 0.f)
+            return false;
+        // FogAmountMultiplier == 0 disables ENB distance fog cleanly without dividing by zero.
+        if (!(std::isfinite(raw.nearColorDistance.w) && std::isfinite(raw.farColorDistance.w) &&
+              raw.nearColorDistance.w >= 0.f && raw.farColorDistance.w > raw.nearColorDistance.w))
+            return false;
+        const bool fogOff = fogAmount <= 1e-4f;
+        const float nearDistance = fogOff ? 1.0e9f : raw.nearColorDistance.w / fogAmount;
+        const float farDistance = fogOff ? 2.0e9f : raw.farColorDistance.w / fogAmount;
+        if (!(std::isfinite(nearDistance) && std::isfinite(farDistance) && nearDistance >= 0.f &&
+              farDistance > nearDistance))
             return false;
         const auto& v = f.viewMat;
         const auto& vp = f.viewProjMat;
@@ -71,7 +87,7 @@ struct ExteriorLighting {
         if (direction > 0.f) s.z = -s.z;
 
         const auto& a = f.directionalAmbientTransform;
-        const auto light = [](float x) { return x >= 0.f && x <= 64.f; };
+        const auto light = [](float x) { return x >= 0.f && x <= 256.f; };
         if (!light(f.sunColor.x) || !light(f.sunColor.y) || !light(f.sunColor.z) ||
             !light(a[0].w) || !light(a[1].w) || !light(a[2].w) ||
             a[0].w + a[1].w + a[2].w <= 0.f || !std::isfinite(f.directionalAmbientScale))
@@ -80,9 +96,11 @@ struct ExteriorLighting {
             if (!std::isfinite(row.x) || !std::isfinite(row.y) || !std::isfinite(row.z))
                 return false;
 
+        // ENB applies FogColorCurve to the filtered base fog before multiplying by
+        // FogColorFilter RGB and FogColorMultiplier (verified against live HDR traces).
         const auto grade = [&](float x, float tint) {
-            const float c = tint * (x + (1.f - x) * filterAmount);
-            return fogColor * std::pow(std::max(0.f, c), colorCurve);
+            const float c = x + (1.f - x) * filterAmount;
+            return fogColor * tint * std::pow(std::max(0.f, c), colorCurve);
         };
         const auto apply = [&](XMFLOAT4& p) {
             if (!light(p.x) || !light(p.y) || !light(p.z)) return false;
@@ -92,18 +110,22 @@ struct ExteriorLighting {
         auto result = raw;
         if (!apply(result.nearColorDistance) || !apply(result.farColorDistance))
             return false;
+        result.nearColorDistance.w = nearDistance;
+        result.farColorDistance.w = farDistance;
         result.curve.x = power;
-        result.sunViewAmount = {s.x, s.y, s.z, fogAmount};
-        result.sunColor = {f.sunColor.x, f.sunColor.y, f.sunColor.z, 0.f};
+        // w > 0 enables the ENB repair path. The distance scale is already in near and far.
+        result.sunViewAmount = {s.x, s.y, s.z, 1.f};
+        // sunColor.w == 0 applies the ENB IBL sky fill; nonzero suppresses it when IBL is off.
+        result.sunColor = {f.sunColor.x, f.sunColor.y, f.sunColor.z, enableIBL ? 0.f : 1.f};
         result.ambientBase = {a[0].w, a[1].w, a[2].w, 0.f};
         raw = result;
         return true;
     }
 
     bool Valid() const noexcept {
-        auto range = [](float x, float lo) { return x >= lo && x <= 8.0f; };
-        return range(ambient, 0) && range(direct, 0) && range(fogColor, 0) &&
-               range(fogPower, 0.05f);
+        auto range = [](float x, float lo, float hi) { return x >= lo && x <= hi; };
+        return range(ambient, 0.f, 16.f) && range(direct, 0.f, 32.f) &&
+               range(fogColor, 0.f, 16.f) && range(fogPower, 0.01f, 16.f);
     }
 
     void Apply(SkyrimFrameSnapshot& f) const noexcept {
@@ -188,18 +210,19 @@ struct ExteriorPreset {
         auto blend = [&](float ExteriorLighting::* field) {
             float x = 0;
             for (std::size_t i = 0; i < s.size(); ++i)
-                x += weights[i] * (s[i].*field);
+                if (weights[i] > 0.f) x += weights[i] * (s[i].*field);
             return x / sum;
         };
         ExteriorLighting light{
-            blend(&ExteriorLighting::ambient), blend(&ExteriorLighting::direct),
-            blend(&ExteriorLighting::fogColor),
-            blend(&ExteriorLighting::fogPower)};
+            std::clamp(blend(&ExteriorLighting::ambient), 0.f, 16.f),
+            std::clamp(blend(&ExteriorLighting::direct), 0.f, 32.f),
+            std::clamp(blend(&ExteriorLighting::fogColor), 0.f, 16.f),
+            std::clamp(blend(&ExteriorLighting::fogPower), 0.01f, 16.f)};
         auto blendColor = [&](std::array<float, 3> ExteriorLighting::* field) {
             std::array<float, 3> value{};
             for (std::size_t j = 0; j < value.size(); ++j) {
                 for (std::size_t i = 0; i < s.size(); ++i)
-                    value[j] += weights[i] * (s[i].*field)[j];
+                    if (weights[i] > 0.f) value[j] += weights[i] * (s[i].*field)[j];
                 value[j] = std::clamp(value[j] / sum, 0.f, 1.f);
             }
             return value;
@@ -208,11 +231,20 @@ struct ExteriorPreset {
             light.desaturation = std::clamp(blend(&ExteriorLighting::desaturation), 0.f, 1.f);
             light.directFilter = blendColor(&ExteriorLighting::directFilter);
         }
-        if (std::ranges::all_of(s, &ExteriorLighting::HasImageFog)) {
-            light.fogAmount = blend(&ExteriorLighting::fogAmount);
-            light.colorCurve = blend(&ExteriorLighting::colorCurve);
+        bool activeImageFog = true;
+        bool activeIBL = true;
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            if (weights[i] > 0.f) {
+                activeImageFog = activeImageFog && s[i].HasImageFog();
+                activeIBL = activeIBL && s[i].enableIBL;
+            }
+        }
+        if (activeImageFog) {
+            light.fogAmount = std::clamp(blend(&ExteriorLighting::fogAmount), 0.f, 20.f);
+            light.colorCurve = std::clamp(blend(&ExteriorLighting::colorCurve), 0.05f, 16.f);
             light.filterAmount = std::clamp(blend(&ExteriorLighting::filterAmount), 0.f, 1.f);
             light.filter = blendColor(&ExteriorLighting::filter);
+            light.enableIBL = activeIBL;
         }
         if (std::ranges::all_of(s, &ExteriorLighting::HasWindowLight))
             light.windowLightIntensity = std::clamp(blend(&ExteriorLighting::windowLightIntensity), 0.f, 16.f);
@@ -229,17 +261,20 @@ struct ExteriorPreset {
                 std::clamp(a[2] + (b[2] - a[2]) * w, 0.f, 1.f)};
         };
         ExteriorLighting out{
-            mix(from.ambient, to.ambient), mix(from.direct, to.direct),
-            mix(from.fogColor, to.fogColor), mix(from.fogPower, to.fogPower)};
+            std::clamp(mix(from.ambient, to.ambient), 0.f, 16.f),
+            std::clamp(mix(from.direct, to.direct), 0.f, 32.f),
+            std::clamp(mix(from.fogColor, to.fogColor), 0.f, 16.f),
+            std::clamp(mix(from.fogPower, to.fogPower), 0.01f, 16.f)};
         if (from.HasDirectColor() && to.HasDirectColor()) {
             out.desaturation = std::clamp(mix(from.desaturation, to.desaturation), 0.f, 1.f);
             out.directFilter = mixRgb(from.directFilter, to.directFilter);
         }
         if (from.HasImageFog() && to.HasImageFog()) {
-            out.fogAmount = mix(from.fogAmount, to.fogAmount);
-            out.colorCurve = mix(from.colorCurve, to.colorCurve);
+            out.fogAmount = std::clamp(mix(from.fogAmount, to.fogAmount), 0.f, 20.f);
+            out.colorCurve = std::clamp(mix(from.colorCurve, to.colorCurve), 0.05f, 16.f);
             out.filterAmount = std::clamp(mix(from.filterAmount, to.filterAmount), 0.f, 1.f);
             out.filter = mixRgb(from.filter, to.filter);
+            out.enableIBL = from.enableIBL && to.enableIBL;
         }
         if (from.HasWindowLight() && to.HasWindowLight())
             out.windowLightIntensity = std::clamp(mix(from.windowLightIntensity, to.windowLightIntensity), 0.f, 16.f);

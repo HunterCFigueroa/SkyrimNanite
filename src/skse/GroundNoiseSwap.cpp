@@ -74,8 +74,11 @@ void GroundNoiseSwap::Update(ID3D11Device* device, RE::NiNode* land, bool wanted
     if (Active()) {
         // Another mod may have loaded the texture again.
         if (noise_->rendererTexture && reinterpret_cast<ID3D11ShaderResourceView*>(noise_->rendererTexture->resourceView) == even_.Get()) return;
-        original_.Reset();
+        // Keep the game's first view alive. A texture streamer may still hold it without a reference of its own,
+        // and a view freed under it faults inside d3d11.dll. One small view is cheaper than that.
+        (void)original_.Detach();
         noise_.reset();
+        spdlog::info("[GroundNoise] the texture was replaced by another mod, kept its earlier view");
     }
     if (!land) return;
     RE::NiPointer<RE::NiSourceTexture> found(FindNoise(*land, 0));

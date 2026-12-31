@@ -693,8 +693,13 @@ void RequestVisibleRefinement(uint groupIndex, NaniteInstance inst)
 // keeps small but sparsely tessellated surfaces on hardware.
 bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
 {
+#ifdef SW_MASKED
+    if (MaterialFlags(material) & MATERIAL_FLAG_ALPHA_BLEND)
+        return false;
+#else
     if (MaterialFlags(material) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_ALPHA_BLEND | MATERIAL_FLAG_FOLIAGE))
         return false;
+#endif
     if (ClusterVertexCount(c) > 64u || ClusterTriangleCount(c) > 128u) return false;
 #if defined(NANITE_INDEX_COVERAGE) && !defined(NANITE_HYBRID)
     // The box is used only to select conservative indexed triangle filtering.
@@ -723,6 +728,56 @@ bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
     return inside && all(abs(ndc) + radius <= 4.0f) && all(span <= 20.0f) &&
            span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
 #else
+#ifdef SW_MASKED
+    const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
+        ? (1.6f * TreeWind.z) : 0.0f;
+    float2 lo = 1e30f, hi = -1e30f;
+    bool inside = true;
+    if (swayPad > 0.0f)
+    {
+        float3 wMin = 1e30f, wMax = -1e30f;
+        [unroll] for (uint i = 0; i < 8; ++i)
+        {
+            const float3 local = float3(i & 1 ? c.aabbMax.x : c.aabbMin.x, i & 2 ? c.aabbMax.y : c.aabbMin.y,
+                                        i & 4 ? c.aabbMax.z : c.aabbMin.z);
+            const float3 wp = TransformPoint(inst, local);
+            wMin = min(wMin, wp);
+            wMax = max(wMax, wp);
+        }
+        wMin -= swayPad;
+        wMax += swayPad;
+        [unroll] for (uint j = 0; j < 8; ++j)
+        {
+            const float3 wp = float3(j & 1 ? wMax.x : wMin.x, j & 2 ? wMax.y : wMin.y,
+                                     j & 4 ? wMax.z : wMin.z);
+            const float4 p = mul(float4(wp, 1.f), ViewProj);
+            // Allow for the optional native shadow overlap bias (<= 0.00201 near planes).
+            inside = inside && p.w > 1e-4f && p.z > 0.f && p.z < 0.997f * p.w;
+            const float2 xy = p.xy / max(p.w, 1e-4f);
+            lo = min(lo, xy);
+            hi = max(hi, xy);
+        }
+    }
+    else
+    {
+        [unroll] for (uint i = 0; i < 8; ++i)
+        {
+            const float3 local = float3(i & 1 ? c.aabbMax.x : c.aabbMin.x, i & 2 ? c.aabbMax.y : c.aabbMin.y,
+                                        i & 4 ? c.aabbMax.z : c.aabbMin.z);
+            const float4 p = mul(float4(TransformPoint(inst, local), 1.f), ViewProj);
+            // Allow for the optional native shadow overlap bias (<= 0.00201 near planes).
+            inside = inside && p.w > 1e-4f && p.z > 0.f && p.z < 0.997f * p.w;
+            const float2 xy = p.xy / max(p.w, 1e-4f);
+            lo = min(lo, xy);
+            hi = max(hi, xy);
+        }
+    }
+    const float2 span = (hi - lo) * float2(ScreenWidth, ScreenHeight) * .5f;
+    // Reject pathological off-axis inputs before converting to a
+    // signed subpixel grid. The ordinary hardware draw clips them.
+    return inside && all(abs(lo) <= 4.f) && all(abs(hi) <= 4.f) && all(span <= 20.0f) &&
+           span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
+#else
     float2 lo = 1e30f, hi = -1e30f;
     bool inside = true;
     [unroll] for (uint i = 0; i < 8; ++i)
@@ -741,6 +796,7 @@ bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
     // signed subpixel grid. The ordinary hardware draw clips them.
     return inside && all(abs(lo) <= 4.f) && all(abs(hi) <= 4.f) && all(span <= 20.0f) &&
            span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
+#endif
 #endif
 }
 #endif
@@ -866,6 +922,11 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
 
 #if defined(NANITE_HYBRID) || defined(NANITE_INDEX_COVERAGE)
     software = SmallOpaque(c, inst, material);
+#ifdef SW_MASKED
+    // Keep actively cross-fading foliage clusters on HW where IGN dither endpoints live.
+    if ((coverage & 0xFFFFu) != 0u)
+        software = false;
+#endif
 #endif
     bucket = min(material.bucketAndNormal & 0xFFFFu, NANITE_MAX_BUCKETS - 1);
     triCount = ClusterTriangleCount(c);

@@ -75,7 +75,7 @@ TEST_CASE("A GOG cache never borrows the Steam load order or preferences", "[syn
 
 TEST_CASE("The seasons to bake follow the plugin's own setting", "[synthetic][autocook]") {
     using V = std::vector<std::string>;
-    CHECK(SeasonsToBake("") == V{});
+    CHECK(SeasonsToBake("") == V{"win", "aut"});
     CHECK(SeasonsToBake("[Settings]\r\nSeason Type = 0\r\n") == V{});
     CHECK(SeasonsToBake("[Settings]\nSeason Type = 1\n") == V{"win"});
     CHECK(SeasonsToBake("[Settings]\nSeason Type = 3\n") == V{});
@@ -85,6 +85,65 @@ TEST_CASE("The seasons to bake follow the plugin's own setting", "[synthetic][au
     CHECK(SimpleSnow("[Display]\nbEnableImprovedSnow=0\n"));
     CHECK_FALSE(SimpleSnow("[Display]\nbEnableImprovedSnow=1\n"));
     CHECK_FALSE(SimpleSnow("[Other]\nbEnableImprovedSnow=0\n"));
+}
+
+TEST_CASE("Spring and summer need both a selected month and enabled swap rules", "[synthetic][autocook][seasons]") {
+    using V = std::vector<std::string>;
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto plugins = game.data / "SKSE/Plugins", rules = game.data / "Seasons";
+    const auto plan = [&] { return MakePlan(game, {}); };
+    CHECK(plan().seasons.empty());
+    write(plugins / "po3_SeasonsOfSkyrim.dll", "");
+    const auto first = plan();
+    CHECK(first.seasons == V{"win", "aut"});
+    const auto key = InputKey(game, first);
+    write(rules / "MainFormSwap_WIN.ini", "[Statics]\nRock|SnowRock");
+    CHECK(InputKey(game, plan()) != key);
+
+    const auto fixed = [&](int mode, std::string extra = "") {
+        write(plugins / "po3_SeasonsOfSkyrim.ini", std::format("[Settings]\nSeason Type={}\n{}", mode, extra));
+        return plan().seasons;
+    };
+    write(rules / "Empty_SUM.ini", "[Trees]\n; Pine|Birch\nPine|\n[Unknown]\nA|B");
+    write(rules / "Empty_SPR.ini", "[Trees]\n");
+    CHECK(fixed(2).empty());
+    CHECK(fixed(3).empty());
+    CHECK(fixed(5) == V{"win", "aut"});
+    write(rules / "Plants_SuM.ini", "[LandTextures]\nGrass|SummerGrass");
+    CHECK(fixed(3) == V{"sum"});
+    CHECK(fixed(2).empty());
+    CHECK(fixed(5) == V{"win", "sum", "aut"});
+    write(rules / "Plants_SPR.ini", "[Trees]\nPine|Birch");
+    CHECK(fixed(2) == V{"spr"});
+    CHECK(fixed(2, "[Spring]\nTrees=false").empty());
+    CHECK(fixed(2, "[Spring]\nWorldspaces=Other").empty());
+    CHECK(fixed(5) == V{"win", "spr", "sum", "aut"});
+    CHECK(fixed(5, "Mid Year=2\nSun's Height=2\nLast Seed=2 ; custom") == V{"win", "spr", "aut"});
+    CHECK(fixed(5, "First Seed=3\nRain's Hand=3\nSecond Seed=3") == V{"win", "sum", "aut"});
+    CHECK(fixed(0).empty());
+}
+
+TEST_CASE("Season notices distinguish missing bakes from missing terrain", "[synthetic][autocook][seasons]") {
+    Folder temp;
+    const auto data = temp.path / "Data", cache = temp.path / "cache";
+    CHECK(SeasonNotice(data, cache, "", false).empty());
+    CHECK(SeasonNotice(data, cache, "win", false).contains("unseasoned"));
+    CHECK(SeasonNotice(data, cache, "aut", false).contains("xLODGen"));
+    for (const auto season : {"spr", "sum"}) {
+        CHECK(SeasonNotice(data, cache, season, false).empty());
+        CHECK(SeasonNotice(data, cache, season, true).empty());
+        write(data / "Seasons" / (std::string("Plants_") + season + ".ini"), "[Trees]\nPine|Birch");
+        const auto notice = SeasonNotice(data, cache, season, false);
+        CHECK(notice.contains("no cached folder"));
+        CHECK_FALSE(notice.contains("xLODGen"));
+    }
+    write(cache / "win/season.txt", "Winter grass fallback.");
+    write(data / "Textures/Terrain/Tamriel/Tamriel.4.0.0.SUM.dds", "tile");
+    CHECK(SeasonNotice(data, cache, "win", true).contains("xLODGen"));
+    CHECK(SeasonNotice(data, cache, "sum", true).empty());
+    write(cache / "win/world.svt", "virtual");
+    CHECK(SeasonNotice(data, cache, "win", true) == "Winter grass fallback.");
 }
 
 TEST_CASE("The cache goes to the first drive with comfortable room", "[synthetic][autocook]") {
@@ -151,6 +210,22 @@ TEST_CASE("Settings come from the mod, then from the player", "[synthetic][autoc
     CHECK(s.detail == Detail::High);
     CHECK_FALSE(s.automatic);
     CHECK(s.location == "D:\\Cache");
+    CHECK(LogFolder(s) == UserFolder() / "Logs");
+
+    // Logs can follow the cache, or go to a folder of their own. A later empty value goes back.
+    write(temp.path / "own.ini", "[Cache]\nLogPath=cache\n");
+    s = Settings::Load(temp.path / "mod.ini", temp.path / "own.ini");
+    CHECK(LogFolder(s) == fs::path("D:\\Cache") / "Logs");
+    write(temp.path / "own.ini", "[Cache]\nLogPath=E:\\Logs\n");
+    s = Settings::Load(temp.path / "mod.ini", temp.path / "own.ini");
+    CHECK(LogFolder(s) == "E:\\Logs");
+    write(temp.path / "own.ini", "[Cache]\nLogPath=relative\\logs\n"); // Never next to the game by accident.
+    s = Settings::Load(temp.path / "mod.ini", temp.path / "own.ini");
+    CHECK(LogFolder(s) == UserFolder() / "Logs");
+    write(GlobalSettings(), "[Cache]\nLogPath=cache\n"); // No cache folder yet.
+    write(temp.path / "own.ini", "");
+    s = Settings::Load(temp.path / "mod.ini", temp.path / "own.ini");
+    CHECK(LogFolder(s) == UserFolder() / "Logs");
 }
 
 TEST_CASE("SkyrimNanite_Custom.ini sets the cache folder and worlds until the player picks others", "[synthetic][autocook]") {
@@ -646,6 +721,89 @@ TEST_CASE("Only this builder version remembers a failed build", "[synthetic][aut
     CHECK(retried.failed.empty());
 }
 
+TEST_CASE("A driver reset on an automatic High build makes the next build Balanced", "[synthetic][autocook][gpu-hang]") {
+    // Nexus: a 12 GB card froze with DXGI_ERROR_DEVICE_HUNG on High and Auto, and not on Balanced.
+    constexpr std::uint64_t k12 = 12 * kGiB, k8 = 8 * kGiB;
+    constexpr std::uint32_t hung = 0x887A0006u, reset = 0x887A0007u, removed = 0x887A0005u, internal = 0x887A0020u;
+    CHECK(IsDriverReset(hung));
+    CHECK(IsDriverReset(reset));
+    CHECK(IsDriverReset(internal));
+    CHECK_FALSE(IsDriverReset(removed)); // A driver update or an unplugged card.
+    CHECK_FALSE(IsDriverReset(0x80070057u));
+    CHECK(AutoDetail(k12, {}) == Detail::High);
+    CHECK(AutoDetail(k8, {}) == Detail::Balanced);
+    CHECK(AutoDetail(19ull << 29, {}) == Detail::High);
+    CHECK(AutoDetail((19ull << 29) - 1, {}) == Detail::Balanced);
+
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto plan = MakePlan(game, {});
+    const auto folder = temp.path / "cache";
+    const auto makeBuild = [&](const char* name, Detail detail) {
+        const auto world = folder / name / "0000003C";
+        write(world / "world.swld", "placements");
+        write(world / "world.sman", "geometry");
+        pipeline::ProfileSources sources;
+        sources.world = 60;
+        sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+        sources.full = {"skyrim.esm"};
+        pipeline::SaveProfileSources(world / "world.ssrc", sources);
+        Record record;
+        record.build = name;
+        record.key = InputKey(game, plan);
+        record.detail = detail;
+        SaveRecord(folder, record);
+    };
+    makeBuild("b1", Detail::High);
+    REQUIRE(Inspect(game, plan, folder).Current());
+    CHECK_FALSE(LoadGpuHang(folder));
+    const auto drawn = *LoadRecord(folder);
+
+    SECTION("A removed device is recorded and changes nothing") {
+        CHECK_FALSE(ReportDriverReset(folder, removed, drawn, Detail::Auto));
+        REQUIRE(LoadGpuHang(folder));
+        CHECK(LoadGpuHang(folder)->count == 1);
+        CHECK(AutoDetail(k12, LoadGpuHang(folder)) == Detail::High);
+        CHECK(Inspect(game, plan, folder).Current());
+    }
+    SECTION("A hand-picked High stays High") {
+        CHECK_FALSE(ReportDriverReset(folder, hung, drawn, Detail::High));
+        CHECK(Inspect(game, plan, folder).Current());
+    }
+    SECTION("Automatic rebuilds once, at Balanced, and stays there") {
+        CHECK(ReportDriverReset(folder, hung, drawn, Detail::Auto));
+        const auto hang = LoadGpuHang(folder);
+        REQUIRE(hang);
+        CHECK(hang->count == 1);
+        CHECK(hang->reason == hung);
+        CHECK(hang->detail == Detail::High);
+        CHECK(hang->build == "b1");
+        CHECK(AutoDetail(k12, hang) == Detail::Balanced);
+        const auto check = Inspect(game, plan, folder);
+        CHECK_FALSE(check.Current());
+        CHECK(check.reason.contains("0x887A0006"));
+        CHECK(check.reason.contains("Balanced"));
+
+        // The Balanced build is made and the request is consumed. A later removal must not undo the reset.
+        ClearRequests(folder);
+        makeBuild("b2", Detail::Balanced);
+        CHECK(Inspect(game, plan, folder).Current());
+        CHECK_FALSE(ReportDriverReset(folder, removed, *LoadRecord(folder), Detail::Auto));
+        CHECK_FALSE(ReportDriverReset(folder, reset, *LoadRecord(folder), Detail::Auto));
+        CHECK(Inspect(game, plan, folder).Current()); // Balanced resets never ask for another build.
+        CHECK(LoadGpuHang(folder)->count == 3);
+        CHECK(LoadGpuHang(folder)->detail == Detail::High);
+        CHECK(LoadGpuHang(folder)->build == "b1");
+        CHECK(AutoDetail(k12, LoadGpuHang(folder)) == Detail::Balanced);
+    }
+    SECTION("A pending rebuild reason is kept") {
+        RequestRebuild(folder, "Your mods changed");
+        CHECK(ReportDriverReset(folder, hung, drawn, Detail::Auto));
+        CHECK(RebuildReason(folder) == "Your mods changed");
+        CHECK(AutoDetail(k12, LoadGpuHang(folder)) == Detail::Balanced);
+    }
+}
+
 TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "[synthetic][autocook]") {
     Folder temp;
     const auto game = makeGame(temp.path);
@@ -890,6 +1048,41 @@ TEST_CASE("Discovery names absent plugins and affected dependents in build.log",
     const auto log = ReadText(r.log);
     CHECK(log.contains("[Warning] Missing active plugin: absent.esl"));
     CHECK(log.contains("[Warning] Skipped Mod.esp (missing master Absent.esl)"));
+    CHECK(log.contains("snan_cook_world.exe"));
+}
+
+TEST_CASE("Moving the cache keeps the driver reset record", "[synthetic][autocook]") {
+    Folder temp;
+    const auto old = temp.path / "old", next = temp.path / "next";
+    fs::create_directories(next);
+    write(old / "gpu-hang.ini", "driver reset");
+    SECTION("Successful transfer") {
+        REQUIRE(RetirePreviousCache(old, next));
+        CHECK(ReadText(next / "gpu-hang.ini") == "driver reset");
+        CHECK_FALSE(fs::exists(old));
+    }
+    SECTION("A blocked transfer leaves the old record intact") {
+        fs::create_directory(next / "gpu-hang.ini");
+        CHECK_FALSE(RetirePreviousCache(old, next));
+        CHECK(ReadText(old / "gpu-hang.ini") == "driver reset");
+    }
+}
+
+TEST_CASE("An unusable LogPath still reaches the cook tool", "[synthetic][autocook]") {
+    Folder temp;
+    BakeRequest r;
+    r.game = makeGame(temp.path);
+    r.plan.worlds = {"Tamriel"};
+    r.tools = temp.path / "no tools";
+    r.folder = r.previous = temp.path / "cache";
+    r.log = temp.path / "custom/build-background.log";
+    SECTION("Cannot create the directory") { write(r.log.parent_path(), "file"); }
+    SECTION("Cannot open the file") { fs::create_directories(r.log); }
+    const auto result = Bake(r, [](const BakeProgress&) {}, {});
+    CHECK(result.temporary);
+    const auto log = ReadText(UserFolder() / "Logs/build-background.log");
+    CHECK(log.contains("[Warning] Cannot write to LogPath"));
+    CHECK(log.contains("Failed:"));
     CHECK(log.contains("snan_cook_world.exe"));
 }
 

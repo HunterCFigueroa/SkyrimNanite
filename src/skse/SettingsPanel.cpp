@@ -25,6 +25,7 @@ std::chrono::steady_clock::time_point lastFrame{};
 ImVec2 pointer{-1, -1};
 float uiScale{};
 autocook::Detail chosenDetail{};
+bool highReset{}; // The driver reset while a High build was drawn
 bool chosenAllWorlds{};
 bool inheritedAllWorlds{};
 bool chosenInGameCook{true};
@@ -240,6 +241,13 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
          v.ready ? "On" : !v.stale.empty() ? "Waiting for a new build. You see the game's own distance." :
          "Shows as soon as you are outside in a world that was built.");
 
+    if (enabled && !v.seasonNotice.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextUnformatted(v.seasonNotice.data(), v.seasonNotice.data() + v.seasonNotice.size());
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+    }
     ImGui::SeparatorText("Picture");
     toggle("Distant grass", s.enableDistantGrass, "EnableDistantGrass", "Grass beyond the game's own. Turning it on may need a loading screen.");
     if (s.enableDistantGrass) {
@@ -390,6 +398,8 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
             chosenAllWorlds = cs.allWorlds;
             inheritedAllWorlds = autocook::Settings::Load(v.startup.ini, {}).allWorlds;
             chosenInGameCook = cs.inGameCook;
+            const auto hang = autocook::LoadGpuHang(v.startup.profile);
+            highReset = hang && hang->detail == autocook::Detail::High && autocook::IsDriverReset(hang->reason);
             readChoices = true;
         }
         int detail = int(chosenDetail);
@@ -400,6 +410,8 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         }
         Hint("High keeps full textures and all grass, for cards with 10 GB or more. Balanced needs less video memory.\n"
              "Automatic looks at your card. A change is built at the next launch.");
+        if (highReset && chosenDetail == autocook::Detail::Auto)
+            Note("The graphics driver reset while High detail was drawn, so Automatic builds Balanced. Choose High to try it again.");
         if (ImGui::Checkbox("Build all modded worldspaces", &chosenAllWorlds))
             r.changes.push_back({"Cache", "Worlds", chosenAllWorlds ? "all" : (inheritedAllWorlds ? "auto" : "")});
         Hint("Cook every eligible outdoor modded worldspace in your load order on the next launch (sets Worlds=all).\n"

@@ -90,6 +90,15 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         (unsigned(groundShadows) << 16) | (unsigned(softwareRaster) << 17) |
         (unsigned(shadowRangeHandoff) << 18);
     if (softwareRaster && forceSm5Raster) hash = (hash ^ 0x534D3500u) * 1099511628211ull;
+    if (softwareRaster && softwareRasterMasked) hash = (hash ^ 0x53574D00u) * 1099511628211ull;
+    if (unifiedVisBuffer) hash = (hash ^ 0x55564231u) * 1099511628211ull;
+    if (streamedMaterials) {
+        hash = (hash ^ 0x534D4154u) * 1099511628211ull;
+        hash = (hash ^ materialStreamPoolMB) * 1099511628211ull;
+        hash = (hash ^ materialStreamBudgetMBPerFrame) * 1099511628211ull;
+    }
+    if (gpuBvhCull) hash = (hash ^ 0x42564831u) * 1099511628211ull;
+    if (compactStreamingPool) hash = (hash ^ 0x43535031u) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (virtualTerrain) hash = (hash ^ 0x53565432u) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
@@ -143,9 +152,12 @@ std::optional<ExteriorPreset> ExteriorPreset::Load(const std::filesystem::path& 
 
     constexpr const char* suffixes[]{"Dawn", "Sunrise", "Day", "Sunset", "Dusk", "Night"};
     const bool directColor = !ini.GetBoolValue("ENVIRONMENT", "DirectLightingColorFilterHDRWeighting", true);
-    const bool imageFog = !ini.GetBoolValue("ENVIRONMENT", "FogColorFilterHDRWeighting", true) &&
-                          ini.GetBoolValue("EFFECT", "EnableImageBasedLighting", false) &&
-                          ini.GetBoolValue("EFFECT", "EnableSkylighting", false);
+    // ENB applies [ENVIRONMENT] distance fog grading regardless of IBL or Skylighting;
+    // only the pre-fog IBL sky fill depends on EnableImageBasedLighting. When
+    // FogColorFilterHDRWeighting=true, only FogColorFilterAmount==0 slots are calibrated
+    // (non-zero amounts fall back to preserving ENB's native ISSAOCompositeFog pass).
+    const bool fogFilterHdrWeight = ini.GetBoolValue("ENVIRONMENT", "FogColorFilterHDRWeighting", true);
+    const bool enableIBL = ini.GetBoolValue("EFFECT", "EnableImageBasedLighting", false);
     const bool globalWin = ini.GetBoolValue("WINDOWLIGHT", "IgnoreWeatherSystem", false);
 
     // Require exactly three finite, normalized comma-separated color components.
@@ -203,10 +215,14 @@ std::optional<ExteriorPreset> ExteriorPreset::Load(const std::filesystem::path& 
                 }
             }
             const auto filter = std::string("FogColorFilter") + suffixes[i];
-            if (imageFog && rgb(readStr(envIni, ini, "ENVIRONMENT", filter.c_str()), light.filter)) {
-                light.fogAmount = readEnv("FogAmountMultiplier");
-                light.colorCurve = readEnv("FogColorCurve");
-                light.filterAmount = readEnv("FogColorFilterAmount");
+            if (rgb(readStr(envIni, ini, "ENVIRONMENT", filter.c_str()), light.filter)) {
+                const float filterAmt = readEnv("FogColorFilterAmount");
+                if (!fogFilterHdrWeight || filterAmt == 0.f) {
+                    light.fogAmount = readEnv("FogAmountMultiplier");
+                    light.colorCurve = readEnv("FogColorCurve");
+                    light.filterAmount = filterAmt;
+                    light.enableIBL = enableIBL;
+                }
             }
         }
         if (readWinLight) {
@@ -448,7 +464,18 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.trackEnableParents = ini.GetBoolValue(section, "TrackEnableParents", c.trackEnableParents);
     c.preserveNativeDepthTies = ini.GetBoolValue(section, "PreserveNativeDepthTies", c.preserveNativeDepthTies);
     c.softwareRaster = ini.GetBoolValue(section, "SoftwareRaster", c.softwareRaster);
+    c.softwareRasterMasked = ini.GetBoolValue(section, "SoftwareRasterMasked", c.softwareRasterMasked);
     c.forceSm5Raster = ini.GetBoolValue(section, "ForceSM5Raster", c.forceSm5Raster);
+    c.unifiedVisBuffer = ini.GetBoolValue(section, "UnifiedVisBuffer", c.unifiedVisBuffer);
+    c.streamedMaterials = ini.GetBoolValue(section, "StreamedMaterials", c.streamedMaterials);
+    const auto matPoolMB = ini.GetLongValue(section, "MaterialStreamPoolMB", static_cast<long>(c.materialStreamPoolMB));
+    if (matPoolMB >= 1 && matPoolMB <= 8192)
+        c.materialStreamPoolMB = static_cast<std::uint32_t>(matPoolMB);
+    const auto matBudgetMB = ini.GetLongValue(section, "MaterialStreamBudgetMBPerFrame", static_cast<long>(c.materialStreamBudgetMBPerFrame));
+    if (matBudgetMB >= 1 && matBudgetMB <= 512)
+        c.materialStreamBudgetMBPerFrame = static_cast<std::uint32_t>(matBudgetMB);
+    c.gpuBvhCull = ini.GetBoolValue(section, "GpuBvhCull", c.gpuBvhCull);
+    c.compactStreamingPool = ini.GetBoolValue(section, "CompactStreamingPool", c.compactStreamingPool);
     c.enableHiZ = ini.GetBoolValue(section, "EnableHiZ", c.enableHiZ);
     c.sceneDepthHiZ = ini.GetBoolValue(section, "SceneDepthHiZ", c.sceneDepthHiZ);
     c.repairWaterHorizon = ini.GetBoolValue(section, "RepairWaterHorizon", c.repairWaterHorizon);

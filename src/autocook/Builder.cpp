@@ -25,6 +25,7 @@ using namespace snan::autocook;
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr wchar_t kTitle[] = L"SkyrimNanite";
+fs::path failureLog; // The log of this run, once the settings are read.
 
 struct Options {
     fs::path game, ini, lists, prefs, location, tools;
@@ -72,8 +73,9 @@ Options parse(int argc, wchar_t** argv) {
     return o;
 }
 
-// Full textures and every tuft of grass need the memory. Cards below 10 GB get the smaller set.
-Detail detailForThisCard() {
+// Full textures and every tuft of grass need the memory. Cards below 10 GB get the smaller set, and so does a
+// card whose driver reset while it drew an earlier High build.
+Detail detailForThisCard(const fs::path& profileFolder) {
     ComPtr<IDXGIFactory1> factory;
     SIZE_T most = 0;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -84,7 +86,7 @@ Detail detailForThisCard() {
                 most = std::max(most, d.DedicatedVideoMemory);
         }
     }
-    return most >= (19ull << 29) ? Detail::High : Detail::Balanced; // 9.5 GB, as cards report a little less.
+    return AutoDetail(most, LoadGpuHang(profileFolder));
 }
 
 struct Setup {
@@ -107,7 +109,7 @@ Setup prepare(const Options& o) {
     s.location = o.location.empty() ? ChooseLocation(settings, o.game, s.id) : o.location;
     if (s.location.empty()) throw std::runtime_error("No drive to keep the distance on. Set CachePath in SkyrimNanite_Custom.ini, next to SkyrimNanite.ini.");
     r.tools = o.tools;
-    r.log = UserFolder() / L"Logs" / (o.background ? L"build-background.log" : L"build.log");
+    r.log = LogFolder(settings) / (o.background ? L"build-background.log" : L"build.log");
     r.folder = s.location / FromUtf8(s.id);
     r.previous = r.folder;
     r.rebuiltFor = o.reason.empty() ? RebuildReason(r.folder) : o.reason;
@@ -121,7 +123,7 @@ Setup prepare(const Options& o) {
 
 BakeResult runBake(BakeRequest request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop) {
     // The key covers the setting as written. The card's answer only decides what is built.
-    const auto detail = request.plan.detail == Detail::Auto ? detailForThisCard() : request.plan.detail;
+    const auto detail = request.plan.detail == Detail::Auto ? detailForThisCard(request.previous) : request.plan.detail;
     // Validate again under the builder mutex, including loose assets and plugin timestamps.
     const auto previous = LoadRecord(request.previous);
     if (request.folder == request.previous && previous && previous->detail == detail &&
@@ -271,6 +273,21 @@ class Window {
         showPlace();
         return true;
     }
+    // Nothing may keep writing to the old folder, or fill its drive, while the player chooses a new one.
+    // The build stops first and starts again in the folder that was chosen, or in the same one.
+    void changeFolder() {
+        {
+            const std::lock_guard guard(lock_);
+            if (result_) return; // Finished. The timer is about to close the window.
+        }
+        EnableWindow(change_, FALSE);
+        set(step_, L"Paused while you choose a folder", shownStep_);
+        set(time_, L"", shownTime_);
+        stopWork();
+        pickFolder(); // A cancelled choice starts again in the same folder.
+        EnableWindow(change_, TRUE);
+        startWork();
+    }
     void leave(ExitCode code) {
         code_ = code;
         DestroyWindow(window_);
@@ -323,9 +340,8 @@ class Window {
                 EnableWindow(skip_, FALSE);
                 stopWork();
                 leave(Skipped);
-            } else if (LOWORD(w) == Change && pickFolder()) {
-                stopWork();
-                startWork();
+            } else if (LOWORD(w) == Change) {
+                changeFolder();
             }
             return 0;
         case WM_CLOSE: SendMessageW(window_, WM_COMMAND, Skip, 0); return 0;
@@ -420,6 +436,9 @@ int run(int argc, wchar_t** argv) {
     std::error_code ec;
     fs::create_directories(UserFolder() / L"Logs", ec);
     auto setup = prepare(options);
+    // LogPath can name another folder. A failure after this point is written there too.
+    fs::create_directories(setup.request.log.parent_path(), ec);
+    failureLog = setup.request.log;
     if (options.background) {
         SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         // Keep in-game background atlas baking completely off the active GPU / VRAM budget.
@@ -472,8 +491,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return BadArguments;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
-        std::ofstream(UserFolder() / L"Logs" / (background ? L"build-background.log" : L"build.log"), std::ios::app)
-            << "Failed: " << e.what() << '\n';
+        const auto log = !failureLog.empty() ? failureLog
+                                             : UserFolder() / L"Logs" / (background ? L"build-background.log" : L"build.log");
+        std::ofstream(log, std::ios::app) << "Failed: " << e.what() << '\n';
         return Failed;
     }
 }

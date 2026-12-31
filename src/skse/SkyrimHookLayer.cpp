@@ -315,7 +315,7 @@ struct PerfWindow {
                              cfg.grassMaxDistance, cfg.enableDistantNormals, cfg.enableDirectionalSnow,
                              cfg.syncMainCopies, cfg.enableHiZ, cfg.enableWaterReflections, cfg.trackEnableParents,
                              cfg.debugMode, cfg.nativeGrassLimit, camera);
-                if (terrain::Installed()) spdlog::default_logger()->flush();
+                if (auto logger = spdlog::default_logger()) logger->flush();
             }
         }
         if (hasLastFrame) {
@@ -394,9 +394,12 @@ struct EnbLighting {
     bool reported{};
     std::uint32_t lastLoggedWeather{};
 
-    void Configure(const Config& config) {
+    void Configure(const Config& config, bool preserveActive = false) {
+        const bool prevActive = preserveActive && frame.active;
         *this = {};
-        if (!config.enbLighting && !config.groundShadows) return;
+        frame.active = prevActive;
+        // Always probe ENB's UseEffect state when ENB is loaded so deferred fog
+        // repair knows whether ENB owns ISSAOCompositeFog, even if ENBLighting is off.
         // ENB can be a renamed proxy. Keep its exports valid across frames
         // and configuration changes without loading a DLL ourselves.
         std::array<HMODULE, 2048> modules{};
@@ -427,7 +430,9 @@ struct EnbLighting {
             }
         }
         owner.reset();
-        spdlog::info("[Exterior] ENB effect state unavailable. Using engine lighting.");
+        static bool loggedUnavailable{};
+        if ((config.enbLighting || config.groundShadows) && !std::exchange(loggedUnavailable, true))
+            spdlog::info("[Exterior] ENB effect state unavailable. Using engine lighting.");
     }
 
     void BeginFrame(bool exterior) {
@@ -479,7 +484,7 @@ struct EnbLighting {
         light->Apply(f);
         const bool weatherChanged = preset->HasWeatherPresets() && curWeather != lastLoggedWeather;
         if (allowLog && (!reported || weatherChanged || f.frameNumber % 1200 == 0)) {
-            if (preset->HasWeatherPresets())
+            if (preset->HasWeatherPresets()) {
                 spdlog::info("[Exterior] frame {} ENB weather=0x{:08X}({}) pct={:.2f} ambient={:.4f} "
                              "direct={:.4f} fogColor={:.4f} fogPower={:.4f} desat={:.4f} directRGB={:.4f},{:.4f},{:.4f} "
                              "sun={:.3f},{:.3f},{:.3f} hour={:.2f} winLight={:.2f} imageFog={}",
@@ -488,7 +493,7 @@ struct EnbLighting {
                              light->fogPower, light->desaturation, light->directFilter[0], light->directFilter[1],
                              light->directFilter[2], f.sunColor.x, f.sunColor.y, f.sunColor.z, f.gameHour,
                              light->windowLightIntensity, light->HasImageFog());
-            else
+            } else
                 spdlog::info("[Exterior] frame {} ENB ambient={:.4f} direct={:.4f} fogColor={:.4f} "
                              "fogPower={:.4f} desat={:.4f} directRGB={:.4f},{:.4f},{:.4f} sun={:.3f},{:.3f},{:.3f} "
                              "hour={:.2f} winLight={:.2f} imageFog={}",
@@ -778,6 +783,7 @@ struct Runtime {
     std::atomic<bool> reflectionLoggedSynthViewport{};
     std::uint64_t deferredFogDropLogs{};
     bool beginInstalled{}, endInstalled{}, haveDevice{}, stopped{};
+    bool unifiedVisAtStart{}, streamedMatAtStart{}, gpuBvhAtStart{}, compactPoolAtStart{};
     std::uint64_t frameNumber{};
     std::array<bool, 9> keysDown{};
     bool menuKeyDown{}, compactMenuKeyDown{}, toggleKeyDown{};
@@ -925,6 +931,28 @@ void ReadConfig() {
             config->compactWorkBuffers = runtime.settings.compactWorkBuffers;
             config->doubleTriangleCapacity = runtime.settings.doubleTriangleCapacity;
         }
+        if (runtime.haveDevice && config->unifiedVisBuffer && !runtime.unifiedVisAtStart) {
+            spdlog::warn("[UnifiedVisBuffer] UnifiedVisBuffer must be enabled at startup to compile its shaders. Restart to enable it.");
+            config->unifiedVisBuffer = false;
+        }
+        if (runtime.haveDevice && config->streamedMaterials && !runtime.streamedMatAtStart) {
+            spdlog::warn("[StreamedMaterials] StreamedMaterials must be enabled at startup to compile its shaders and mount VFS. Restart to enable it.");
+            config->streamedMaterials = false;
+        }
+        if (runtime.haveDevice && (config->materialStreamPoolMB != runtime.settings.materialStreamPoolMB ||
+                                   config->materialStreamBudgetMBPerFrame != runtime.settings.materialStreamBudgetMBPerFrame)) {
+            spdlog::warn("[StreamedMaterials] MaterialStreamPoolMB and MaterialStreamBudgetMBPerFrame are fixed at device creation. Restart to change them.");
+            config->materialStreamPoolMB = runtime.settings.materialStreamPoolMB;
+            config->materialStreamBudgetMBPerFrame = runtime.settings.materialStreamBudgetMBPerFrame;
+        }
+        if (runtime.haveDevice && config->gpuBvhCull && !runtime.gpuBvhAtStart) {
+            spdlog::warn("[Milestone3] GpuBvhCull must be enabled at startup to compile its shaders and build BVH buffers. Restart to enable it.");
+            config->gpuBvhCull = false;
+        }
+        if (runtime.haveDevice && config->compactStreamingPool != runtime.compactPoolAtStart) {
+            spdlog::warn("[Milestone3] CompactStreamingPool is fixed at device creation. Restart to change it.");
+            config->compactStreamingPool = runtime.compactPoolAtStart;
+        }
         const bool shadowChanged = config->enableShadowCascadeBatching != runtime.settings.enableShadowCascadeBatching ||
                                    config->enablePointSpotShadowBatching != runtime.settings.enablePointSpotShadowBatching ||
                                    config->shadowBatchIncludeTrees != runtime.settings.shadowBatchIncludeTrees ||
@@ -940,6 +968,15 @@ void ReadConfig() {
             config->virtualTerrain = false;
         }
         if (runtime.settings.virtualTerrain && !config->virtualTerrain) terrain::Reset();
+        const bool fogPolicyChanged =
+            config->enabled != runtime.settings.enabled ||
+            config->matchImageFog != runtime.settings.matchImageFog ||
+            config->repairWaterHorizon != runtime.settings.repairWaterHorizon ||
+            config->syncMainCopies != runtime.settings.syncMainCopies ||
+            config->enbLighting != runtime.settings.enbLighting ||
+            config->groundShadows != runtime.settings.groundShadows ||
+            config->distantRenderScale != runtime.settings.distantRenderScale ||
+            config->enableReverseZ != runtime.settings.enableReverseZ;
         runtime.perf.benchmark.Interrupt();
         runtime.settings = *config;
         SettingsPanel::KeepKeys({config->menuKey, config->compactMenuKey, config->toggleKey});
@@ -947,9 +984,9 @@ void ReadConfig() {
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
         if (!config->enabled || config->benchmarkReferenceOnly || !wasEnabled)
             runtime.photoMode.Reset();
-        runtime.enb.Configure(*config);
+        runtime.enb.Configure(*config, !fogPolicyChanged);
         runtime.lighting.Retry();
-        verifiedFog = {};
+        if (fogPolicyChanged) verifiedFog = {};
         shadowMaskFrame = UINT64_MAX;
         runtime.ribbonTracePending = config->ribbonProbe != RibbonProbe::Off;
     } else
@@ -1044,7 +1081,8 @@ void DrawPanel() {
                                       runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale),
                                       runtime.backend->MainRasterStatus(),
                                       LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError()),
-                                      runtime.ngioWarning, runtime.flatWorldMapReason, &runtime.visitCandidates, liveCookStatus});
+                                      runtime.ngioWarning, runtime.flatWorldMapReason, &runtime.visitCandidates, liveCookStatus,
+                                      runtime.backend->SeasonNotice()});
     }
     runtime.preview = result.preview;
     if (result.toggle) ToggleRenderer();
@@ -1117,18 +1155,22 @@ bool PollHotkeys() {
                 spdlog::info("[Hotkey] frame {} F8 -> reload INI", runtime.frameNumber);
                 ReadConfig();
                 spdlog::info("[Hotkey] active settings enabled={} distantFX={} waterRepair={} terrainShadows={} "
-                             "syncMainCopies={} preserveNativeDepthTies={} wideDetail={} predictiveStreaming={}",
+                             "syncMainCopies={} preserveNativeDepthTies={} wideDetail={} predictiveStreaming={} "
+                             "sw={} swMasked={} unifiedVis={} streamMat={} gpuBvh={} compactPool={}",
                              runtime.settings.enabled, runtime.settings.enableDistantFx,
                              runtime.settings.repairWaterHorizon, runtime.settings.terrainShadows,
                              runtime.settings.syncMainCopies, runtime.settings.preserveNativeDepthTies,
-                             runtime.settings.wideDetail, runtime.settings.predictiveStreaming);
+                             runtime.settings.wideDetail, runtime.settings.predictiveStreaming,
+                             runtime.settings.softwareRaster, runtime.settings.softwareRasterMasked,
+                             runtime.settings.unifiedVisBuffer, runtime.settings.streamedMaterials,
+                             runtime.settings.gpuBvhCull, runtime.settings.compactStreamingPool);
                 if (runtime.settings.debugMode)
                     spdlog::info("[Hotkey] view={} split={} featherPx={} sweep={} softwareRaster={}", runtime.settings.debugMode,
                                  runtime.settings.debugSplit, runtime.settings.debugSplitFeatherPx,
                                  runtime.settings.debugSplitSweep, runtime.settings.softwareRaster);
                 if (runtime.backend)
                     runtime.backend->RequestShaderReload();
-                if (terrain::Installed()) spdlog::default_logger()->flush();
+                if (auto logger = spdlog::default_logger()) logger->flush();
             } else if (chord) {
                 static constexpr std::array actions{photo::Command::ToggleGeometry, photo::Command::Capture,
                                                      photo::Command::ToggleNeedles, photo::Command::ToggleSources,
@@ -2019,6 +2061,7 @@ void AcquireDevice() {
         runtime.backend->OnShutdown();
     }
     runtime.haveDevice = false;
+    runtime.unifiedVisAtStart = runtime.streamedMatAtStart = runtime.gpuBvhAtStart = runtime.compactPoolAtStart = false;
     runtime.ClearSnowCoverSrvs();
     runtime.context = context;
     runtime.grassBuffer = {};
@@ -2031,12 +2074,17 @@ void AcquireDevice() {
         return;
     context->GetDevice(&runtime.device);
     runtime.perf.SetDevice(runtime.device.Get());
+    diagnostics::WatchDevice(runtime.device.Get(), &ReportDriverReset);
     const auto hr = runtime.pass.Initialize(runtime.device.Get(), context);
     if (FAILED(hr)) {
         spdlog::error("Cannot isolate pipeline state (HRESULT {:08X})", static_cast<unsigned>(hr));
         return;
     }
     runtime.backend->OnDeviceReady(runtime.device.Get(), context, runtime.settings);
+    runtime.unifiedVisAtStart = runtime.settings.unifiedVisBuffer;
+    runtime.streamedMatAtStart = runtime.settings.streamedMaterials;
+    runtime.gpuBvhAtStart = runtime.settings.gpuBvhCull;
+    runtime.compactPoolAtStart = runtime.settings.compactStreamingPool;
     runtime.haveDevice = true;
 }
 
@@ -2056,6 +2104,7 @@ struct WaterHorizonPass {
     ComPtr<ID3D11Resource> compositeNormals;
     ImageFogHistory candidate{};
     bool deferred{};
+    bool enbActive{};
     ImageTraceMode traceMode{};
     std::uint32_t traceId{};
     std::unique_ptr<ImageStageTrace> trace;
@@ -2664,6 +2713,7 @@ void PrepareFrame() {
         runtime.lastGroundNoiseWanted.reset();
         runtime.ClearSnowCoverSrvs();
         runtime.haveDevice = false;
+        runtime.unifiedVisAtStart = runtime.streamedMatAtStart = runtime.gpuBvhAtStart = runtime.compactPoolAtStart = false;
         if (auto logger = spdlog::default_logger())
             logger->flush();
         return;
@@ -3411,7 +3461,8 @@ bool IsHorizonImagePass(const RE::BSRenderPass* pass) {
 // The caller has already checked the exact image-space shader, target and
 // post-Z. Hold the source views across the pipeline state swap only.
 bool ResolveImageFog(const WaterHorizonPass& pass, viewer::NativeFogInput& input,
-                     ComPtr<ID3D11ShaderResourceView> (&keep)[4]) {
+                     ComPtr<ID3D11ShaderResourceView> (&keep)[4], bool& calibrated) {
+    calibrated = false;
     auto* renderer = Renderer::GetSingleton();
     if (!renderer || !(pass.imageFog.curve.x > 0.f) || pass.viewport.TopLeftX != 0 ||
         pass.viewport.TopLeftY != 0 || pass.viewport.MinDepth != 0 || pass.viewport.MaxDepth != 1)
@@ -3422,7 +3473,7 @@ bool ResolveImageFog(const WaterHorizonPass& pass, viewer::NativeFogInput& input
     for (UINT i = 0; i < 4; ++i)
         keep[i].Attach(views[i]);
     const auto& swap = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kSNOW_SWAP];
-    bool calibrated = false;
+    bool calibratedMatch = false;
     constexpr DXGI_FORMAT expected[] = {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
                                         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM};
     for (UINT i = 0; i < 4; ++i) {
@@ -3445,9 +3496,10 @@ bool ResolveImageFog(const WaterHorizonPass& pass, viewer::NativeFogInput& input
             static_cast<float>(desc.Height) != pass.viewport.Height)
             return false;
         if (i == 2 && pass.compositeNormals && resource.Get() == pass.compositeNormals.Get())
-            calibrated = pass.deferred && pass.exteriorFog.sunViewAmount.w > 0.f;
+            calibratedMatch = pass.deferred && pass.exteriorFog.sunViewAmount.w > 0.f;
         input.views[i] = views[i];
     }
+    calibrated = calibratedMatch;
     input.constants = calibrated ? pass.exteriorFog : pass.imageFog;
     return true;
 }
@@ -3517,11 +3569,15 @@ void RepairAfterImagePass(const WaterHorizonPass& pass) {
     }
     viewer::NativeFogInput fog{};
     ComPtr<ID3D11ShaderResourceView> views[4];
-    const bool matched = runtime.settings.matchImageFog && ResolveImageFog(pass, fog, views);
-    if (pass.trace && matched && pass.traceMode == ImageTraceMode::Replacement)
-        spdlog::info("[ImageFog] frame={} exterior={} amount={} power={} clamp={}",
-                     pass.frame, fog.constants.sunViewAmount.w > 0.f, fog.constants.sunViewAmount.w,
-                     fog.constants.curve.x, fog.constants.curve.y);
+    bool calibrated = false;
+    const bool matched = runtime.settings.matchImageFog && ResolveImageFog(pass, fog, views, calibrated);
+    if (pass.trace && matched && pass.traceMode == ImageTraceMode::Replacement) {
+        spdlog::info("[ImageFog] frame={} deferred={} exterior={} amount={} power={} clamp={} near=({:.3f},{:.3f},{:.3f} d={:.1f}) far=({:.3f},{:.3f},{:.3f} d={:.1f})",
+                     pass.frame, pass.deferred, calibrated, fog.constants.sunViewAmount.w,
+                     fog.constants.curve.x, fog.constants.curve.y,
+                     fog.constants.nearColorDistance.x, fog.constants.nearColorDistance.y, fog.constants.nearColorDistance.z, fog.constants.nearColorDistance.w,
+                     fog.constants.farColorDistance.x, fog.constants.farColorDistance.y, fog.constants.farColorDistance.z, fog.constants.farColorDistance.w);
+    }
     if (pass.trace && matched)
         pass.trace->Native(pass.color.Get(), t2.Get(), fog);
     if (pass.traceMode == ImageTraceMode::Reference) {
@@ -3540,6 +3596,18 @@ void RepairAfterImagePass(const WaterHorizonPass& pass) {
         if (n <= 4 || (n & (n - 1)) == 0)
             spdlog::warn("[ImageFog] frame {} deferred fog repair skipped: ResolveImageFog failed (count={})",
                          pass.frame, n);
+        return;
+    }
+    if (pass.deferred && matched && pass.enbActive && !calibrated) {
+        // ENB owns ISSAOCompositeFog and has already graded our unfogged surface with
+        // its exact fog curves, filter, and live parameters. Never overwrite ENB's fog
+        // with raw ungraded vanilla BSFogProperty constants.
+        verifiedFog = pass.candidate;
+        if (pass.trace)
+            pass.trace->Finish(pass.color.Get(), false);
+        static bool logged{};
+        if (!std::exchange(logged, true))
+            spdlog::info("[ImageFog] frame {} preserving native ENB ISSAOCompositeFog (uncalibrated preset)", pass.frame);
         return;
     }
     auto* capture = ribbonActive ? ribbon.capture.get() : nullptr;
@@ -4232,7 +4300,23 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
                          in.constants[5] != nullptr, in.constants[6] != nullptr,
                          in.constants[12] != nullptr, in.textures[17] != nullptr);
     }
-    return ready;
+    if (!ready) return false;
+    static viewer::HostBufferSizes sizes; // Render thread only
+    std::array<std::uint32_t, 3> now{};
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        D3D11_BUFFER_DESC desc{};
+        in.constants[viewer::HostBufferSizes::slots[i]]->GetDesc(&desc);
+        now[i] = desc.ByteWidth;
+    }
+    if (const int slot = sizes.Check(now); slot >= 0) {
+        static bool logged{};
+        if (!std::exchange(logged, true))
+            spdlog::warn("[NativeLighting] frame {}: Community Shaders changed the size of b{} after startup. The distance keeps "
+                         "the built-in lighting until Skyrim restarts, so the compiled lighting never reads a layout it was "
+                         "not built for.", runtime.frameNumber, slot);
+        return false;
+    }
+    return true;
 }
 
 void ReportSession(const RE::TESWorldSpace& world) {
@@ -4662,14 +4746,20 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
                               ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
                               : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
         // This also runs in child worlds, which bypass UpdateLiveNativeRefs.
-        // A detached or culled proxy immediately gives the cooked spin back.
+        // A detached or culled proxy immediately gives the cooked pieces back.
         const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
         if (const auto* spins = backend ? backend->Spins(f.worldspaceFormId) : nullptr) {
             f.hiddenFormIds = runtime.spinHandoff.Hidden(f.hiddenFormIds, spins->replacements,
-                [](std::uint32_t id) {
-                    auto ref = PinReference(id);
+                [](const SpinReplacement& pair) {
+                    auto ref = PinReference(pair.live);
                     const auto* base = ref ? ref->GetBaseObject() : nullptr;
-                    return base && base->Is(RE::FormType::MovableStatic) && HasLiveVisible3D(*ref, true);
+                    if (!base || !base->Is(pair.cityBuilding ? RE::FormType::Static : RE::FormType::MovableStatic) ||
+                        !HasLiveVisible3D(*ref, true)) return false;
+                    // Match UpdateLiveNativeRefs: wait for a static's first fade,
+                    // but don't bring back its pieces on a later distance fade.
+                    if (!pair.cityBuilding || std::ranges::binary_search(runtime.liveNativeFormIds, pair.live)) return true;
+                    RE::NiPointer<RE::NiAVObject> model(ref->Get3D());
+                    return model && !StillFadingIn(*model);
                 });
         }
     }
@@ -4902,6 +4992,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             f.settings.UsesLitView()) {
             waterHorizon.frame = f.frameNumber;
             waterHorizon.imageFog = imageFog;
+            waterHorizon.exteriorFog = {};
             waterHorizon.compositeNormals.Reset();
             if (deferred && !nativeReverse && exterior && exterior->HasImageFog() && f.normalRTV) {
                 D3D11_RENDER_TARGET_VIEW_DESC desc{};
@@ -4915,6 +5006,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             }
             waterHorizon.candidate = candidate;
             waterHorizon.deferred = deferred;
+            waterHorizon.enbActive = runtime.enb.frame.active;
             waterHorizon.traceMode = traceMode;
             waterHorizon.traceId = traceId;
             waterHorizon.color = f.mainRTV;
@@ -5592,6 +5684,30 @@ void ReportStaleBuild(const std::string& reason) {
     // Never enter the game task queue from this worker.
     staleNotice.store(again ? "SkyrimNanite: your mods changed. The distance is rebuilt at the next launch."
                             : "SkyrimNanite: the distance does not match your mods. See its settings.");
+}
+// On a pool thread, once. The game's device is gone, so only files and the log are touched.
+void ReportDriverReset(std::uint32_t reason) {
+    const auto& startup = runtime.startup; // Not changed after the first hooks
+    if (!startup.automatic || !startup.build || startup.profile.empty()) {
+        spdlog::error("[Device] 0x{:08X}. The distance in use is not one this plugin built, so its detail stays as it is.", reason);
+        return;
+    }
+    bool rebuild = false;
+    try {
+        rebuild = autocook::ReportDriverReset(startup.profile, reason, *startup.build, startup.chosenDetail);
+    } catch (const std::exception& e) {
+        spdlog::warn("[Device] {}", e.what());
+    }
+    const bool high = startup.build->detail == autocook::Detail::High;
+    if (rebuild)
+        spdlog::error("[Device] The graphics driver reset while drawing High detail. Detail=auto builds Balanced at the next "
+                      "launch, which needs less video memory and GPU time. Choose High in the settings to keep it.");
+    else if (high && autocook::IsDriverReset(reason))
+        spdlog::error("[Device] The graphics driver reset while drawing High detail, which was chosen by hand. If this "
+                      "repeats, choose Balanced (or Automatic) in the settings and rebuild.");
+    else
+        spdlog::error("[Device] The graphics device was lost (0x{:08X}) while drawing {} detail.", reason,
+                      autocook::Name(startup.build->detail));
 }
 void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> backend) {
     startupThread = GetCurrentThreadId();

@@ -129,7 +129,7 @@ Mo2Season findSeason(const std::string& season, const std::vector<fs::path>& roo
     if (owner("po3_SeasonsOfSkyrim.dll").empty()) throw std::runtime_error("Seasons of Skyrim is not enabled in this profile");
     auto& out = result.files;
     out.settings = owner("po3_SeasonsOfSkyrim.ini");
-    if (out.settings.empty()) throw std::runtime_error("po3_SeasonsOfSkyrim.ini is missing. Start the game once to create it.");
+    // The first bake can precede SoS's PostLoad callback. An empty path selects its defaults.
     out.season = season;
     const auto suffix = "_" + season + ".ini";
     constexpr std::string_view generated = "seasons\\mainformswap_win.ini";
@@ -142,13 +142,15 @@ Mo2Season findSeason(const std::string& season, const std::vector<fs::path>& roo
         if (name.starts_with("seasons\\") && name.find('\\', 8) == name.npos && name.ends_with("_nosnow.ini"))
             out.noSnow.push_back({path.filename().string(), path});
     std::ranges::sort(out.noSnow, {}, [](const SwapFile& f) { return NormalizeVirtualPath(f.name); });
-    std::ifstream in(out.settings, std::ios::binary);
-    const std::string settings(std::istreambuf_iterator<char>(in), {});
-    if (!SeasonSwaps::UsesGeneratedList(settings)) return result;
+    if (!out.settings.empty()) {
+        std::ifstream in(out.settings, std::ios::binary);
+        const std::string settings(std::istreambuf_iterator<char>(in), {});
+        if (!SeasonSwaps::UsesGeneratedList(settings)) return result;
+    }
     if (const auto main = files.find(std::string(generated)); main != files.end())
         out.files.insert(out.files.begin(), {main->second.filename().string(), main->second});
-    else result.warning = "MainFormSwap_WIN.ini is missing, so most rocks and buildings stay bare in winter. "
-                                "Start the game once with this load order, then build again.";
+    else result.warning = "Seasons of Skyrim has not created MainFormSwap_WIN.ini. Winter rocks and buildings may "
+                          "stay bare. Restart Skyrim once after the first launch to rebuild.";
     return result;
 }
 bool master(const fs::path& file, const std::string& name) {

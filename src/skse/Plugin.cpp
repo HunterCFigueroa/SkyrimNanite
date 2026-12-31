@@ -95,6 +95,19 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         // Avoid synchronous fflush() on every info log from the render thread; flush on warnings/errors
         // and explicitly at lifecycle/diagnostic checkpoints.
         log->flush_on(spdlog::level::warn);
+        // LogPath in [Cache] keeps a second copy next to build.log, for players who keep everything in one place.
+        try {
+            const auto game = GameFolder();
+            const auto ini = game / L"Data/SKSE/Plugins/SkyrimNanite.ini";
+            const auto folder = snan::autocook::LogFolder(snan::autocook::Settings::Load(ini, {}));
+            std::error_code ec;
+            if (folder != snan::autocook::UserFolder() / L"Logs") {
+                std::filesystem::create_directories(folder, ec);
+                auto copy = std::make_shared<spdlog::sinks::basic_file_sink_mt>((folder / L"SkyrimNanite.log").string(), true);
+                copy->set_formatter(std::make_unique<SupportFormatter>()); // The same redaction as the usual log.
+                log->sinks().push_back(std::move(copy));
+            }
+        } catch (const std::exception&) {} // The usual log still works.
         spdlog::set_default_logger(std::move(log));
     }
     // The executable's own version selects the Address Library file and every hook site. It must name the

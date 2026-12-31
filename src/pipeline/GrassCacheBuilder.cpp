@@ -225,6 +225,34 @@ size_t MarkUncroppedComplexGrass(SgrsGrassCache &grass, std::span<const std::str
     return changed;
 }
 
+std::string WinterGrassNotice(const GrassCookStats &stats)
+{
+    size_t other = 0;
+    for (const auto &[name, count] : stats.seasons)
+        if (name != "win") other += count;
+    if (!other) return {};
+    return std::format("Winter grass uses non-winter .cgid files in {} {}. Generate a winter grass cache "
+                       "and rebuild for matching grass.", other, other == 1 ? "cell" : "cells");
+}
+
+bool SameGrassCells(const fs::path &grassDir, std::string_view worldspaceName, const world::VirtualFileSystem &vfs,
+                    const GrassCookOptions &opts, std::string_view baseSeason)
+{
+    return opts.season == baseSeason ||
+           cellFiles(grassDir, worldspaceName, vfs, opts.maxCells, opts.season) ==
+               cellFiles(grassDir, worldspaceName, vfs, opts.maxCells, baseSeason);
+}
+
+bool LinkBaseGrass(const fs::path &base, const fs::path &folder, SgrsGrassCache &cache, bool withInstances)
+{
+    io::PendingFile file(folder / "grass.sgrs");
+    if (!CreateHardLinkW(file.temporary.c_str(), (base / "grass.sgrs").c_str(), nullptr) ||
+        !LoadSgrsFile(file.temporary, cache, nullptr, withInstances))
+        return false;
+    file.publish();
+    return true;
+}
+
 void BuildDistantGrassCache(const fs::path &grassDir, std::string_view worldspaceName,
                             const world::VirtualFileSystem &vfs, const GrassCookOptions &opts,
                             SgrsGrassCache &outCache, GrassCookStats &outStats)

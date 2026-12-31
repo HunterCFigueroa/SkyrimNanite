@@ -132,7 +132,12 @@ struct Config {
     ImageTraceMode captureImageStages = ImageTraceMode::Off;
     bool enableHiZ = true;
     bool softwareRaster = false;
+    bool softwareRasterMasked = false;
     bool forceSm5Raster = false;
+    bool unifiedVisBuffer = false;
+    bool streamedMaterials = false;
+    std::uint32_t materialStreamPoolMB = 256u;
+    std::uint32_t materialStreamBudgetMBPerFrame = 4u;
     bool sceneDepthHiZ = false;
     bool repairWaterHorizon = true;
     bool matchImageFog = false;  // Optional native fog response on guarded winners.
@@ -203,6 +208,8 @@ struct Config {
     bool surfaceMasks = false;
     bool compactWorkBuffers = false;
     bool doubleTriangleCapacity = false;
+    bool gpuBvhCull = false;
+    bool compactStreamingPool = false;
     bool enableDistantNormals = true;
     bool enableDistantFx = true;
     // Settings are copied for every frame. Share the immutable load-time filters.

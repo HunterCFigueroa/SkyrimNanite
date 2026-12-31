@@ -20,12 +20,14 @@
 #include "viewer/SceneBuilder.h"
 #include "viewer/SurfaceLighting.h"
 #include "viewer/ShadowCascadeBatcher.h"
+#include "world/BsaReader.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -85,7 +87,7 @@ struct SpinBindings {
     bool Spinning(std::uint32_t form) const { return std::ranges::binary_search(originals, form); }
 };
 SpinBindings BindSpins(std::uint32_t world, std::span<const viewer::SceneInstance> placements,
-                       std::span<const DynamicLodPlacement> generated);
+                       std::span<const DynamicLodPlacement> generated, std::istream* cityReport = nullptr);
 
 // Whether an exterior stays on the graphics card while the player is indoors. usage and budget are those of the
 // whole process. At the full budget Windows already moves textures to system memory, so leave room for what the
@@ -170,6 +172,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
 
     void OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings = {}) override;
     bool SetSeason(std::uint32_t worldspaceFormId, std::string_view season) override;
+    std::string_view SeasonNotice() const override { return seasonNotice_; }
     bool HasWorld(std::uint32_t id) const override;
     void OnGridWorldChanged() override;
     void OnWorldspaceChanged(std::uint32_t worldspaceFormId, const std::string& editorId,
@@ -280,16 +283,20 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     struct ExteriorUpload;
     struct UploadSettings {
         std::uint32_t pool{}, budget{};
-        bool disk{}, grass{}, land{}, lights{}, masks{}, virtualTerrain{};
+        bool disk{}, grass{}, land{}, lights{}, masks{}, virtualTerrain{}, streamedMaterials{};
+        std::uint32_t materialStreamPoolMB{}, materialStreamBudgetMBPerFrame{};
         Config::HalfTextures half{};
-        explicit UploadSettings(const Config& c)
+        explicit UploadSettings(const Config& c, bool streamedMaterialsReady)
             : pool(c.geometryPoolMB), budget(c.streamBudgetMBPerFrame),
               disk(c.diskBackedStreaming), grass(c.enableDistantGrass), land(c.landSurface),
-              lights(c.staticLights), masks(c.surfaceMasks), virtualTerrain(c.virtualTerrain), half(c.halfTextures) {}
+              lights(c.staticLights), masks(c.surfaceMasks), virtualTerrain(c.virtualTerrain),
+              streamedMaterials(streamedMaterialsReady), materialStreamPoolMB(c.materialStreamPoolMB),
+              materialStreamBudgetMBPerFrame(c.materialStreamBudgetMBPerFrame), half(c.halfTextures) {}
         bool operator==(const UploadSettings&) const = default;
     };
     struct Dataset {
-        explicit Dataset(const Config& config) : settings(config) {}
+        explicit Dataset(const Config& config, bool streamedMaterialsReady)
+            : settings(config, streamedMaterialsReady) {}
         UploadSettings settings;
         std::uint32_t worldspaceFormId{};
         std::uint64_t generation{};
@@ -313,6 +320,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         std::unique_ptr<viewer::LightGrid> lamps;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lampView;
         std::shared_ptr<viewer::PhotoCatalog> sourceCatalog;
+        std::shared_ptr<world::VirtualFileSystem> materialVfs;
         std::unordered_map<std::string, std::uint32_t> atlasSlices;
         bool reuse{};
         bool restart{};
@@ -346,6 +354,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::unordered_map<std::string, std::uint32_t> atlasSlices_;
     std::string nativeLightingError_;
     bool initialized_{};
+    bool streamedMaterialsAtStart_{};
+    std::uint32_t lastParityMask_{0xFFFFFFFFu};
     bool shadowInitialized_{};
     bool resumedReady_{};
     std::atomic<bool> ready_{};
@@ -353,7 +363,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::atomic<bool> shaderReloadPending_{};
     std::atomic<std::uint64_t> generation_{};
     std::uint32_t requestedWorld_{};
-    std::string season_;
+    std::string season_, seasonNotice_;
     std::uint32_t uploadedWorld_{};
     // The renderer has a single scene. This is its verification record,
     // never a second copy of the geometry, grass or atlases.

@@ -1,4 +1,5 @@
 #pragma once
+#include "viewer/CommunityLightingSettings.h"
 #include <atomic>
 #include <charconv>
 #include <cstdint>
@@ -10,7 +11,7 @@
 
 namespace snan::skse::diagnostics {
 
-inline constexpr unsigned major = 0, minor = 3, patch = 5;
+inline constexpr unsigned major = 0, minor = 4, patch = 0;
 inline std::string Version() { return std::format("{}.{}.{}", major, minor, patch); }
 
 // Errors from the filesystem or a third-party library can include paths too.
@@ -51,7 +52,7 @@ inline std::string Label(std::string_view value) {
 
 // Match the installed CS conversion settings used in NativeLighting.cpp.
 // CS 2.x selects its tonemap owner dynamically, even after the first draw.
-inline std::string HostLighting(std::string_view json) {
+inline std::string HostLighting(std::string_view json, const std::filesystem::path& communityShaders = {}) {
     if (json.empty()) return "Linear Lighting=unknown ACEScg=unknown";
     const auto flag = [&](std::string_view group, std::string_view name) {
         const auto start = json.find(group);
@@ -67,7 +68,7 @@ inline std::string HostLighting(std::string_view json) {
     const bool disabled = flag("\"Disable at Boot\"", "\"LinearLighting\"") ||
                           flag("\"Disable at Boot\"", "\"PostProcessing\"");
     return std::format("Linear Lighting={} ACEScg={} (settings)", disabled ? "disabled" : "runtime",
-                       !disabled && flag("\"Linear Lighting\"", "\"enableACEScg\""));
+                       !disabled && viewer::ResolveACEScg(json, communityShaders));
 }
 
 // BOS 3.x reports registered rules after resolving its INIs. Per-file "found"
@@ -164,6 +165,12 @@ void GameWindow(void* window) noexcept;
 void Location(std::uint32_t world, int x, int y);
 void Progress(Phase phase) noexcept;
 void Summary(Session session);
+// Polls the game's device from the stall timer, about once a second. The first lost device is reported once,
+// with the HRESULT of GetDeviceRemovedReason, on a pool thread. A device given again replaces the old one.
+using DeviceLost = void (*)(std::uint32_t reason);
+void WatchDevice(void* d3d11Device, DeviceLost lost) noexcept;
+// The same check right now, for a caller that has just seen a failure.
+void CheckDevice() noexcept;
 struct LockScope {
     explicit LockScope(const char* name) noexcept;
     ~LockScope();

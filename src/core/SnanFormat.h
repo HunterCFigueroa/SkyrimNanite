@@ -181,6 +181,9 @@ namespace snan
         std::string envMapPath;
         // CPU only, resolved from the active normal atlas. Never written to DiskMaterialEntry.
         float normalMaskMean = 0.0f;
+
+        [[nodiscard]] bool PbrWithoutGlow(bool pbrShader = false) const;
+        void RepairLegacyPbrEmission();
     };
 
     struct SnanFileHeader

@@ -31,6 +31,8 @@ struct Settings {
     bool inGameCook = true;
     Detail detail = Detail::Auto;
     fs::path location; // Empty chooses a drive.
+    fs::path logs;     // LogPath: an absolute folder for build.log and a copy of SkyrimNanite.log.
+    bool logsWithCache{}; // LogPath=cache: <CachePath>\Logs once a cache folder is set.
     std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
     std::vector<std::string> excludeWorlds;
     bool virtualTerrain{};
@@ -64,7 +66,7 @@ std::string ProfileId(const Game& game, const std::optional<ModOrganizer>& mo2);
 struct Plan {
     Detail detail = Detail::High;
     bool snow{};                      // The game's simple snow, which the bake can repeat exactly.
-    std::vector<std::string> seasons; // win and aut, for a calendar. One for a fixed season.
+    std::vector<std::string> seasons; // Active Tamriel variants, including spring/summer with swap rules.
     std::vector<std::string> worlds;
     std::vector<std::string> excludeWorlds;
     bool discover{}, allWorlds{}, visited{}, automatic{true};
@@ -99,7 +101,9 @@ bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept;
 // Synchronous visit write for immediate background cooking so visited_worlds.txt is flushed first.
 bool RecordVisitNow(const fs::path& profile, const Candidate& world) noexcept;
 // Seasons of Skyrim's own setting: 0 off, 1 to 4 fixed, 5 by the calendar.
-std::vector<std::string> SeasonsToBake(std::string_view iniText);
+std::vector<std::string> SeasonsToBake(std::string_view iniText, const fs::path& rules = {});
+// Tamriel only. Read the bake's notices and check the currently installed terrain at a season change.
+std::string SeasonNotice(const fs::path& data, const fs::path& world, std::string_view season, bool baked);
 bool SimpleSnow(std::string_view prefsText);
 
 // Changes with everything that decides what a bake contains, apart from the files it already lists
@@ -110,6 +114,8 @@ std::uint64_t InputKey(const Game& game, const Plan& plan);
 fs::path UserFolder();                      // %LOCALAPPDATA%\SkyrimNanite
 fs::path OwnSettings(std::string_view id);  // UserFolder\<id>.ini
 fs::path GlobalSettings();                  // UserFolder\settings.ini
+// Where build.log goes: LogPath, <CachePath>\Logs for LogPath=cache, else UserFolder\Logs.
+fs::path LogFolder(const Settings& settings);
 
 struct Drive {
     fs::path folder;
@@ -154,6 +160,26 @@ struct Failure {
 std::uint64_t FailureFingerprint(const Game& game);
 std::optional<Failure> LoadFailure(const fs::path& profileFolder);
 void SaveFailure(const fs::path& profileFolder, const Failure& failure);
+
+// A graphics driver reset (TDR) while a build was drawn, kept in <location>\<id>\gpu-hang.ini. Detail=auto
+// reads it: one reset while a High build was drawn makes every later automatic build Balanced, because a
+// card that reset once on High (for example 12 GB with a large mod list) is likely to do it again.
+struct GpuHang {
+    std::uint32_t count{};
+    std::uint32_t reason{};       // HRESULT from ID3D11Device::GetDeviceRemovedReason
+    Detail detail = Detail::High; // Of the build that was drawn
+    std::string build;
+};
+// DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET and DXGI_ERROR_DRIVER_INTERNAL_ERROR. A removed card or
+// a driver update (DXGI_ERROR_DEVICE_REMOVED) says nothing about the detail.
+bool IsDriverReset(std::uint32_t reason);
+std::optional<GpuHang> LoadGpuHang(const fs::path& profileFolder);
+GpuHang RecordGpuHang(const fs::path& profileFolder, std::uint32_t reason, Detail detail, std::string_view build);
+// What Detail=auto builds: High needs 9.5 GB of video memory and no driver reset on an earlier High build.
+Detail AutoDetail(std::uint64_t dedicatedVideoMemory, const std::optional<GpuHang>& hang);
+// Called once when the game's device is lost. Records the reset. With Detail=auto and a High build, the next
+// launch builds Balanced. True when that rebuild was requested.
+bool ReportDriverReset(const fs::path& profileFolder, std::uint32_t reason, const Record& drawn, Detail chosen);
 
 // The runtime found the build out of step with the loaded game, or the user asked for a new one.
 std::string RebuildReason(const fs::path& profileFolder);

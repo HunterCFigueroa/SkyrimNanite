@@ -45,6 +45,8 @@ class NativeGrassBuffer {
 void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> backend = {});
 // Any thread. The build that was checked at startup turned out not to match the loaded game.
 void ReportStaleBuild(const std::string& reason);
+// The game's device was lost. Records a driver reset next to the build, see autocook::ReportDriverReset.
+void ReportDriverReset(std::uint32_t reason);
 // Observe Community Shaders before DataLoaded plugins can wrap its deferred pass.
 void ObserveNativeLightingHook();
 void InstallLateHooks();

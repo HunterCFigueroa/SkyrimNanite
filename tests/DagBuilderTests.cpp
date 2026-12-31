@@ -8,6 +8,7 @@
 #include <bit>
 #include <cfloat>
 #include <chrono>
+#include <cstring>
 #include <cwctype>
 #include <fstream>
 #include <iostream>
@@ -537,6 +538,76 @@ TEST_CASE("Authored Skyrim and generated tangent frames follow the same DDS axes
     }
 }
 
+TEST_CASE("TruePBR requires a glow texture for opaque own emission", "[pbr]")
+{
+    nifly::NifFile file;
+    file.Create(nifly::NiVersion::getSSE());
+    const std::vector<nifly::Vector3> pos{{0,0,0}, {1,0,0}, {0,1,0}}, normals(3, {0,0,1});
+    const std::vector<nifly::Triangle> tris{{0,1,2}};
+    const std::vector<nifly::Vector2> uv{{0,0}, {1,0}, {0,1}};
+    auto* shape = file.CreateShapeFromData("Lattice", &pos, &tris, &uv, &normals);
+    auto* shader = dynamic_cast<nifly::BSLightingShaderProperty*>(file.GetShader(shape));
+    REQUIRE(shader);
+    shader->shaderFlags1 = nifly::SLSF1_OWN_EMIT | nifly::SLSF1_ZBUFFER_TEST;
+    shader->shaderFlags2 = nifly::SLSF2_ZBUFFER_WRITE;
+    shader->emissiveColor = {.99f, .98f, .85f};
+    shader->emissiveMultiple = 2.5f;
+    std::string diffuse = "textures\\pbr\\wrwoodlattice01.dds";
+    bool glow = false;
+    SECTION("path alone identifies patched lattice") {}
+    SECTION("shader bit alone identifies PBR") {
+        diffuse = "textures\\lattice.dds";
+        shader->shaderFlags2 |= 1u << 23;
+    }
+    SECTION("a real PBR glow map keeps emission") {
+        std::string mask = "textures\\pbr\\lattice_g.dds";
+        file.SetTextureSlot(shape, mask, 2);
+        glow = true;
+    }
+    SECTION("unmasked vanilla coals still glow") {
+        diffuse = "textures\\coal.dds";
+        glow = true;
+    }
+    file.SetTextureSlot(shape, diffuse);
+    TempDir temp;
+    const auto path = temp.path / "lattice.nif";
+    REQUIRE(file.Save(path) == 0);
+    std::vector<RawSubmeshInput> meshes;
+    uint64_t hash{};
+    REQUIRE(LoadNif(path, {}, meshes, hash));
+    REQUIRE(meshes.size() == 1);
+    const auto& m = meshes.front().material;
+    CHECK(bool(m.flags & kMaterialFlagOwnEmit) == glow);
+    CHECK(m.baseColor[2] == (glow ? .85f : 1.f));
+}
+
+TEST_CASE("Legacy PBR upload restores neutral RGB only for unmasked own emission", "[pbr]")
+{
+    SnanMaterialRecord m;
+    m.flags = kMaterialFlagOwnEmit | kMaterialFlagDoubleSided;
+    m.baseColor[0] = .99f;
+    m.baseColor[1] = .98f;
+    m.baseColor[2] = .85f;
+    m.baseColor[3] = .75f;
+    m.diffusePath = "Textures/PBR/wood.dds";
+    SECTION("legacy tint") {
+        m.RepairLegacyPbrEmission();
+        CHECK(m.flags == kMaterialFlagDoubleSided);
+        CHECK(m.baseColor[0] == 1.f);
+        CHECK(m.baseColor[1] == 1.f);
+        CHECK(m.baseColor[2] == 1.f);
+        CHECK(m.baseColor[3] == .75f);
+        return;
+    }
+    SECTION("real mask") { m.maskOrGlowPath = "textures\\pbr\\wood_g.dds"; }
+    SECTION("other texture folder") { m.diffusePath = "textures\\pbricks\\coal.dds"; }
+    SECTION("ordinary PBR tint") { m.flags &= ~kMaterialFlagOwnEmit; }
+    const auto original = m;
+    m.RepairLegacyPbrEmission();
+    CHECK(m.flags == original.flags);
+    CHECK(std::ranges::equal(m.baseColor, original.baseColor));
+}
+
 TEST_CASE("NIF scene transforms, inherited visibility and lighting material survive import")
 {
     nifly::NifFile file;
@@ -670,4 +741,532 @@ TEST_CASE("Cook and round-trip the LoreRim static NIF corpus", "[corpus]")
               << " max_levels=" << maxLevels << " nif_bytes=" << nifBytes << " snan_bytes=" << snanBytes
               << " snan/nif=" << double(snanBytes) / double(nifBytes) << '\n';
     REQUIRE(totalMs < 5000);
+}
+
+namespace
+{
+std::uint32_t CountRootTris(const SnanAsset &asset, std::uint32_t submeshIndex)
+{
+    const auto &sub = asset.submeshes[submeshIndex];
+    std::uint32_t total = 0;
+    for (std::uint32_t ci = sub.clusterOffset; ci < sub.clusterOffset + sub.clusterCount; ++ci)
+    {
+        const auto &c = asset.clusters[ci];
+        if ((UnpackClusterFlags(c.packedMeta) & kClusterFlagTerminalRoot) != 0u)
+            total += UnpackClusterTriangleCount(c.packedCounts);
+    }
+    return total;
+}
+
+bool HasMonotonicGroups(const SnanAsset &asset)
+{
+    for (const auto &c : asset.clusters)
+    {
+        if (c.refinedGroup < 0) continue;
+        if (static_cast<std::uint32_t>(c.refinedGroup) >= c.parentGroup) return false;
+        if (asset.groups[c.parentGroup].error < asset.groups[c.refinedGroup].error) return false;
+    }
+    return true;
+}
+
+// Mirrors TreeSupportSplit invariants without adding a Core -> Viewer header dependency in Stage0Tests.
+bool CheckTwoSubmeshTreeLayout(const SnanAsset &a)
+{
+    if (a.materials.size() != 2 || a.submeshes.size() != 2) return false;
+    const auto &s0 = a.submeshes[0];
+    const auto &s1 = a.submeshes[1];
+    if (s0.groupOffset != 0 || s0.clusterOffset != 0 || s0.groupCount != s1.groupOffset ||
+        s0.clusterCount != s1.clusterOffset || s1.groupOffset + s1.groupCount != a.groups.size() ||
+        s1.clusterOffset + s1.clusterCount != a.clusters.size())
+        return false;
+    for (const auto &sub : a.submeshes)
+    {
+        std::size_t next = sub.clusterOffset;
+        for (std::size_t i = sub.groupOffset; i < sub.groupOffset + sub.groupCount; ++i)
+        {
+            const auto &g = a.groups[i];
+            if (!g.clusterCount || g.clusterOffset != next || !std::isfinite(g.error) || g.error < 0.f)
+                return false;
+            for (std::size_t k = 0; k < g.clusterCount; ++k, ++next)
+            {
+                const auto &c = a.clusters[next];
+                if (c.parentGroup != i || UnpackClusterMaterial(c.packedMeta) != sub.materialIndex)
+                    return false;
+                if (c.refinedGroup >= 0)
+                {
+                    if (static_cast<std::size_t>(c.refinedGroup) < sub.groupOffset ||
+                        static_cast<std::size_t>(c.refinedGroup) >= i ||
+                        a.groups[c.refinedGroup].error > g.error)
+                        return false;
+                }
+            }
+        }
+        if (next != sub.clusterOffset + sub.clusterCount) return false;
+    }
+    return true;
+}
+
+RawSubmeshInput MakeFoliageCrown(unsigned cardCount, bool halfEmptyUv, bool uniformZNormal = false)
+{
+    RawSubmeshInput mesh;
+    mesh.name = "leaf_crown";
+    mesh.material.flags = kMaterialFlagAlphaTest | kMaterialFlagFoliage | kMaterialFlagDoubleSided;
+    mesh.material.alphaThreshold = 0.5f;
+    mesh.material.diffusePath = "textures/test_leaf.dds";
+    constexpr std::array<V3, 6> dirs{{
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
+    for (unsigned ci = 0; ci < cardCount; ++ci)
+    {
+        const float ang = 2.f * pi * float(ci) / float(cardCount);
+        const float r = 40.f + float(ci % 5u) * 18.f;
+        const float cx = r * std::cos(ang);
+        const float cy = r * std::sin(ang);
+        const float cz = 350.f + float((ci * 7u) % 24u) * 14.f;
+        const V3 n = uniformZNormal ? V3{0, 0, 1} : dirs[ci % 6u];
+        const V3 up = std::abs(n[2]) < 0.9f ? V3{0, 0, 1} : V3{1, 0, 0};
+        const V3 t1 = uniformZNormal
+                          ? V3{1, 0, 0}
+                          : V3{n[1] * up[2] - n[2] * up[1], n[2] * up[0] - n[0] * up[2], n[0] * up[1] - n[1] * up[0]};
+        const V3 t2 = uniformZNormal
+                          ? V3{0, 1, 0}
+                          : V3{n[1] * t1[2] - n[2] * t1[1], n[2] * t1[0] - n[0] * t1[2], n[0] * t1[1] - n[1] * t1[0]};
+        const float u0 = (halfEmptyUv && (ci & 1u)) ? 0.55f : 0.05f;
+        const float u1 = (halfEmptyUv && (ci & 1u)) ? 0.95f : 0.45f;
+        const float s = 22.f;
+        const unsigned base = static_cast<unsigned>(mesh.vertices.size());
+        auto emit = [&](float a, float b, float u, float v) {
+            RawVertex rv;
+            rv.position = {cx + a * s * t1[0] + b * s * t2[0],
+                           cy + a * s * t1[1] + b * s * t2[1],
+                           cz + a * s * t1[2] + b * s * t2[2]};
+            rv.normal = n;
+            rv.tangent = t1;
+            rv.uv = {u, v};
+            mesh.vertices.push_back(rv);
+        };
+        emit(-1, -1, u0, 0.05f);
+        emit(1, -1, u1, 0.05f);
+        emit(1, 1, u1, 0.95f);
+        emit(-1, 1, u0, 0.95f);
+        mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+    }
+    return mesh;
+}
+
+RawSubmeshInput MakeBarkTrunkWithSeam(const RawVertex &seamAnchor)
+{
+    RawSubmeshInput bark;
+    bark.name = "bark_trunk";
+    bark.material.flags = 0u;
+    const unsigned b = 0;
+    RawVertex v0 = seamAnchor;
+    v0.normal = {0, -1, 0};
+    v0.uv = {0, 0};
+    bark.vertices.push_back(v0);
+    bark.vertices.push_back({{12.f, 0.f, 0.f}, {0, -1, 0}, {1, 0, 0}, 1.f, {1, 0}});
+    bark.vertices.push_back({{-12.f, 0.f, 650.f}, {0, -1, 0}, {1, 0, 0}, 1.f, {0, 1}});
+    bark.vertices.push_back({{12.f, 0.f, 650.f}, {0, -1, 0}, {1, 0, 0}, 1.f, {1, 1}});
+    bark.indices = {b, b + 1, b + 2, b + 1, b + 3, b + 2};
+    return bark;
+}
+
+const FoliageAlphaMask *LookupMask(const std::string &, void *userData)
+{
+    return static_cast<const FoliageAlphaMask *>(userData);
+}
+} // namespace
+
+TEST_CASE("FoliageLodMode None preserves byte-exact default DAG output", "[stage0][dag][foliage-lod]")
+{
+    auto crown = MakeFoliageCrown(32u, false);
+    auto bark = MakeBarkTrunkWithSeam(crown.vertices[0]);
+    DagBuildConfig dflt;
+    DagBuildConfig explicitNone;
+    explicitNone.foliageLodMode = FoliageLodMode::None;
+    explicitNone.foliageTrimEmptyCards = false;
+    const SnanAsset a = build({crown, bark}, dflt);
+    const SnanAsset b = build({crown, bark}, explicitNone);
+    REQUIRE(a.vertices.size() == b.vertices.size());
+    REQUIRE(std::memcmp(a.vertices.data(), b.vertices.data(), a.vertices.size() * sizeof(SnanGpuVertex)) == 0);
+    REQUIRE(a.packedTriangles == b.packedTriangles);
+    REQUIRE(a.clusters.size() == b.clusters.size());
+    REQUIRE(std::memcmp(a.clusters.data(), b.clusters.data(), a.clusters.size() * sizeof(SnanGpuCluster)) == 0);
+    REQUIRE(a.groups.size() == b.groups.size());
+    REQUIRE(std::memcmp(a.groups.data(), b.groups.data(), a.groups.size() * sizeof(SnanGpuGroup)) == 0);
+    REQUIRE(CheckTwoSubmeshTreeLayout(a));
+
+    auto hashAsset = [](const SnanAsset &x) {
+        std::uint64_t h = 14695981039346656037ull;
+        auto mix = [&](const void *data, std::size_t bytes) {
+            const auto *p = static_cast<const std::uint8_t *>(data);
+            for (std::size_t i = 0; i < bytes; ++i)
+            {
+                h ^= p[i];
+                h *= 1099511628211ull;
+            }
+        };
+        mix(x.vertices.data(), x.vertices.size() * sizeof(SnanGpuVertex));
+        mix(x.packedTriangles.data(), x.packedTriangles.size() * sizeof(std::uint32_t));
+        mix(x.clusters.data(), x.clusters.size() * sizeof(SnanGpuCluster));
+        mix(x.groups.data(), x.groups.size() * sizeof(SnanGpuGroup));
+        return h;
+    };
+    const SnanAsset c = build({crown, bark}, dflt);
+    CHECK(hashAsset(a) == hashAsset(c));
+}
+
+TEST_CASE("FoliageLodMode AlphaAwareDilation trims empty cards and clamps blooming dilation", "[stage0][dag][foliage-lod]")
+{
+    // Left half u in [0, 0.5) solid alpha=255, right half u in [0.5, 1.0) empty alpha=0.
+    FoliageAlphaMask cleanMask;
+    FoliageAlphaMip m0{64, 64, std::vector<uint8_t>(64 * 64, 0u)};
+    for (unsigned y = 0; y < 64; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            m0.alpha[y * 64 + x] = 255u;
+    cleanMask.mips.push_back(m0);
+    cleanMask.mips.push_back(m0);
+
+    auto crown = MakeFoliageCrown(32u, true);
+    FoliageAlphaProvider prov{&LookupMask, &cleanMask};
+    DagBuildConfig trimCfg;
+    trimCfg.foliageLodMode = FoliageLodMode::AlphaAwareDilation;
+    trimCfg.foliageTrimEmptyCards = true;
+    SnanAsset trimmed, untrimmed;
+    REQUIRE(BuildSnanAsset({crown}, trimCfg, trimmed, nullptr, &prov));
+    DagBuildConfig baseCfg;
+    baseCfg.foliageLodMode = FoliageLodMode::AlphaAwareDilation;
+    baseCfg.foliageTrimEmptyCards = false;
+    REQUIRE(BuildSnanAsset({crown}, baseCfg, untrimmed, nullptr, &prov));
+    auto countLeafTris = [](const SnanAsset &a) {
+        std::uint32_t t = 0;
+        for (const auto &c : a.clusters)
+            if (c.refinedGroup < 0) t += UnpackClusterTriangleCount(c.packedCounts);
+        return t;
+    };
+    CHECK(countLeafTris(trimmed) == countLeafTris(untrimmed) / 2u);
+    CHECK(HasMonotonicGroups(trimmed));
+
+    // Straddle guard: solid + straddling u=0.50 + empty card; empty must be dropped while straddle survives.
+    auto straddle = MakeFoliageCrown(3u, false);
+    // Card 0: purely solid [0.05, 0.35]; Card 1: straddles u=0.50 [0.45, 0.55]; Card 2: purely empty [0.65, 0.90].
+    straddle.vertices[0].uv = {0.05f, 0.05f}; straddle.vertices[1].uv = {0.35f, 0.05f};
+    straddle.vertices[2].uv = {0.35f, 0.95f}; straddle.vertices[3].uv = {0.05f, 0.95f};
+    straddle.vertices[4].uv = {0.45f, 0.05f}; straddle.vertices[5].uv = {0.55f, 0.05f};
+    straddle.vertices[6].uv = {0.55f, 0.95f}; straddle.vertices[7].uv = {0.45f, 0.95f};
+    straddle.vertices[8].uv = {0.65f, 0.05f}; straddle.vertices[9].uv = {0.90f, 0.05f};
+    straddle.vertices[10].uv = {0.90f, 0.95f}; straddle.vertices[11].uv = {0.65f, 0.95f};
+    SnanAsset straddleTrimmed;
+    REQUIRE(BuildSnanAsset({straddle}, trimCfg, straddleTrimmed, nullptr, &prov));
+    CHECK(countLeafTris(straddleTrimmed) == 4u);
+
+    // Blooming mask (mip 4 coverage = 2x mip 0 coverage) must strictly reduce outward dilation vs clean mask.
+    FoliageAlphaMask bloomMask = cleanMask;
+    bloomMask.mips.resize(5, m0);
+    std::fill(bloomMask.mips[4].alpha.begin(), bloomMask.mips[4].alpha.end(), uint8_t(255));
+    auto disk = cards();
+    disk.material.alphaThreshold = 0.5f;
+    FoliageAlphaProvider cleanProv{&LookupMask, &cleanMask};
+    FoliageAlphaProvider bloomProv{&LookupMask, &bloomMask};
+    // Make UVs cover the solid left half so triangles aren't dropped.
+    for (auto &v : disk.vertices) v.uv = {0.2f, 0.5f};
+    DagBuildConfig noDilateCfg = baseCfg;
+    noDilateCfg.foliageDilationMaxRatio = 0.f;
+    SnanAsset cleanAsset, bloomAsset, noDilateAsset;
+    REQUIRE(BuildSnanAsset({disk}, baseCfg, cleanAsset, nullptr, &cleanProv));
+    REQUIRE(BuildSnanAsset({disk}, baseCfg, bloomAsset, nullptr, &bloomProv));
+    REQUIRE(BuildSnanAsset({disk}, noDilateCfg, noDilateAsset, nullptr, &cleanProv));
+    const float cleanArea = areaAtLevel(cleanAsset, 1u);
+    const float bloomArea = areaAtLevel(bloomAsset, 1u);
+    const float noDilateArea = areaAtLevel(noDilateAsset, 1u);
+    CHECK(cleanArea > noDilateArea * 1.005f);
+    CHECK(cleanArea > bloomArea);
+    CHECK((cleanArea - noDilateArea) > (bloomArea - noDilateArea) * 1.25f);
+}
+
+RawSubmeshInput MakeStalledFoliageCrown(unsigned clumpCount)
+{
+    RawSubmeshInput mesh;
+    mesh.name = "stalled_leaf_crown";
+    mesh.material.flags = kMaterialFlagAlphaTest | kMaterialFlagFoliage | kMaterialFlagDoubleSided;
+    mesh.material.alphaThreshold = 0.5f;
+    mesh.material.diffusePath = "textures/test_leaf.dds";
+    constexpr std::array<V3, 6> dirs{{
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}};
+    for (unsigned ci = 0; ci < clumpCount; ++ci)
+    {
+        const float ang = 2.f * pi * float(ci) / float(clumpCount);
+        const float r = 40.f + float(ci % 5u) * 18.f;
+        const float cx = r * std::cos(ang);
+        const float cy = r * std::sin(ang);
+        const float cz = 350.f + float((ci * 7u) % 24u) * 14.f;
+        const V3 n = dirs[ci % 6u];
+        const V3 up = std::abs(n[2]) < 0.9f ? V3{0, 0, 1} : V3{1, 0, 0};
+        const V3 t1 = {n[1] * up[2] - n[2] * up[1], n[2] * up[0] - n[0] * up[2], n[0] * up[1] - n[1] * up[0]};
+        const V3 t2 = {n[1] * t1[2] - n[2] * t1[1], n[2] * t1[0] - n[0] * t1[2], n[0] * t1[1] - n[1] * t1[0]};
+        const float s = 22.f;
+        const std::array<V3, 3> corners{{
+            {cx + s * t1[0], cy + s * t1[1], cz + s * t1[2]},
+            {cx - 0.5f * s * t1[0] + 0.866f * s * t2[0],
+             cy - 0.5f * s * t1[1] + 0.866f * s * t2[1],
+             cz - 0.5f * s * t1[2] + 0.866f * s * t2[2]},
+            {cx - 0.5f * s * t1[0] - 0.866f * s * t2[0],
+             cy - 0.5f * s * t1[1] - 0.866f * s * t2[1],
+             cz - 0.5f * s * t1[2] - 0.866f * s * t2[2]},
+        }};
+        // 3 distinct normal wedges sharing the exact 3 corner positions force Kind_Locked under Protect.
+        const std::array<V3, 3> wedgeNormals{{n, t1, t2}};
+        for (int w = 0; w < 3; ++w)
+        {
+            const unsigned base = static_cast<unsigned>(mesh.vertices.size());
+            const V3 wn = wedgeNormals[size_t(w)];
+            const V3 wt = wedgeNormals[size_t((w + 1) % 3)];
+            const std::array<std::array<float, 2>, 3> uvs{{{0.05f, 0.05f}, {0.45f, 0.05f}, {0.25f, 0.95f}}};
+            for (int k = 0; k < 3; ++k)
+            {
+                RawVertex rv;
+                rv.position = corners[size_t(k)];
+                rv.normal = wn;
+                rv.tangent = wt;
+                rv.uv = uvs[size_t(k)];
+                mesh.vertices.push_back(rv);
+            }
+            mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2});
+        }
+    }
+    return mesh;
+}
+
+TEST_CASE("FoliageLodMode PreserveAreaCards and AssemblyFallback reduce roots preserving seams", "[stage0][dag][foliage-lod]")
+{
+    auto crown = MakeStalledFoliageCrown(64u);
+    const auto seamPos = crown.vertices[0].position;
+    auto bark = MakeBarkTrunkWithSeam(crown.vertices[0]);
+    FoliageAlphaMask solidMask;
+    solidMask.mips.push_back({8, 8, std::vector<uint8_t>(64, 255u)});
+    FoliageAlphaProvider prov{&LookupMask, &solidMask};
+
+    DagBuildConfig cfgNone, cfgB, cfgC;
+    cfgNone.partitionSize = 4;
+    cfgB.foliageLodMode = FoliageLodMode::PreserveAreaCards;
+    cfgB.partitionSize = 4;
+    cfgC.foliageLodMode = FoliageLodMode::AssemblyFallback;
+    cfgC.partitionSize = 4;
+    cfgC.foliageRootTriTarget = 16u;
+
+    SnanAsset assetNone, assetB, assetC;
+    std::string err;
+    REQUIRE(BuildSnanAsset({crown, bark}, cfgNone, assetNone, &err));
+    INFO(err);
+    REQUIRE(BuildSnanAsset({crown, bark}, cfgB, assetB, &err, &prov));
+    INFO(err);
+    REQUIRE(BuildSnanAsset({crown, bark}, cfgC, assetC, &err, &prov));
+
+    CHECK(ValidateSnanAsset(assetB).ok);
+    CHECK(ValidateSnanAsset(assetC).ok);
+    CHECK(HasMonotonicGroups(assetB));
+    CHECK(HasMonotonicGroups(assetC));
+    CHECK(CheckTwoSubmeshTreeLayout(assetB));
+    CHECK(CheckTwoSubmeshTreeLayout(assetC));
+
+    const auto rootNone = CountRootTris(assetNone, 0u);
+    const auto rootB = CountRootTris(assetB, 0u);
+    const auto rootC = CountRootTris(assetC, 0u);
+    CHECK(rootNone >= 128u);
+    CHECK(rootB < rootNone);
+    CHECK(rootC <= 16u);
+
+    // Cross-submesh locked seam vertex must remain bit-for-bit present in coarse and root clusters, and bark.
+    auto hasExactPos = [](const SnanAsset &a, std::uint32_t subIdx, const V3 &p, bool coarseOnly, bool rootOnly) {
+        const auto &sub = a.submeshes[subIdx];
+        for (std::uint32_t ci = sub.clusterOffset; ci < sub.clusterOffset + sub.clusterCount; ++ci)
+        {
+            const auto &c = a.clusters[ci];
+            if (coarseOnly && c.refinedGroup < 0) continue;
+            if (rootOnly && (UnpackClusterFlags(c.packedMeta) & kClusterFlagTerminalRoot) == 0u) continue;
+            const std::uint16_t vc = UnpackClusterVertexCount(c.packedCounts);
+            for (std::uint16_t k = 0; k < vc; ++k)
+            {
+                const auto &vp = a.vertices[c.vertexOffset + k].pos;
+                if (vp[0] == p[0] && vp[1] == p[1] && vp[2] == p[2]) return true;
+            }
+        }
+        return false;
+    };
+    CHECK(hasExactPos(assetB, 0u, seamPos, true, false));
+    CHECK(hasExactPos(assetB, 0u, seamPos, false, true));
+    CHECK(hasExactPos(assetB, 1u, seamPos, false, false));
+    CHECK(hasExactPos(assetC, 0u, seamPos, true, false));
+    CHECK(hasExactPos(assetC, 0u, seamPos, false, true));
+    CHECK(hasExactPos(assetC, 1u, seamPos, false, false));
+
+    // Cumulative scale cap + AABB envelope clamp must keep all submesh-0 vertices within 3% padded original bounds.
+    V3 envLo{FLT_MAX, FLT_MAX, FLT_MAX}, envHi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto &v : crown.vertices)
+    {
+        for (int ax = 0; ax < 3; ++ax)
+        {
+            envLo[ax] = std::min(envLo[ax], v.position[ax]);
+            envHi[ax] = std::max(envHi[ax], v.position[ax]);
+        }
+    }
+    for (int ax = 0; ax < 3; ++ax)
+    {
+        const float pad = 0.03f * std::max(envHi[ax] - envLo[ax], 1.0f);
+        envLo[ax] -= pad;
+        envHi[ax] += pad;
+    }
+    auto inEnvelope = [&](const SnanAsset &a) {
+        const auto &sub = a.submeshes[0];
+        for (std::uint32_t ci = sub.clusterOffset; ci < sub.clusterOffset + sub.clusterCount; ++ci)
+        {
+            const auto &c = a.clusters[ci];
+            const std::uint16_t vc = UnpackClusterVertexCount(c.packedCounts);
+            for (std::uint16_t k = 0; k < vc; ++k)
+            {
+                const auto &vp = a.vertices[c.vertexOffset + k].pos;
+                for (int ax = 0; ax < 3; ++ax)
+                    if (vp[ax] < envLo[ax] || vp[ax] > envHi[ax]) return false;
+            }
+        }
+        return true;
+    };
+    CHECK(inEnvelope(assetB));
+    CHECK(inEnvelope(assetC));
+}
+
+TEST_CASE("FoliageLodMode AssemblyFallback single-cluster determinism, partial alpha, and null provider",
+          "[stage0][dag][foliage-lod]")
+{
+    // Exact-capacity single-cluster crown (16 disconnected 2-tri cards = 32 tris, 64 verts) forces reallocation
+    // inside allowAssembly; verifies C-1 fix and byte-exact determinism including coneApex/packedCone.
+    auto single = MakeFoliageCrown(16u, false);
+    FoliageAlphaMask halfMask;
+    FoliageAlphaMip hm{16, 16, std::vector<uint8_t>(16 * 16, 0u)};
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            hm.alpha[y * 16 + x] = ((x + y) & 1u) ? 255u : 0u;
+    halfMask.mips.push_back(hm);
+    FoliageAlphaProvider halfProv{&LookupMask, &halfMask};
+
+    DagBuildConfig asmCfg;
+    asmCfg.foliageLodMode = FoliageLodMode::AssemblyFallback;
+    asmCfg.foliageRootTriTarget = 8u;
+    SnanAsset a1, a2;
+    std::string err;
+    REQUIRE(BuildSnanAsset({single}, asmCfg, a1, &err, &halfProv));
+    INFO(err);
+    REQUIRE(BuildSnanAsset({single}, asmCfg, a2, &err, &halfProv));
+    REQUIRE(ValidateSnanAsset(a1).ok);
+    REQUIRE(HasMonotonicGroups(a1));
+    CHECK(CountRootTris(a1, 0u) <= 8u);
+    REQUIRE(a1.vertices.size() == a2.vertices.size());
+    CHECK(std::memcmp(a1.vertices.data(), a2.vertices.data(), a1.vertices.size() * sizeof(SnanGpuVertex)) == 0);
+    CHECK(a1.packedTriangles == a2.packedTriangles);
+    REQUIRE(a1.clusters.size() == a2.clusters.size());
+    CHECK(std::memcmp(a1.clusters.data(), a2.clusters.data(), a1.clusters.size() * sizeof(SnanGpuCluster)) == 0);
+    REQUIRE(a1.groups.size() == a2.groups.size());
+    CHECK(std::memcmp(a1.groups.data(), a2.groups.data(), a1.groups.size() * sizeof(SnanGpuGroup)) == 0);
+
+    // Single-cluster crown + bark seam: baseLocks must keep the cross-submesh seam vertex bit-for-bit
+    // in submesh 0's terminal root cluster even when while(clusters.size() > 1) never runs.
+    auto seamBark = MakeBarkTrunkWithSeam(single.vertices[0]);
+    const auto singleSeamPos = single.vertices[0].position;
+    SnanAsset singleSeam;
+    REQUIRE(BuildSnanAsset({single, seamBark}, asmCfg, singleSeam, &err, &halfProv));
+    INFO(err);
+    CHECK(ValidateSnanAsset(singleSeam).ok);
+    CHECK(HasMonotonicGroups(singleSeam));
+    CHECK(CheckTwoSubmeshTreeLayout(singleSeam));
+    CHECK(CountRootTris(singleSeam, 0u) <= 8u);
+    auto hasExactSubmeshPos = [](const SnanAsset &a, std::uint32_t subIdx, const V3 &p, bool rootOnly) {
+        const auto &sub = a.submeshes[subIdx];
+        for (std::uint32_t ci = sub.clusterOffset; ci < sub.clusterOffset + sub.clusterCount; ++ci)
+        {
+            const auto &c = a.clusters[ci];
+            if (rootOnly && (UnpackClusterFlags(c.packedMeta) & kClusterFlagTerminalRoot) == 0u) continue;
+            const std::uint16_t vc = UnpackClusterVertexCount(c.packedCounts);
+            for (std::uint16_t k = 0; k < vc; ++k)
+            {
+                const auto &vp = a.vertices[c.vertexOffset + k].pos;
+                if (vp[0] == p[0] && vp[1] == p[1] && vp[2] == p[2]) return true;
+            }
+        }
+        return false;
+    };
+    CHECK(hasExactSubmeshPos(singleSeam, 0u, singleSeamPos, true));
+    CHECK(hasExactSubmeshPos(singleSeam, 1u, singleSeamPos, false));
+
+    // M-A (C-1 UAF sentinel): uniform +Z cards guarantee mindp == 1.0 (> 0.1) so meshopt produces a
+    // nonzero coneApex; stale mesh.* pointers in emitGroup(prevRootId) corrupt this cluster's coneApex.
+    auto singleZ = MakeFoliageCrown(16u, false, true);
+    DagBuildConfig noneCfg;
+    SnanAsset noneZ, asmZ;
+    REQUIRE(BuildSnanAsset({singleZ}, noneCfg, noneZ, &err, nullptr));
+    INFO(err);
+    REQUIRE(BuildSnanAsset({singleZ}, asmCfg, asmZ, &err, &halfProv));
+    INFO(err);
+    REQUIRE(noneZ.clusters.size() == 1u);
+    const auto &refC = noneZ.clusters[0];
+    CHECK(std::abs(refC.coneApex[0]) + std::abs(refC.coneApex[1]) + std::abs(refC.coneApex[2]) > 1.0f);
+    CHECK(CountRootTris(asmZ, 0u) <= 8u);
+    const SnanGpuCluster *preAsm = nullptr;
+    std::size_t preAsmCount = 0;
+    for (const auto &c : asmZ.clusters)
+    {
+        if (c.refinedGroup < 0)
+        {
+            preAsm = &c;
+            ++preAsmCount;
+        }
+    }
+    REQUIRE(preAsmCount == 1u);
+    CHECK(std::memcmp(preAsm->coneApex, refC.coneApex, sizeof(refC.coneApex)) == 0);
+    CHECK(preAsm->packedCone == refC.packedCone);
+
+    // Low 2: 6-bin fallback when locked cards exceed foliageRootTriTarget (6 locked tris > target 4).
+    // Must keep ALL 6 hasLock triangles unconditionally and preserve every anchor in the terminal root.
+    auto lockedCrown = MakeFoliageCrown(11u, false, true);
+    RawSubmeshInput multiSeamBark;
+    multiSeamBark.name = "multi_seam_bark";
+    multiSeamBark.material.flags = 0u;
+    for (unsigned ci = 0; ci < 3u; ++ci)
+    {
+        const unsigned base = static_cast<unsigned>(multiSeamBark.vertices.size());
+        RawVertex v0 = lockedCrown.vertices[ci * 4u];
+        v0.normal = {0, -1, 0};
+        v0.uv = {0, 0};
+        multiSeamBark.vertices.push_back(v0);
+        multiSeamBark.vertices.push_back({{float(ci) * 10.f - 10.f, 0.f, 0.f}, {0, -1, 0}, {1, 0, 0}, 1.f, {1, 0}});
+        multiSeamBark.vertices.push_back({{float(ci) * 10.f + 10.f, 0.f, 650.f}, {0, -1, 0}, {1, 0, 0}, 1.f, {0, 1}});
+        multiSeamBark.indices.insert(multiSeamBark.indices.end(), {base, base + 1, base + 2});
+    }
+    DagBuildConfig fallbackCfg = asmCfg;
+    fallbackCfg.foliageRootTriTarget = 4u;
+    SnanAsset lockedAsm;
+    REQUIRE(BuildSnanAsset({lockedCrown, multiSeamBark}, fallbackCfg, lockedAsm, &err, &halfProv));
+    INFO(err);
+    CHECK(ValidateSnanAsset(lockedAsm).ok);
+    CHECK(HasMonotonicGroups(lockedAsm));
+    CHECK(CheckTwoSubmeshTreeLayout(lockedAsm));
+    CHECK(CountRootTris(lockedAsm, 0u) == 6u);
+    for (unsigned ci = 0; ci < 3u; ++ci)
+        CHECK(hasExactSubmeshPos(lockedAsm, 0u, lockedCrown.vertices[ci * 4u].position, true));
+
+    // Partial-alpha and null-provider resilience on PreserveAreaCards and AssemblyFallback.
+    auto crown = MakeStalledFoliageCrown(32u);
+    DagBuildConfig cfgB, cfgC;
+    cfgB.foliageLodMode = FoliageLodMode::PreserveAreaCards;
+    cfgB.partitionSize = 4;
+    cfgC.foliageLodMode = FoliageLodMode::AssemblyFallback;
+    cfgC.partitionSize = 4;
+    cfgC.foliageRootTriTarget = 16u;
+    SnanAsset nullB, nullC;
+    REQUIRE(BuildSnanAsset({crown}, cfgB, nullB, &err, nullptr));
+    INFO(err);
+    REQUIRE(BuildSnanAsset({crown}, cfgC, nullC, &err, nullptr));
+    CHECK(ValidateSnanAsset(nullB).ok);
+    CHECK(ValidateSnanAsset(nullC).ok);
+    CHECK(HasMonotonicGroups(nullB));
+    CHECK(HasMonotonicGroups(nullC));
+    CHECK(CountRootTris(nullC, 0u) <= 16u);
 }

@@ -102,8 +102,10 @@ SnanMaterialRecord materialFor(NifFile &file, NiShape *shape, VertexSettings &ve
         const bool rigidOpaque = (version.IsSK() || version.IsSSE()) && !tree && !alpha && lighting->alpha == 1.f &&
             (f1 & SLSF1_ZBUFFER_TEST) && (f2 & SLSF2_ZBUFFER_WRITE) &&
             !shape->HasSkinInstance() && !shape->IsSkinned() && !dynamic_cast<BSDynamicTriShape *>(shape);
+        // TruePBR patchers can leave OWN_EMIT and its tint after removing the glow map.
+        constexpr uint32_t truePbr = 1u << 23;
         if (rigidOpaque && (f1 & SLSF1_OWN_EMIT) && !(f1 & SLSF1_EXTERNAL_EMITTANCE) &&
-            !(m.flags & kMaterialFlagExternalGlow) &&
+            !(m.flags & kMaterialFlagExternalGlow) && !m.PbrWithoutGlow((f2 & truePbr) != 0) &&
             std::isfinite(lighting->emissiveMultiple) && lighting->emissiveMultiple > 0.01f &&
             std::isfinite(lighting->emissiveColor.x) && std::isfinite(lighting->emissiveColor.y) &&
             std::isfinite(lighting->emissiveColor.z))

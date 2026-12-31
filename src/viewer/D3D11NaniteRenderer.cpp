@@ -12,6 +12,7 @@
 
 #include <DirectXPackedVector.h>
 #include <DDSTextureLoader.h>
+#include <spdlog/spdlog.h>
 
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
@@ -85,7 +86,10 @@ namespace snan::viewer
 
             // Compile lazily so missing extensions or a failed optional
             // permutation cannot invalidate the portable shader set.
-            const D3D_SHADER_MACRO macros[] = {{"SW_ATOMIC64", "1"}, {nullptr, nullptr}};
+            const D3D_SHADER_MACRO macros[] = {
+                {"SW_ATOMIC64", "1"},
+                {nullptr, nullptr}
+            };
             constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
             ComPtr<ID3DBlob> code, errors;
             if (FAILED(D3DCompileFromFile((dir / L"NaniteSwRasterCS.hlsl").c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
@@ -631,6 +635,22 @@ namespace snan::viewer
         m_latestMainStats = {};
         ClearGrass();
         ReleaseSceneBuffers();
+        ReleaseUnifiedVisResources();
+        if (m_materialStream) {
+            m_materialStream->Shutdown();
+            m_materialStream.reset();
+        }
+        for (auto& ps : m_psStreamLit) ps.Reset();
+        m_psStreamNativeMaterial.Reset();
+        for (auto& ps : m_psStreamVisResolve) ps.Reset();
+        for (auto& ps : m_psStreamVisResolveMasked) ps.Reset();
+        for (auto& row : m_psStreamVisBinResolve)
+            for (auto& ps : row) ps.Reset();
+        m_streamedMaterialsActive = false;
+        m_streamedMaterialsShadersCompiled = false;
+        m_materialStreamInitFailed = false;
+        m_diffuseAtlasDim = 128u;
+        m_normalAtlasDim = 128u;
         for (GpuBuffer* b : { &m_workState, &m_stats, &m_candidates, &m_clusterScratch,
                               &m_phase2Instances, &m_indirectArgs, &m_visibleTris, &m_swSurvivors, &m_visDepth, &m_visPayload, &m_visPacked }) {
             *b = GpuBuffer{};
@@ -789,16 +809,34 @@ namespace snan::viewer
         m_csSwDepth.Reset();
         m_csSwPayload.Reset();
         m_csSwPacked.Reset();
-        m_nvapiProbed = m_packedRaster = m_indexedCoverage = false;
+        m_csHybridCullMasked.Reset();
+        m_csSwDepthMasked.Reset();
+        m_csSwPayloadMasked.Reset();
+        m_csSwPackedMasked.Reset();
+        m_nvapiProbed = m_swMaskedProbed = m_swMaskedCompiled = m_packedRaster = m_indexedCoverage = false;
         for (auto& ps : m_psVisResolve) ps.Reset();
+        for (auto& ps : m_psVisResolveMasked) ps.Reset();
         for (auto& row : m_psInspect) for (auto& ps : row) ps.Reset();
         for (auto& ps : m_psInspectResolve) ps.Reset();
+        for (auto& ps : m_psInspectResolveMasked) ps.Reset();
         m_psWipe.Reset();
-        m_softwareRaster = false;
+        m_softwareRaster = m_softwareRasterMasked = false;
         m_csEmitTriangles.Reset();
         m_csBucketPrefix.Reset();
         m_csClusterCull.Reset();
         m_csGroupCull.Reset();
+        m_csBvhInstanceCull.Reset();
+        m_csBvhTraverse.Reset();
+        m_bvhNodes = {};
+        m_bvhRoots = {};
+        m_assetBvhMeta = {};
+        m_bvhStats = {};
+        m_bvhStatsStaging.Reset();
+        m_bvhShadersCompiled = false;
+        m_bvhSceneReady = false;
+        m_bvhRanLastFrame = false;
+        m_gpuBvhActiveThisFrame = false;
+        m_bvhFallbackReason.clear();
         m_csSunCull.Reset();
         m_csSunCount.Reset();
         m_csSunArgs.Reset();
@@ -1101,6 +1139,87 @@ namespace snan::viewer
             }
         }
 
+        if (m_config.unifiedVisBuffer) {
+            const bool visResolveDirty = drawChanged || shouldCompile(L"NaniteVisBinResolve.hlsl");
+            const char* binNames[4] = { "0", "1", "2", "3" };
+            auto addVisJob = [&](ShaderKind kind, const wchar_t* file, const char* entry, const char* target,
+                                 std::vector<std::pair<const char*, const char*>> macros,
+                                 ComPtr<ID3D11ComputeShader>* dstCs, ComPtr<ID3D11VertexShader>* dstVs,
+                                 ComPtr<ID3D11PixelShader>* dstPs, bool force = false) {
+                if (!force && !shouldCompile(file)) return;
+                jobs.push_back(ShaderJob{ kind, file, {}, entry, target, std::move(macros), dstCs, dstVs, dstPs });
+            };
+            addVisJob(ShaderKind::VS, L"NaniteVisWrite.hlsl", "VisWriteVS", "vs_5_0", { { "NANITE_INDEXED", "1" } }, nullptr, std::addressof(m_vsVisWrite), nullptr);
+            addVisJob(ShaderKind::PS, L"NaniteVisWrite.hlsl", "VisWritePS", "ps_5_0", { { "NANITE_INDEXED", "1" } }, nullptr, nullptr, std::addressof(m_psVisWrite));
+            addVisJob(ShaderKind::PS, L"NaniteVisWrite.hlsl", "VisMergePS", "ps_5_0", { { "NANITE_INDEXED", "1" } }, nullptr, nullptr, std::addressof(m_psVisMerge));
+            addVisJob(ShaderKind::CS, L"NaniteVisTileClassifyCS.hlsl", "VisTileClassifyCS", "cs_5_0", { { "NANITE_INDEXED", "1" } }, std::addressof(m_csVisTileClassify), nullptr, nullptr);
+            addVisJob(ShaderKind::CS, L"NaniteVisTileClassifyCS.hlsl", "VisTileBuildArgsCS", "cs_5_0", { { "NANITE_INDEXED", "1" }, { "VIS_BUILD_ARGS", "1" } }, std::addressof(m_csVisTileBuildArgs), nullptr, nullptr);
+            addVisJob(ShaderKind::VS, L"NaniteVisBinResolve.hlsl", "VisTileVS", "vs_5_0", { { "NANITE_INDEXED", "1" }, { "VIS_MATERIAL_BIN", "0" } }, nullptr, std::addressof(m_vsVisTile), nullptr, visResolveDirty);
+            for (int b = 0; b < 4; ++b) {
+                for (int mode = 0; mode < 3; ++mode) {
+                    addVisJob(ShaderKind::PS, L"NaniteVisBinResolve.hlsl", "VisBinResolvePS", "ps_5_0",
+                        { { "NANITE_INDEXED", "1" }, { "VIS_MATERIAL_BIN", binNames[b] },
+                          { "NANITE_GBUFFER", mode != 0 ? "1" : "0" }, { "NANITE_MATERIAL", mode == 2 ? "1" : "0" } },
+                        nullptr, nullptr, std::addressof(m_psVisBinResolve[b][mode]), visResolveDirty);
+                }
+                for (int mat = 0; mat < 2; ++mat) {
+                    addVisJob(ShaderKind::PS, L"NaniteVisBinResolve.hlsl", "VisBinResolvePS", "ps_5_0",
+                        { { "NANITE_INDEXED", "1" }, { "VIS_MATERIAL_BIN", binNames[b] },
+                          { "NANITE_GBUFFER", "1" }, { "NANITE_MATERIAL", mat != 0 ? "1" : "0" }, { "NANITE_INSPECT", "1" } },
+                        nullptr, nullptr, std::addressof(m_psVisBinInspect[b][mat]), visResolveDirty);
+                }
+            }
+        }
+
+        if (m_config.streamedMaterials) {
+            const bool visLegacyDirty = drawChanged || shouldCompile(L"NaniteVisResolve.hlsl");
+            const bool visResolveDirty = drawChanged || shouldCompile(L"NaniteVisBinResolve.hlsl");
+            const char* binNames[4] = { "0", "1", "2", "3" };
+            auto addStreamPs = [&](const wchar_t* file, const char* entry,
+                                   std::vector<std::pair<const char*, const char*>> macros,
+                                   ComPtr<ID3D11PixelShader>* dstPs, bool force = false) {
+                if (!force && !shouldCompile(file)) return;
+                jobs.push_back(ShaderJob{ ShaderKind::PS, file, {}, entry, "ps_5_0", std::move(macros), nullptr, nullptr, dstPs });
+            };
+            for (int g = 0; g < 2; ++g) {
+                addStreamPs(L"NaniteDraw.hlsl", "PSMain",
+                    { { "NANITE_GBUFFER", g != 0 ? "1" : "0" }, { "NANITE_ALPHA_TEST", "0" },
+                      { "NANITE_LIT_MAIN", "1" }, { "NANITE_STREAMED_MATERIALS", "1" } },
+                    std::addressof(m_psStreamLit[g]));
+            }
+            addStreamPs(L"NaniteDraw.hlsl", "PSMain",
+                { { "NANITE_GBUFFER", "1" }, { "NANITE_ALPHA_TEST", "0" },
+                  { "NANITE_LIT_MAIN", "1" }, { "NANITE_MATERIAL", "1" }, { "NANITE_STREAMED_MATERIALS", "1" } },
+                std::addressof(m_psStreamNativeMaterial));
+            for (int mode = 0; mode < 3; ++mode) {
+                addStreamPs(L"NaniteVisResolve.hlsl", "VisResolvePS",
+                    { { "NANITE_GBUFFER", mode != 0 ? "1" : "0" }, { "NANITE_MATERIAL", mode == 2 ? "1" : "0" },
+                      { "NANITE_STREAMED_MATERIALS", "1" } },
+                    std::addressof(m_psStreamVisResolve[mode]), visLegacyDirty);
+            }
+            if (m_config.unifiedVisBuffer) {
+                for (int b = 0; b < 4; ++b) {
+                    for (int mode = 0; mode < 3; ++mode) {
+                        addStreamPs(L"NaniteVisBinResolve.hlsl", "VisBinResolvePS",
+                            { { "NANITE_INDEXED", "1" }, { "VIS_MATERIAL_BIN", binNames[b] },
+                              { "NANITE_GBUFFER", mode != 0 ? "1" : "0" }, { "NANITE_MATERIAL", mode == 2 ? "1" : "0" },
+                              { "NANITE_STREAMED_MATERIALS", "1" } },
+                            std::addressof(m_psStreamVisBinResolve[b][mode]), visResolveDirty);
+                    }
+                }
+            }
+        }
+
+        if (m_config.gpuBvhCull) {
+            if (shouldCompile(L"NaniteBvhCullCS.hlsl")) {
+                const char* idxVal = m_config.indexedObjects ? "1" : "0";
+                jobs.push_back(ShaderJob{ ShaderKind::CS, L"NaniteBvhCullCS.hlsl", {}, "BvhInstanceCullCS", "cs_5_0",
+                    { { "NANITE_INDEXED", idxVal } }, std::addressof(m_csBvhInstanceCull), nullptr, nullptr });
+                jobs.push_back(ShaderJob{ ShaderKind::CS, L"NaniteBvhCullCS.hlsl", {}, "BvhTraverseCS", "cs_5_0",
+                    { { "NANITE_INDEXED", idxVal } }, std::addressof(m_csBvhTraverse), nullptr, nullptr });
+            }
+        }
+
         const bool reloadTerrain = m_virtualTerrain && (shouldCompile(L"VirtualTerrain.hlsl") ||
             (m_virtualTerrain->HasMaterials() && shouldCompile(L"VirtualTerrainMaterial.hlsli")));
         if (jobs.empty() && !reloadTerrain) {
@@ -1187,10 +1306,30 @@ namespace snan::viewer
             else if (j.kind == ShaderKind::VS) *j.dstVs = std::move(createdVs[i]);
             else *j.dstPs = std::move(createdPs[i]);
         }
+        if (m_config.unifiedVisBuffer) {
+            m_unifiedVisShadersCompiled = true;
+        }
+        if (m_config.streamedMaterials) {
+            m_streamedMaterialsShadersCompiled = true;
+        }
+        if (m_config.gpuBvhCull) {
+            m_bvhShadersCompiled = true;
+        }
         m_distantSun.valid = false;
         if (shouldCompile(L"NaniteSwRasterCS.hlsl")) {
             m_csSwPacked.Reset();
             m_nvapiProbed = false;
+        }
+        if ((m_swMaskedCompiled || m_swMaskedProbed) && (headersChanged || shouldCompile(L"NaniteCullCS.hlsl") ||
+            shouldCompile(L"NaniteSwRasterCS.hlsl") || shouldCompile(L"NaniteVisResolve.hlsl") || drawChanged)) {
+            m_csHybridCullMasked.Reset();
+            m_csSwDepthMasked.Reset();
+            m_csSwPayloadMasked.Reset();
+            m_csSwPackedMasked.Reset();
+            for (auto& ps : m_psVisResolveMasked) ps.Reset();
+            for (auto& ps : m_psStreamVisResolveMasked) ps.Reset();
+            for (auto& ps : m_psInspectResolveMasked) ps.Reset();
+            m_swMaskedCompiled = m_swMaskedProbed = false;
         }
         m_shaderHashes = std::move(newHashes);
         return true;
@@ -1622,6 +1761,11 @@ namespace snan::viewer
         m_visDepth = {};
         m_visPayload = {};
         m_visPacked = {};
+        m_unifiedVisIdSrv.Reset();
+        m_unifiedVisIdRtv.Reset();
+        m_unifiedVisIdTex.Reset();
+        m_visTileLists = {};
+        m_visMaxTiles = 0;
         m_colorRtv.Reset();
         m_colorTex.Reset();
         m_distantColorSrv.Reset();
@@ -1861,9 +2005,13 @@ namespace snan::viewer
         m_diskStore.reset();
         for (GpuBuffer* b : { &m_vertices, &m_triangles, &m_clusters, &m_groups, &m_assets,
                               &m_levels, &m_sortedGroups, &m_instances, &m_instanceBounds, &m_materials,
-                              &m_cellMask, &m_residency }) {
+                              &m_cellMask, &m_residency, &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta, &m_bvhStats }) {
             *b = GpuBuffer{};
         }
+        m_bvhStatsStaging.Reset();
+        m_bvhSceneReady = false;
+        m_bvhRanLastFrame = false;
+        m_bvhFallbackReason.clear();
         m_cellBits.clear();
         m_cellWords = m_conditionWords = m_instanceMaskOffset = m_instanceMaskWords = 0;
         m_cellCount = 0;
@@ -1912,7 +2060,9 @@ namespace snan::viewer
                             r.m_summary, r.m_sceneCommitted, r.m_originalBatches,
                             r.m_animatedInstances, r.m_lastAnimTime, r.m_animDirty,
                             r.m_formInstances, r.m_persistentRefs, r.m_hiddenInstances,
-                            r.m_objectPlacements, r.m_objectHandoff, r.m_objectDissolve);
+                            r.m_objectPlacements, r.m_objectHandoff, r.m_objectDissolve,
+                            r.m_bvhNodes, r.m_bvhRoots, r.m_assetBvhMeta, r.m_bvhStats,
+                            r.m_bvhStatsStaging, r.m_bvhSceneReady, r.m_bvhRanLastFrame, r.m_bvhFallbackReason);
         };
         auto incoming = resources(source);
         resources(*this).swap(incoming);
@@ -2136,6 +2286,7 @@ namespace snan::viewer
             assetMaterialCount.push_back(static_cast<std::uint32_t>(mats.size()));
             const auto& slices = m_pendingAssets[ai].diffuseSlices;
             for (std::size_t mi = 0; mi < mats.size(); ++mi) {
+                mats[mi].RepairLegacyPbrEmission();
                 const auto& m = mats[mi];
                 NaniteMaterialGpu gm{};
                 std::memcpy(gm.baseColor, m.baseColor, sizeof(gm.baseColor));
@@ -2539,6 +2690,277 @@ namespace snan::viewer
             return false;
         }
 
+        // Part 3A: Opt-in GPU hierarchical BVH node/root forest validation & upload.
+        // Any malformed BVH falls back cleanly to flat culling rather than aborting CommitScene (M5).
+        m_bvhNodes = {};
+        m_bvhRoots = {};
+        m_assetBvhMeta = {};
+        m_bvhStats = {};
+        m_bvhStatsStaging.Reset();
+        m_bvhSceneReady = false;
+        m_bvhRanLastFrame = false;
+        m_bvhFallbackReason.clear();
+        std::uint64_t bvhGpuBytes = 0ull;
+        if (m_config.gpuBvhCull) {
+            auto buildBvh = [&](std::string& bvhErr) -> bool {
+                std::vector<SnanGpuBvhNode> allBvhNodes;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> allBvhRoots;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> allAssetBvhMeta;
+                allAssetBvhMeta.reserve(m_pendingAssets.size());
+
+                auto finiteSphere = [](const float c[3], float r) {
+                    return std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) &&
+                           std::isfinite(r) && r >= 0.0f;
+                };
+                auto expandSphere = [](SnanGpuBvhNode& dst, const float c[3], float r) {
+                    const float dx = c[0] - dst.center[0];
+                    const float dy = c[1] - dst.center[1];
+                    const float dz = c[2] - dst.center[2];
+                    dst.radius = std::max(dst.radius, std::sqrt(dx * dx + dy * dy + dz * dz) + r);
+                };
+                auto groupMinRefined = [&](const SnanAsset& a, std::uint32_t gi) -> float {
+                    const auto& grp = a.groups[gi];
+                    float mn = FLT_MAX;
+                    for (std::uint32_t ci = 0u; ci < grp.clusterCount; ++ci) {
+                        const auto& cl = a.clusters[grp.clusterOffset + ci];
+                        const float re = cl.refinedGroup < 0 ? 0.0f : a.groups[static_cast<std::size_t>(cl.refinedGroup)].error;
+                        mn = std::min(mn, re);
+                    }
+                    return grp.clusterCount ? mn : 0.0f;
+                };
+
+                for (std::size_t ai = 0; ai < m_pendingAssets.size(); ++ai) {
+                    const SnanAsset& a = m_pendingAssets[ai].asset;
+                    const std::uint32_t gBase = assetsGpu[ai].groupOffset;
+                    const std::uint32_t bvhBase = static_cast<std::uint32_t>(allBvhNodes.size());
+                    const std::uint32_t rootOffset = static_cast<std::uint32_t>(allBvhRoots.size());
+
+                    if (a.bvhNodes.empty()) {
+                        for (std::uint32_t gi = 0u; gi < a.groups.size(); ++gi) {
+                            const auto& grp = a.groups[gi];
+                            if (!finiteSphere(grp.center, grp.radius) || !std::isfinite(grp.error) || grp.error < 0.0f) {
+                                bvhErr = "GPU BVH: non-finite or negative group bounds/error.";
+                                return false;
+                            }
+                            SnanGpuBvhNode leaf{};
+                            std::copy_n(grp.center, 3, leaf.center);
+                            leaf.radius = grp.radius;
+                            leaf.error = grp.error;
+                            leaf.groupIndex = static_cast<std::int32_t>(gBase + gi);
+                            for (std::uint32_t ci = 0u; ci < grp.clusterCount; ++ci) {
+                                const auto& cl = a.clusters[grp.clusterOffset + ci];
+                                if (!finiteSphere(cl.center, cl.radius)) {
+                                    bvhErr = "GPU BVH: non-finite or negative cluster bounds.";
+                                    return false;
+                                }
+                                expandSphere(leaf, cl.center, cl.radius);
+                            }
+                            const std::uint32_t nodeIdx = static_cast<std::uint32_t>(allBvhNodes.size());
+                            allBvhNodes.push_back(leaf);
+                            allBvhRoots.emplace_back(nodeIdx, std::bit_cast<std::uint32_t>(groupMinRefined(a, gi)));
+                        }
+                    } else {
+                        if (a.submeshes.empty()) {
+                            bvhErr = "GPU BVH: asset has bvhNodes without submesh records.";
+                            return false;
+                        }
+                        std::vector<SnanGpuBvhNode> localNodes = a.bvhNodes;
+                        std::vector<std::uint8_t> nodeState(localNodes.size(), 0u); // 0=unvisited, 1=active, 2=done
+                        std::vector<std::uint32_t> groupSeen(a.groups.size(), 0u);
+                        std::vector<float> nodeMinRef(localNodes.size(), FLT_MAX);
+                        std::vector<std::uint32_t> nodePeakStack(localNodes.size(), 1u);
+                        std::vector<std::uint32_t> localRoots;
+
+                        for (const auto& sm : a.submeshes) {
+                            if (static_cast<std::uint64_t>(sm.bvhNodeOffset) + sm.bvhNodeCount > localNodes.size() ||
+                                sm.levelCount > sm.bvhNodeCount) {
+                                bvhErr = "GPU BVH: submesh bvhNode range out of bounds.";
+                                return false;
+                            }
+                            for (std::uint32_t l = 0u; l < sm.levelCount; ++l) {
+                                const std::uint32_t rIdx = sm.bvhNodeOffset + l;
+                                const auto& rn = localNodes[rIdx];
+                                if (rn.groupIndex < 0 && rn.childCount == 0u) {
+                                    continue; // Skip explicit empty MiniDagBuilder level root.
+                                }
+                                localRoots.push_back(rIdx);
+                            }
+                        }
+
+                        struct Frame { std::uint32_t idx; std::uint32_t depth; bool post; };
+                        std::vector<Frame> stack;
+                        for (const std::uint32_t rIdx : localRoots) {
+                            stack.push_back({ rIdx, 1u, false });
+                            while (!stack.empty()) {
+                                const Frame fr = stack.back();
+                                stack.pop_back();
+                                if (fr.idx >= localNodes.size()) {
+                                    bvhErr = "GPU BVH: node index out of bounds.";
+                                    return false;
+                                }
+                                if (fr.depth > 64u) {
+                                    bvhErr = "GPU BVH: traversal depth exceeds SM5.0 stack limit (64).";
+                                    return false;
+                                }
+                                auto& n = localNodes[fr.idx];
+                                if (fr.post) {
+                                    nodeState[fr.idx] = 2u;
+                                    float minRef = FLT_MAX;
+                                    float maxChildErr = 0.0f;
+                                    std::uint32_t peakStack = n.childCount;
+                                    for (std::uint32_t c = 0u; c < n.childCount; ++c) {
+                                        const auto& ch = localNodes[n.childOffset + c];
+                                        expandSphere(n, ch.center, ch.radius);
+                                        minRef = std::min(minRef, nodeMinRef[n.childOffset + c]);
+                                        maxChildErr = std::max(maxChildErr, ch.error);
+                                        peakStack = std::max(peakStack, c + nodePeakStack[n.childOffset + c]);
+                                    }
+                                    if (!std::isfinite(n.radius) || n.error < maxChildErr * (1.0f - 1e-5f)) {
+                                        bvhErr = "GPU BVH: internal node error lower than child error or radius non-finite (M3).";
+                                        return false;
+                                    }
+                                    if (peakStack > 64u) {
+                                        bvhErr = "GPU BVH: peak traversal stack occupancy exceeds SM5.0 limit of 64 (M4).";
+                                        return false;
+                                    }
+                                    nodePeakStack[fr.idx] = peakStack;
+                                    nodeMinRef[fr.idx] = (minRef == FLT_MAX) ? 0.0f : minRef;
+                                    continue;
+                                }
+                                if (nodeState[fr.idx] == 1u) {
+                                    bvhErr = "GPU BVH: cycle detected in bvhNodes.";
+                                    return false;
+                                }
+                                if (nodeState[fr.idx] == 2u) {
+                                    bvhErr = "GPU BVH: duplicate visit / shared node detected in bvhNodes.";
+                                    return false;
+                                }
+                                if (!finiteSphere(n.center, n.radius) || !std::isfinite(n.error) || n.error < 0.0f) {
+                                    bvhErr = "GPU BVH: non-finite or negative node bounds/error (M3).";
+                                    return false;
+                                }
+                                if (n.groupIndex >= 0) {
+                                    if (n.childCount != 0u || static_cast<std::size_t>(n.groupIndex) >= a.groups.size()) {
+                                        bvhErr = "GPU BVH: invalid leaf node groupIndex or childCount.";
+                                        return false;
+                                    }
+                                    const auto gi = static_cast<std::uint32_t>(n.groupIndex);
+                                    ++groupSeen[gi];
+                                    const auto& grp = a.groups[gi];
+                                    if (!finiteSphere(grp.center, grp.radius) || !std::isfinite(grp.error) || grp.error < 0.0f ||
+                                        n.error < grp.error * (1.0f - 1e-5f)) {
+                                        bvhErr = "GPU BVH: leaf node error lower than group error or group bounds non-finite (M3).";
+                                        return false;
+                                    }
+                                    expandSphere(n, grp.center, grp.radius);
+                                    for (std::uint32_t ci = 0u; ci < grp.clusterCount; ++ci) {
+                                        const auto& cl = a.clusters[grp.clusterOffset + ci];
+                                        if (!finiteSphere(cl.center, cl.radius)) {
+                                            bvhErr = "GPU BVH: non-finite or negative cluster bounds (M3).";
+                                            return false;
+                                        }
+                                        expandSphere(n, cl.center, cl.radius);
+                                    }
+                                    if (!std::isfinite(n.radius)) {
+                                        bvhErr = "GPU BVH: expanded leaf radius non-finite (M3).";
+                                        return false;
+                                    }
+                                    nodePeakStack[fr.idx] = 1u;
+                                    nodeMinRef[fr.idx] = groupMinRefined(a, gi);
+                                    nodeState[fr.idx] = 2u;
+                                } else {
+                                    if (n.childCount == 0u ||
+                                        static_cast<std::uint64_t>(n.childOffset) + n.childCount > localNodes.size()) {
+                                        bvhErr = "GPU BVH: internal node child range out of bounds.";
+                                        return false;
+                                    }
+                                    if (n.childCount > 64u) {
+                                        bvhErr = "GPU BVH: node childCount exceeds SM5.0 stack limit of 64 (M4).";
+                                        return false;
+                                    }
+                                    nodeState[fr.idx] = 1u;
+                                    stack.push_back({ fr.idx, fr.depth, true });
+                                    for (std::uint32_t c = 0u; c < n.childCount; ++c) {
+                                        stack.push_back({ n.childOffset + c, fr.depth + 1u, false });
+                                    }
+                                }
+                            }
+                        }
+
+                        for (std::size_t gi = 0; gi < groupSeen.size(); ++gi) {
+                            if (groupSeen[gi] != 1u) {
+                                bvhErr = "GPU BVH: group coverage mismatch (expected each group visited exactly once).";
+                                return false;
+                            }
+                        }
+
+                        for (auto& n : localNodes) {
+                            if (n.groupIndex >= 0) {
+                                n.groupIndex += static_cast<std::int32_t>(gBase);
+                            } else if (n.childCount > 0u) {
+                                n.childOffset += bvhBase;
+                            }
+                            allBvhNodes.push_back(n);
+                        }
+                        for (const std::uint32_t rIdx : localRoots) {
+                            allBvhRoots.emplace_back(bvhBase + rIdx, std::bit_cast<std::uint32_t>(nodeMinRef[rIdx]));
+                        }
+                    }
+
+                    const std::uint32_t rootCount = static_cast<std::uint32_t>(allBvhRoots.size()) - rootOffset;
+                    allAssetBvhMeta.emplace_back(rootOffset, rootCount);
+                }
+
+                if (allBvhNodes.size() > 0x7FFFFFFFull) {
+                    bvhErr = "GPU BVH: node count exceeds 31-bit traversal stack encoding.";
+                    return false;
+                }
+                if (allBvhNodes.empty()) {
+                    allBvhNodes.push_back(SnanGpuBvhNode{});
+                }
+                if (allBvhRoots.empty()) {
+                    allBvhRoots.emplace_back(0u, 0u);
+                }
+                if (allAssetBvhMeta.empty()) {
+                    allAssetBvhMeta.emplace_back(0u, 0u);
+                }
+
+                const bool bvhOk =
+                    CreateStructuredBuffer(m_bvhNodes, sizeof(SnanGpuBvhNode), static_cast<std::uint32_t>(allBvhNodes.size()), allBvhNodes.data(), false, &bvhErr) &&
+                    CreateStructuredBuffer(m_bvhRoots, 8u, static_cast<std::uint32_t>(allBvhRoots.size()), allBvhRoots.data(), false, &bvhErr) &&
+                    CreateStructuredBuffer(m_assetBvhMeta, 8u, static_cast<std::uint32_t>(allAssetBvhMeta.size()), allAssetBvhMeta.data(), false, &bvhErr) &&
+                    CreateRawBuffer(m_bvhStats, 32u, true, false, false, &bvhErr);
+                if (!bvhOk) {
+                    return false;
+                }
+                D3D11_BUFFER_DESC stgDesc{};
+                stgDesc.ByteWidth = 32u;
+                stgDesc.Usage = D3D11_USAGE_STAGING;
+                stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(m_device->CreateBuffer(&stgDesc, nullptr, m_bvhStatsStaging.ReleaseAndGetAddressOf()))) {
+                    bvhErr = "Failed to create BVH stats staging buffer.";
+                    return false;
+                }
+                bvhGpuBytes = allBvhNodes.size() * sizeof(SnanGpuBvhNode) +
+                              allBvhRoots.size() * 8u + allAssetBvhMeta.size() * 8u + 32u;
+                return true;
+            };
+
+            std::string bvhErr;
+            if (buildBvh(bvhErr)) {
+                m_bvhSceneReady = true;
+            } else {
+                m_bvhNodes = {};
+                m_bvhRoots = {};
+                m_assetBvhMeta = {};
+                m_bvhStats = {};
+                m_bvhStatsStaging.Reset();
+                m_bvhSceneReady = false;
+                m_bvhFallbackReason = bvhErr;
+                bvhGpuBytes = 0ull;
+            }
+        }
+
         m_summary = SceneGpuSummary{};
         m_summary.assetCount = static_cast<std::uint32_t>(assetsGpu.size());
         m_summary.instanceCount = m_instanceCount;
@@ -2551,8 +2973,11 @@ namespace snan::viewer
         m_summary.streaming = streaming;
         m_summary.staticGeometryBytes = staticGeometryBytes;
         m_summary.geometryBytes = streaming
-            ? (static_cast<std::uint64_t>(m_stream.pinnedVertices) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotVertices) * sizeof(SnanGpuVertex) +
-              (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotTriangles) * 4u
+            ? (m_stream.compact
+                   ? (static_cast<std::uint64_t>(m_stream.pinnedVertices) + m_stream.poolVertices) * sizeof(SnanGpuVertex) +
+                     (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + m_stream.poolTriangles) * 4u
+                   : (static_cast<std::uint64_t>(m_stream.pinnedVertices) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotVertices) * sizeof(SnanGpuVertex) +
+                     (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotTriangles) * 4u)
             : staticGeometryBytes;
         const std::uint64_t streamingOverheadBytes = streaming
             ? static_cast<std::uint64_t>(m_stream.residencyBits.size()) * 4u + static_cast<std::uint64_t>(m_stream.groupWords) * 16u * (1u + kQueryRingSize) +
@@ -2561,7 +2986,7 @@ namespace snan::viewer
         m_summary.visibleTriangleBytes = std::uint64_t(m_config.PhysicalTriangleCapacity()) * (m_config.indexedObjects ? 12u : 8u);
         m_summary.candidateBytes = std::uint64_t(m_config.candidateCapacity) * 16u;
         m_summary.clusterScratchBytes = std::uint64_t(std::max(m_config.chunkCapacity, m_config.survivorCapacity)) * 16u;
-        m_summary.gpuBytes = m_summary.geometryBytes + streamingOverheadBytes + clusters.size() * sizeof(SnanGpuCluster) +
+        m_summary.gpuBytes = m_summary.geometryBytes + streamingOverheadBytes + bvhGpuBytes + clusters.size() * sizeof(SnanGpuCluster) +
                              groups.size() * sizeof(SnanGpuGroup) +
                              instances.size() * sizeof(NaniteInstanceGpu) + bounds.size() * sizeof(InstanceBoundsGpu) +
                              m_summary.clusterScratchBytes + m_summary.candidateBytes + m_summary.visibleTriangleBytes;
@@ -2738,10 +3163,27 @@ namespace snan::viewer
                SUCCEEDED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &m_cellWater));
     }
 
+    namespace {
+        UINT QuerySrvMinDim(ID3D11ShaderResourceView* srv, UINT fallback = 128u) noexcept
+        {
+            if (!srv) return fallback;
+            ComPtr<ID3D11Resource> res;
+            srv->GetResource(res.ReleaseAndGetAddressOf());
+            ComPtr<ID3D11Texture2D> tex;
+            if (!res || FAILED(res.As(&tex)) || !tex) return fallback;
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            const UINT dim = std::min(td.Width, td.Height);
+            return dim > 0u ? dim : fallback;
+        }
+    }
+
     void D3D11NaniteRenderer::SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow)
     {
         m_normalAtlasSrv = primary;
         m_normalOverflowSrv = overflow;
+        m_normalAtlasDim = QuerySrvMinDim(primary, 128u);
+        if (m_materialStream) m_materialStream->SetFallbackDims(m_diffuseAtlasDim, m_normalAtlasDim);
     }
 
     void D3D11NaniteRenderer::SetDiffuseAtlas(ID3D11ShaderResourceView* atlasSrv, ID3D11ShaderResourceView* overflowSrv)
@@ -2750,6 +3192,8 @@ namespace snan::viewer
             m_distantSun.valid = false;
         m_diffuseAtlasSrv = atlasSrv;
         m_overflowAtlasSrv = overflowSrv;
+        m_diffuseAtlasDim = QuerySrvMinDim(atlasSrv, 128u);
+        if (m_materialStream) m_materialStream->SetFallbackDims(m_diffuseAtlasDim, m_normalAtlasDim);
     }
 
     void D3D11NaniteRenderer::SetGlowAtlas(ID3D11ShaderResourceView* glowSrv)
@@ -3632,7 +4076,19 @@ namespace snan::viewer
     void D3D11NaniteRenderer::RunCullPhase(std::uint32_t phase, const OriginalBatch* originals)
     {
         const bool p2 = phase == 2u;
+        const bool bvhActive = m_gpuBvhActiveThisFrame && !originals;
+        if (originals) {
+            m_bvhRanLastFrame = false;
+        } else if (!p2) {
+            m_bvhRanLastFrame = bvhActive;
+        }
         ID3D11Buffer* argsBuf = m_indirectArgs.buffer.Get();
+        ID3D11ShaderResourceView* bvhSrvs[3] = { m_bvhNodes.srv.Get(), m_bvhRoots.srv.Get(), m_assetBvhMeta.srv.Get() };
+        ID3D11ShaderResourceView* nullBvhSrvs[3] = {};
+        if (bvhActive && !p2 && m_bvhStats.uav) {
+            const UINT zeros[4] = { 0u, 0u, 0u, 0u };
+            m_context->ClearUnorderedAccessViewUint(m_bvhStats.uav.Get(), zeros);
+        }
 
         // 1. Instance cull. Both phases use the same instance bounds.
         if (originals) {
@@ -3643,9 +4099,20 @@ namespace snan::viewer
         } else if (!p2) {
             SetDispatchConstants(1u, {});
             BindCullResources(false);
-            m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+            if (bvhActive) {
+                m_context->CSSetShaderResources(12, 3, bvhSrvs);
+                ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
+                m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
+                m_context->CSSetShader(m_csBvhInstanceCull.Get(), nullptr, 0);
+            } else {
+                m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+            }
             Dispatch2D((m_instanceCount + 63u) / 64u);
             if (m_frame.geometryOptions & 2u) {
+                if (bvhActive) {
+                    m_context->CSSetShaderResources(12, 3, nullBvhSrvs);
+                    BindCullResources(false);
+                }
                 const auto& t = m_stream.lead;
                 const auto& q = m_stream.inverseTurn;
                 SetDispatchConstants(1u, { std::bit_cast<UINT>(t.x), std::bit_cast<UINT>(t.y), std::bit_cast<UINT>(t.z),
@@ -3657,19 +4124,36 @@ namespace snan::viewer
             BuildIndirectArgs(ws::kP2Instances, m_phase2InstanceCapacity, 64u, args::kP2InstanceCull);
             SetDispatchConstants(2u, {});
             BindCullResources(false);
-            m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+            if (bvhActive) {
+                m_context->CSSetShaderResources(12, 3, bvhSrvs);
+                ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
+                m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
+                m_context->CSSetShader(m_csBvhInstanceCull.Get(), nullptr, 0);
+            } else {
+                m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+            }
             m_context->DispatchIndirect(argsBuf, args::kP2InstanceCull);
             ++m_dispatchesLastFrame;
         }
 
-        // 2. Group cull (one thread group per chunk).
+        // 2. Group cull (fixed: 1 thread group / chunk of 64 groups; BVH: 1 thread / (instance, root)).
         if (!originals) {
-            BuildIndirectArgs(p2 ? ws::kP2Chunks : ws::kP1Chunks, m_config.chunkCapacity, 1u, p2 ? args::kP2GroupCull : args::kP1GroupCull);
+            BuildIndirectArgs(p2 ? ws::kP2Chunks : ws::kP1Chunks, m_config.chunkCapacity, bvhActive ? 64u : 1u, p2 ? args::kP2GroupCull : args::kP1GroupCull);
             SetDispatchConstants(phase, {});
             BindCullResources(false);
-            m_context->CSSetShader(m_csGroupCull.Get(), nullptr, 0);
+            if (bvhActive) {
+                m_context->CSSetShaderResources(12, 3, bvhSrvs);
+                ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
+                m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
+                m_context->CSSetShader(m_csBvhTraverse.Get(), nullptr, 0);
+            } else {
+                m_context->CSSetShader(m_csGroupCull.Get(), nullptr, 0);
+            }
             m_context->DispatchIndirect(argsBuf, p2 ? args::kP2GroupCull : args::kP1GroupCull);
             ++m_dispatchesLastFrame;
+            if (bvhActive) {
+                m_context->CSSetShaderResources(12, 3, nullBvhSrvs);
+            }
         }
 
         // 3. Cluster cull (one thread per candidate).
@@ -3689,7 +4173,7 @@ namespace snan::viewer
         }
         BindCullResources(false);
         auto* cull = m_csClusterCull.Get();
-        if (m_softwareRaster && !p2) cull = coverage ? m_csCoverageCull.Get() : m_csHybridCull.Get();
+        if (m_softwareRaster && !p2) cull = coverage ? m_csCoverageCull.Get() : (m_softwareRasterMasked ? m_csHybridCullMasked.Get() : m_csHybridCull.Get());
         m_context->CSSetShader(cull, nullptr, 0);
         m_context->DispatchIndirect(argsBuf, p2 ? args::kP2ClusterCull : args::kP1ClusterCull);
         ++m_dispatchesLastFrame;
@@ -3712,15 +4196,35 @@ namespace snan::viewer
         UnbindCompute();
     }
 
-    void D3D11NaniteRenderer::DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& t)
+    void D3D11NaniteRenderer::DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& t, bool skipOpaque)
     {
+        if (skipOpaque) {
+            bool anyAlpha = false;
+            for (std::uint32_t b = 0; b < m_bucketCount; ++b) {
+                if ((m_bucketClass[b] & kBucketAlphaTest) != 0u) {
+                    anyAlpha = true;
+                    break;
+                }
+            }
+            if (!anyAlpha) return;
+        }
         if (!m_config.compactWorkBuffers) {
-            DrawWindow(phase, settings, t, phase - 1u);
+            DrawWindow(phase, settings, t, phase - 1u, skipOpaque);
             return;
+        }
+        if (skipOpaque) {
+            // DrawPhaseOpaqueVisWrite advanced m_visibleTris across windows 1..N-1.
+            // Re-emit window 0 so alpha-tested buckets in window 0 read valid indices.
+            SetDispatchConstants(phase, { 0u });
+            BindCullResources(false);
+            m_context->CSSetShader(m_csEmitTriangles.Get(), nullptr, 0);
+            m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), phase == 2u ? args::kP2Emit : args::kP1Emit);
+            ++m_dispatchesLastFrame;
+            UnbindCompute();
         }
         // The prefix pass already built every window's arguments. Later windows
         // reuse this phase's survivors and dispatch zero groups when empty.
-        DrawWindow(phase, settings, t, 0u);
+        DrawWindow(phase, settings, t, 0u, skipOpaque);
         for (UINT w = 1; w < m_config.compactIndexWindows; ++w) {
             SetDispatchConstants(phase, { w * m_config.PhysicalTriangleCapacity() });
             BindCullResources(false);
@@ -3728,7 +4232,7 @@ namespace snan::viewer
             m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSecondIndexWindowEmit + (w - 1u) * 12u);
             ++m_dispatchesLastFrame;
             UnbindCompute();
-            DrawWindow(phase, settings, t, w);
+            DrawWindow(phase, settings, t, w, skipOpaque);
         }
     }
 
@@ -3777,7 +4281,7 @@ namespace snan::viewer
     }
 
     void D3D11NaniteRenderer::DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& t,
-                                        std::uint32_t drawTable)
+                                        std::uint32_t drawTable, bool skipOpaque)
     {
         // Overdraw needs additive, depth-disabled draws. Replay just this window before
         // its indirect indices are reused, then let the ordinary lit draw own depth.
@@ -3849,9 +4353,13 @@ namespace snan::viewer
         // stay crisp without thinning double-sided foliage cards.
         ID3D11SamplerState* const alphaSingleSidedSampler =
             (m_opaqueDetail > 0u && m_opaqueSamplers[0]) ? m_opaqueSamplers[0].Get() : m_samplerLinearWrap.Get();
-        // Opaque buckets first (early-Z), alpha-tested buckets last.
-        for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
+        const bool useStreamMat = m_streamedMaterialsActive && lit && !inspect && !overdraw && !photo && !t.photoDepthOnly;
+        // Opaque buckets first (early-Z, streamed materials with [earlydepthstencil]), alpha-tested cutouts last (.satl fitted alpha).
+        for (int alphaPass = skipOpaque ? 1 : 0; alphaPass < 2; ++alphaPass) {
             if (alphaPass && t.photoDepthOnly) break;
+            const bool streamOpaquePass = useStreamMat && (alphaPass == 0);
+            if (streamOpaquePass)
+                m_materialStream->BindPixelResources(m_context.Get());
             if (alphaPass && t.reverseZ && !overdraw && t.depthState == m_dsReverse.Get()) {
                 m_context->OMSetDepthStencilState(m_dsReverseEqual.Get(), 0);
             }
@@ -3860,6 +4368,8 @@ namespace snan::viewer
             m_context->VSSetShader(lit && !inspect ? m_vsLit[alphaPass].Get() : m_vsDraw[alphaPass].Get(), nullptr, 0);
             m_context->PSSetShader(t.photoDepthOnly ? nullptr : photo ? photo->ps[alphaPass].Get() :
                                    inspect ? m_psInspect[t.material][alphaPass].Get() :
+                                   streamOpaquePass && t.material ? m_psStreamNativeMaterial.Get() :
+                                   streamOpaquePass ? m_psStreamLit[gbuffer].Get() :
                                    lit && t.material ? m_native.material[alphaPass].Get() :
                                    lit ? m_psLit[gbuffer][alphaPass].Get() : m_psDraw[gbuffer][alphaPass].Get(), nullptr, 0);
             for (std::uint32_t b = 0; b < m_bucketCount; ++b) {
@@ -3890,6 +4400,8 @@ namespace snan::viewer
                     m_context->DrawInstancedIndirect(m_indirectArgs.buffer.Get(), args::kDrawBase + record * 16u);
                 ++m_drawCallsLastFrame;
             }
+            if (streamOpaquePass)
+                m_materialStream->UnbindPixelResources(m_context.Get());
         }
 
         ID3D11ShaderResourceView* nullSrvs[9] = {};
@@ -3904,16 +4416,140 @@ namespace snan::viewer
     std::uint64_t D3D11NaniteRenderer::VisibilityStorageBytes() const noexcept
     {
         std::uint64_t bytes = 0;
-        for (const auto* resource : { &m_swSurvivors, &m_visPacked, &m_visDepth, &m_visPayload }) {
+        for (const auto* resource : { &m_swSurvivors, &m_visPacked, &m_visDepth, &m_visPayload,
+                                      &m_visTileLists, &m_visTileCounts, &m_visTileDrawArgs }) {
             if (!resource->buffer) continue;
             D3D11_BUFFER_DESC desc{};
             resource->buffer->GetDesc(&desc);
             bytes += desc.ByteWidth;
         }
+        bytes += VideoMemoryBytes(m_unifiedVisIdTex.Get());
         return bytes;
     }
 
-    bool D3D11NaniteRenderer::EnsureSoftwareRaster(bool forceSm5)
+    bool D3D11NaniteRenderer::EnsureSoftwareMaskedRaster()
+    {
+        if (!m_swMaskedProbed) {
+            m_swMaskedProbed = true;
+            constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+            const char* indexedVal = m_config.indexedObjects ? "1" : "0";
+            const char* grassStatsVal = m_config.collectGrassStats ? "1" : "0";
+            const auto indexWindows = std::to_string(m_config.compactIndexWindows);
+            auto logFailure = [](const wchar_t* file, const char* entry, HRESULT hr) {
+                std::fprintf(stderr, "[SkyrimNanite] Masked SW raster shader '%S' (%s) failed (hr=0x%08X); falling back to HW.\n",
+                    file, entry, static_cast<unsigned>(hr));
+            };
+            auto compile = [&](const wchar_t* file, const char* entry, const char* target,
+                               const std::vector<std::pair<const char*, const char*>>& macros,
+                               ComPtr<ID3DBlob>& blob) -> bool {
+                std::vector<D3D_SHADER_MACRO> d3dMacros;
+                d3dMacros.reserve(macros.size() + 1);
+                for (const auto& [k, v] : macros) d3dMacros.push_back({ k, v });
+                d3dMacros.push_back({ nullptr, nullptr });
+                ComPtr<ID3DBlob> errors;
+                const HRESULT hr = D3DCompileFromFile((m_shaderDir / file).c_str(), d3dMacros.data(),
+                    D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target, flags, 0,
+                    blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                if (FAILED(hr)) {
+                    logFailure(file, entry, hr);
+                    if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+                    return false;
+                }
+                return true;
+            };
+            auto addCsCommon = [&](std::vector<std::pair<const char*, const char*>>& macros) {
+                macros.emplace_back("NANITE_INDEXED", indexedVal);
+                macros.emplace_back("GRASS_STATS", grassStatsVal);
+                if (m_config.compactWorkBuffers) macros.emplace_back("NANITE_COMPACT_INDEX", indexWindows.c_str());
+                if (m_config.reuseGrass) macros.emplace_back("NANITE_REUSE", "1");
+                macros.emplace_back("SW_MASKED", "1");
+            };
+
+            ComPtr<ID3D11ComputeShader> hybridCull, swDepth, swPayload;
+            ComPtr<ID3D11PixelShader> visResolve[3], streamVisResolve[3], inspectResolve[2];
+            ComPtr<ID3DBlob> blob;
+            std::vector<std::pair<const char*, const char*>> macros;
+
+            addCsCommon(macros);
+            macros.emplace_back("NANITE_HYBRID", "1");
+            if (!compile(L"NaniteCullCS.hlsl", "ClusterCullCS", "cs_5_0", macros, blob))
+                return false;
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, hybridCull.GetAddressOf()); FAILED(hr)) {
+                logFailure(L"NaniteCullCS.hlsl", "ClusterCullCS", hr);
+                return false;
+            }
+
+            macros.clear();
+            addCsCommon(macros);
+            if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
+                return false;
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, swDepth.GetAddressOf()); FAILED(hr)) {
+                logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
+                return false;
+            }
+
+            macros.emplace_back("SW_PAYLOAD", "1");
+            if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
+                return false;
+            if (const HRESULT hr = m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, swPayload.GetAddressOf()); FAILED(hr)) {
+                logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
+                return false;
+            }
+
+            for (int i = 0; i < 3; ++i) {
+                macros = {
+                    { "NANITE_GBUFFER", i != 0 ? "1" : "0" },
+                    { "NANITE_MATERIAL", i == 2 ? "1" : "0" },
+                    { "SW_MASKED", "1" }
+                };
+                if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
+                    return false;
+                if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, visResolve[i].GetAddressOf()); FAILED(hr)) {
+                    logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
+                    return false;
+                }
+                if (m_config.streamedMaterials) {
+                    macros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
+                    if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
+                        return false;
+                    if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, streamVisResolve[i].GetAddressOf()); FAILED(hr)) {
+                        logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
+                        return false;
+                    }
+                }
+            }
+            for (int material = 0; material < 2; ++material) {
+                macros = {
+                    { "NANITE_GBUFFER", "1" },
+                    { "NANITE_MATERIAL", material != 0 ? "1" : "0" },
+                    { "NANITE_INSPECT", "1" },
+                    { "SW_MASKED", "1" }
+                };
+                if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
+                    return false;
+                if (const HRESULT hr = m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, inspectResolve[material].GetAddressOf()); FAILED(hr)) {
+                    logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
+                    return false;
+                }
+            }
+
+            m_csHybridCullMasked = std::move(hybridCull);
+            m_csSwDepthMasked = std::move(swDepth);
+            m_csSwPayloadMasked = std::move(swPayload);
+            for (int i = 0; i < 3; ++i) {
+                m_psVisResolveMasked[i] = std::move(visResolve[i]);
+                m_psStreamVisResolveMasked[i] = std::move(streamVisResolve[i]);
+            }
+            for (int material = 0; material < 2; ++material) m_psInspectResolveMasked[material] = std::move(inspectResolve[material]);
+            m_swMaskedCompiled = true;
+        }
+        // TODO(4080-hw-verify): Masked mode stays on portable SM5 2-pass (moving opaque
+        // clusters off NVAPI) and disables sparse indexed coverage until NVAPI
+        // SW_ATOMIC64+SW_MASKED parity is verified on NVIDIA hardware.
+        return m_swMaskedCompiled;
+    }
+
+    bool D3D11NaniteRenderer::EnsureSoftwareRaster(bool forceSm5, bool masked)
     {
         // The SW queue has two slots per unit of survivor capacity. Its indices
         // must fit above the low byte of the visibility ID, including
@@ -3921,12 +4557,13 @@ namespace snan::viewer
         if (m_config.survivorCapacity > (1u << 23)) return false;
         if (!m_swSurvivors.uav && !CreateStructuredBuffer(m_swSurvivors, 8u, 2u * m_config.survivorCapacity, nullptr, true, nullptr))
             return false;
-        if (!forceSm5 && !m_nvapiProbed) {
+        if (!forceSm5 && !masked && !m_nvapiProbed) {
             m_nvapiProbed = true;
             m_csSwPacked = TryCreatePackedRaster(m_device.Get(), m_shaderDir);
         }
         const UINT pixels = m_width * m_height;
-        m_packedRaster = !forceSm5 && m_csSwPacked;
+        ComPtr<ID3D11ComputeShader>& packedShader = masked ? m_csSwPackedMasked : m_csSwPacked;
+        m_packedRaster = !forceSm5 && packedShader;
         if (m_packedRaster) {
             if (m_visPacked.uav || CreateRawBuffer(m_visPacked, pixels * 8u, true, true, false, nullptr)) {
                 if (m_visPayload.uav) {
@@ -3936,7 +4573,7 @@ namespace snan::viewer
                 return true;
             }
             m_visPacked = {};
-            m_csSwPacked.Reset();
+            packedShader.Reset();
             m_packedRaster = false;
         }
         if (m_visPayload.uav) return true;
@@ -3971,22 +4608,54 @@ namespace snan::viewer
 
     void D3D11NaniteRenderer::RasterSoftware(const PassTargets& t, bool payload)
     {
-        SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
-            std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster) });
+        if (m_softwareRasterMasked) {
+            const UINT matOpts = (t.composite && t.composite->finerNeedles) ? 8u : 0u;
+            SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
+                std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster), matOpts });
+        } else {
+            SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
+                std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster) });
+        }
         ID3D11Buffer* constants[] = { m_frameCb.Get(), m_dispatchCb.Get() };
-        ID3D11ShaderResourceView* inputs[] = {
+        ID3D11ShaderResourceView* inputs[12] = {
             m_swSurvivors.srv.Get(), m_clusters.srv.Get(), m_vertices.srv.Get(), m_triangles.srv.Get(),
             m_instances.srv.Get(), m_materials.srv.Get(), m_workState.srv.Get(),
-            payload ? m_visDepth.srv.Get() : nullptr, (payload || m_packedRaster) ? t.sceneDepth : nullptr
+            payload ? m_visDepth.srv.Get() : nullptr, (payload || m_packedRaster) ? t.sceneDepth : nullptr,
+            nullptr,
+            m_softwareRasterMasked ? (m_diffuseAtlasSrv ? m_diffuseAtlasSrv.Get() : m_fallbackAtlasSrv.Get()) : nullptr,
+            m_softwareRasterMasked ? (m_overflowAtlasSrv ? m_overflowAtlasSrv.Get() : m_fallbackAtlasSrv.Get()) : nullptr
         };
         auto* output = m_packedRaster ? m_visPacked.uav.Get() : payload ? m_visPayload.uav.Get() : m_visDepth.uav.Get();
         m_context->CSSetConstantBuffers(0, 2, constants);
-        m_context->CSSetShaderResources(0, 9, inputs);
+        m_context->CSSetShaderResources(0, m_softwareRasterMasked ? 12u : 9u, inputs);
+        if (m_softwareRasterMasked) {
+            // Read back m_opaqueSamplers[0] through PS slot 0 so any upscaler mip-bias hook
+            // applied on PSSetSamplers also reaches compute alpha testing.
+            ComPtr<ID3D11SamplerState> effectiveAniso0;
+            if (m_opaqueSamplers[0]) {
+                ID3D11SamplerState* nullPsSampler = nullptr;
+                m_context->PSSetSamplers(0, 1, m_opaqueSamplers[0].GetAddressOf());
+                m_context->PSGetSamplers(0, 1, &effectiveAniso0);
+                m_context->PSSetSamplers(0, 1, &nullPsSampler);
+            }
+            ID3D11SamplerState* baseAniso = effectiveAniso0 ? effectiveAniso0.Get()
+                : (m_opaqueSamplers[0] ? m_opaqueSamplers[0].Get() : m_samplerLinearWrap.Get());
+            ID3D11SamplerState* alphaSingle = (m_opaqueDetail > 0u) ? baseAniso : m_samplerLinearWrap.Get();
+            ID3D11SamplerState* samplers[3] = { m_samplerLinearWrap.Get(), alphaSingle, baseAniso };
+            m_context->CSSetSamplers(0, 3, samplers);
+        }
         m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-        m_context->CSSetShader(m_packedRaster ? m_csSwPacked.Get() : payload ? m_csSwPayload.Get() : m_csSwDepth.Get(), nullptr, 0);
+        auto* cs = m_softwareRasterMasked
+            ? (m_packedRaster ? m_csSwPackedMasked.Get() : payload ? m_csSwPayloadMasked.Get() : m_csSwDepthMasked.Get())
+            : (m_packedRaster ? m_csSwPacked.Get() : payload ? m_csSwPayload.Get() : m_csSwDepth.Get());
+        m_context->CSSetShader(cs, nullptr, 0);
         m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSwDepth);
         ++m_dispatchesLastFrame;
         UnbindCompute();
+        if (m_softwareRasterMasked) {
+            ID3D11SamplerState* nullSamplers[3] = {};
+            m_context->CSSetSamplers(0, 3, nullSamplers);
+        }
     }
 
     void D3D11NaniteRenderer::ResolveSoftware(const PassTargets& t)
@@ -4002,25 +4671,435 @@ namespace snan::viewer
         m_context->OMSetDepthStencilState(t.depthState, 0);
         m_context->RSSetState(m_rsCullNone.Get());
         m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
-        m_context->PSSetShader(inspect ? m_psInspectResolve[t.material].Get() :
-                               m_psVisResolve[t.material ? 2 : t.gbuffer ? 1 : 0].Get(), nullptr, 0);
+        const int resolveMode = t.material ? 2 : t.gbuffer ? 1 : 0;
+        const bool useStreamMat = m_streamedMaterialsActive && !inspect &&
+            (!m_softwareRasterMasked || m_psStreamVisResolveMasked[resolveMode] != nullptr);
+        m_context->PSSetShader(m_softwareRasterMasked
+                               ? (inspect ? m_psInspectResolveMasked[t.material].Get()
+                                          : useStreamMat ? m_psStreamVisResolveMasked[resolveMode].Get()
+                                                         : m_psVisResolveMasked[resolveMode].Get())
+                               : (inspect ? m_psInspectResolve[t.material].Get()
+                                          : useStreamMat ? m_psStreamVisResolve[resolveMode].Get()
+                                                         : m_psVisResolve[resolveMode].Get()), nullptr, 0);
         ID3D11ShaderResourceView* geometry[] = { m_swSurvivors.srv.Get(), m_clusters.srv.Get(),
             m_vertices.srv.Get(), m_triangles.srv.Get(), m_instances.srv.Get() };
         ID3D11ShaderResourceView* visibility[] = { m_materials.srv.Get(), m_cellMask.srv.Get(),
             m_instanceBounds.srv.Get(), m_visDepth.srv.Get(), m_visPayload.srv.Get(), m_visPacked.srv.Get() };
         m_context->PSSetShaderResources(0, 5, geometry);
         m_context->PSSetShaderResources(16, 6, visibility);
+        if (useStreamMat)
+            m_materialStream->BindPixelResources(m_context.Get());
         auto* detailed = BindObjectTextures();
         auto* sampler = detailed ? detailed : m_samplerLinearWrap.Get();
         m_context->PSSetSamplers(0, 1, &sampler);
+        if (m_softwareRasterMasked) {
+            // Reuse the effective sampler read back from PS slot 2 (bound by BindObjectTextures from m_opaqueSamplers[0])
+            // so upscaler mip bias matches compute alpha testing and HW alpha draws.
+            ComPtr<ID3D11SamplerState> effectiveLeaf;
+            if (m_opaqueDetail > 0u) m_context->PSGetSamplers(2, 1, &effectiveLeaf);
+            ID3D11SamplerState* alphaSingle = (m_opaqueDetail > 0u)
+                ? (effectiveLeaf ? effectiveLeaf.Get() : (m_opaqueSamplers[0] ? m_opaqueSamplers[0].Get() : m_samplerLinearWrap.Get()))
+                : m_samplerLinearWrap.Get();
+            m_context->PSSetSamplers(1, 1, m_samplerLinearWrap.GetAddressOf());
+            m_context->PSSetSamplers(3, 1, &alphaSingle);
+        }
         UpdateDrawConstants(t, 0u, 1u, detailed != nullptr);
         ID3D11Buffer* cb[] = { m_frameCb.Get(), m_dispatchCb.Get(), m_drawCb.Get(), m_emittanceCb.Get() };
         m_context->PSSetConstantBuffers(0, 4, cb);
         m_context->Draw(3, 0);
+        if (useStreamMat)
+            m_materialStream->UnbindPixelResources(m_context.Get());
+        if (m_softwareRasterMasked) {
+            ID3D11SamplerState* nullSampler = nullptr;
+            m_context->PSSetSamplers(1, 1, &nullSampler);
+            m_context->PSSetSamplers(3, 1, &nullSampler);
+        }
         ID3D11ShaderResourceView* none[13]{};
         m_context->PSSetShaderResources(0, 5, none);
         m_context->PSSetShaderResources(9, 13, none);
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    void D3D11NaniteRenderer::ReleaseUnifiedVisResources()
+    {
+        m_unifiedVisIdSrv.Reset();
+        m_unifiedVisIdRtv.Reset();
+        m_unifiedVisIdTex.Reset();
+        m_visTileLists = {};
+        m_visTileCounts = {};
+        m_visTileDrawArgs = {};
+        m_visTileCountsStaging.Reset();
+        m_visMaxTiles = 0;
+        m_vsVisWrite.Reset();
+        m_psVisWrite.Reset();
+        m_psVisMerge.Reset();
+        m_csVisTileClassify.Reset();
+        m_csVisTileBuildArgs.Reset();
+        m_vsVisTile.Reset();
+        for (auto& row : m_psVisBinResolve)
+            for (auto& ps : row) ps.Reset();
+        for (auto& row : m_psVisBinInspect)
+            for (auto& ps : row) ps.Reset();
+        m_unifiedVisShadersCompiled = false;
+        m_unifiedVisBuffer = false;
+        m_unifiedVisStats = {};
+    }
+
+    bool D3D11NaniteRenderer::EnsureMaterialStreamCache()
+    {
+        if (!m_device || !m_streamedMaterialsShadersCompiled || m_materialStreamInitFailed) {
+            return false;
+        }
+        if (!m_materialStream) {
+            m_materialStream = std::make_unique<MaterialStreamCache>();
+        }
+        if (!m_materialStream->IsReady()) {
+            const std::uint64_t poolBytes = std::max<std::uint64_t>(m_config.materialStreamPoolMB, 1u) << 20u;
+            const std::uint64_t budgetBytes = std::max<std::uint64_t>(m_config.materialStreamBudgetMBPerFrame, 1u) << 20u;
+            std::string err;
+            if (!m_materialStream->Initialize(m_device.Get(), poolBytes, budgetBytes, &err)) {
+                m_materialStreamInitFailed = true;
+                spdlog::error("MaterialStreamCache initialization failed: {}", err);
+                return false;
+            }
+            m_materialStream->SetFallbackDims(m_diffuseAtlasDim, m_normalAtlasDim);
+        }
+        return true;
+    }
+
+    void D3D11NaniteRenderer::SetMaterialStreamCatalog(std::shared_ptr<const PhotoCatalog> catalog, MaterialSourceLoader loader)
+    {
+        if (!m_config.streamedMaterials) return;
+        if (!EnsureMaterialStreamCache()) return;
+        m_materialStream->SetCatalog(std::move(catalog), std::move(loader));
+    }
+
+    void D3D11NaniteRenderer::ClearMaterialStreamCatalog() noexcept
+    {
+        if (m_materialStream) m_materialStream->ClearCatalog();
+        m_streamedMaterialsActive = false;
+    }
+
+    void D3D11NaniteRenderer::SetMaterialStreamingMB(std::uint32_t poolMB, std::uint32_t budgetMBPerFrame) noexcept
+    {
+        m_config.materialStreamPoolMB = std::max(poolMB, 1u);
+        m_config.materialStreamBudgetMBPerFrame = std::max(budgetMBPerFrame, 1u);
+        if (m_materialStream) {
+            m_materialStream->SetBudgets(static_cast<std::uint64_t>(m_config.materialStreamPoolMB) << 20u,
+                                         static_cast<std::uint64_t>(m_config.materialStreamBudgetMBPerFrame) << 20u);
+        }
+    }
+
+    void D3D11NaniteRenderer::FlushMaterialStreamingSync(std::uint32_t maxIterations)
+    {
+        if (m_materialStream && m_context) {
+            m_materialStream->FlushSync(m_context.Get(), maxIterations);
+        }
+    }
+
+    MaterialStreamStats D3D11NaniteRenderer::MaterialStreamingStats() const noexcept
+    {
+        return m_materialStream ? m_materialStream->Stats() : MaterialStreamStats{};
+    }
+
+    bool D3D11NaniteRenderer::ValidateMaterialStreamingInvariants(std::string* outReason) const
+    {
+        if (!m_materialStream) return true;
+        return m_materialStream->ValidateInvariants(outReason);
+    }
+
+    D3D11NaniteRenderer::BvhCullStats D3D11NaniteRenderer::ReadbackBvhCullStats() const
+    {
+        BvhCullStats out{};
+        if (!UsingGpuBvhCull() || !m_bvhRanLastFrame || !m_context || !m_bvhStats.buffer || !m_bvhStatsStaging) {
+            return out;
+        }
+        m_context->CopyResource(m_bvhStatsStaging.Get(), m_bvhStats.buffer.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_bvhStatsStaging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped)) || !mapped.pData) {
+            return out;
+        }
+        const auto* w = static_cast<const std::uint32_t*>(mapped.pData);
+        out.active = true;
+        out.rootsEmitted = w[0];
+        out.nodesVisited = w[1];
+        out.nodesPrunedError = w[2];
+        out.nodesPrunedFrustum = w[3];
+        out.leavesVisited = w[4];
+        out.candidatesEmitted = w[5];
+        m_context->Unmap(m_bvhStatsStaging.Get(), 0u);
+        return out;
+    }
+
+    bool D3D11NaniteRenderer::EnsureUnifiedVisBuffer()
+    {
+        if (!m_device || !m_width || !m_height || m_config.survivorCapacity > (1u << 23)) {
+            return false;
+        }
+        if (!m_unifiedVisShadersCompiled) {
+            return false;
+        }
+        const std::uint32_t tilesX = (m_width + 7u) / 8u;
+        const std::uint32_t tilesY = (m_height + 7u) / 8u;
+        const std::uint32_t maxTiles = std::max(tilesX * tilesY, 1u);
+        if (!m_unifiedVisIdTex || !m_unifiedVisIdRtv || !m_unifiedVisIdSrv) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = m_width;
+            td.Height = m_height;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R32_UINT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(m_device->CreateTexture2D(&td, nullptr, m_unifiedVisIdTex.ReleaseAndGetAddressOf())) ||
+                FAILED(m_device->CreateRenderTargetView(m_unifiedVisIdTex.Get(), nullptr, m_unifiedVisIdRtv.ReleaseAndGetAddressOf())) ||
+                FAILED(m_device->CreateShaderResourceView(m_unifiedVisIdTex.Get(), nullptr, m_unifiedVisIdSrv.ReleaseAndGetAddressOf()))) {
+                m_unifiedVisIdSrv.Reset();
+                m_unifiedVisIdRtv.Reset();
+                m_unifiedVisIdTex.Reset();
+                return false;
+            }
+        }
+        if (!m_visTileLists.uav || m_visMaxTiles != maxTiles) {
+            if (!CreateStructuredBuffer(m_visTileLists, 4u, 4u * maxTiles, nullptr, true, nullptr)) {
+                m_visTileLists = {};
+                m_visMaxTiles = 0;
+                return false;
+            }
+            m_visMaxTiles = maxTiles;
+        }
+        if (!m_visTileCounts.uav && !CreateRawBuffer(m_visTileCounts, 32u, true, true, false, nullptr)) {
+            m_visTileCounts = {};
+            return false;
+        }
+        if (!m_visTileDrawArgs.uav && !CreateRawBuffer(m_visTileDrawArgs, 64u, true, false, true, nullptr)) {
+            m_visTileDrawArgs = {};
+            return false;
+        }
+        if (!m_visTileCountsStaging) {
+            D3D11_BUFFER_DESC sd{};
+            sd.ByteWidth = 64u;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(m_device->CreateBuffer(&sd, nullptr, m_visTileCountsStaging.ReleaseAndGetAddressOf()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    D3D11NaniteRenderer::UnifiedVisStats D3D11NaniteRenderer::ReadbackUnifiedVisStats() const
+    {
+        UnifiedVisStats out = m_unifiedVisStats;
+        if (!out.active || !m_context || !m_visTileCountsStaging || out.phaseCount == 0u) {
+            return out;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_visTileCountsStaging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) {
+            return out;
+        }
+        const auto* words = static_cast<const std::uint32_t*>(mapped.pData);
+        const std::uint32_t phases = std::min(out.phaseCount, 2u);
+        for (std::uint32_t p = 0; p < phases; ++p) {
+            const auto* slot = words + p * 8u;
+            for (int b = 0; b < 4; ++b) out.binTiles[b] += slot[b];
+            out.nonEmptyTiles += slot[4];
+            out.opaquePixels += slot[5];
+            out.swPixels += slot[6];
+            out.hwPixels += slot[7];
+        }
+        m_context->Unmap(m_visTileCountsStaging.Get(), 0u);
+        return out;
+    }
+
+    void D3D11NaniteRenderer::DrawPhaseOpaqueVisWrite(std::uint32_t phase, const PassTargets& t)
+    {
+        const std::uint32_t windows = m_config.compactWorkBuffers ? m_config.compactIndexWindows : 1u;
+        const std::uint32_t split = m_config.PhysicalTriangleCapacity();
+        const bool compact = m_config.compactWorkBuffers;
+        ID3D11RasterizerState* bothSides = t.frontCCW ? m_rsCullNoneCCW.Get() : m_rsCullNone.Get();
+        ID3D11RasterizerState* cullBack = t.frontCCW ? m_rsCullBackCCW.Get() : m_rsCullBackCW.Get();
+
+        for (std::uint32_t w = 0; w < windows; ++w) {
+            if (w > 0u) {
+                SetDispatchConstants(phase, { w * split });
+                BindCullResources(false);
+                m_context->CSSetShader(m_csEmitTriangles.Get(), nullptr, 0);
+                m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSecondIndexWindowEmit + (w - 1u) * 12u);
+                ++m_dispatchesLastFrame;
+                UnbindCompute();
+            }
+
+            m_context->OMSetRenderTargets(1u, m_unifiedVisIdRtv.GetAddressOf(), t.dsv);
+            m_context->RSSetViewports(1, &t.viewport);
+            m_context->OMSetDepthStencilState(t.depthState, 0);
+            const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
+            m_context->IASetInputLayout(nullptr);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->IASetIndexBuffer(m_visibleTris.buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+
+            ID3D11ShaderResourceView* vsSrvs[6] = {
+                m_clusterScratch.srv.Get(), m_clusters.srv.Get(), m_vertices.srv.Get(),
+                m_triangles.srv.Get(), m_instances.srv.Get(), m_materials.srv.Get()
+            };
+            m_context->VSSetShaderResources(0, 6, vsSrvs);
+            ID3D11ShaderResourceView* workSrv = m_workState.srv.Get();
+            m_context->PSSetShaderResources(0, 1, &workSrv);
+            ID3D11Buffer* vsCbs[1] = { m_frameCb.Get() };
+            m_context->VSSetConstantBuffers(0, 1, vsCbs);
+            SetDispatchConstants(phase, { w * split, (w + 1u) * split, compact ? 1u : 0u });
+            ID3D11Buffer* psCbs[2] = { m_dispatchCb.Get(), m_drawCb.Get() };
+            m_context->PSSetConstantBuffers(1, 2, psCbs);
+            m_context->VSSetShader(m_vsVisWrite.Get(), nullptr, 0);
+            m_context->PSSetShader(m_psVisWrite.Get(), nullptr, 0);
+
+            const std::uint32_t drawTable = compact ? w : (phase - 1u);
+            for (std::uint32_t b = 0; b < m_bucketCount; ++b) {
+                const std::uint8_t cls = m_bucketClass[b];
+                if ((cls & kBucketAlphaTest) != 0u) continue;
+                m_context->RSSetState((cls & kBucketDoubleSided) != 0u ? bothSides : cullBack);
+                UpdateDrawConstants(t, b, phase, false);
+                const UINT record = drawTable * kMaxMaterialBuckets + b;
+                m_context->DrawIndexedInstancedIndirect(m_indirectArgs.buffer.Get(), args::kDrawBase + record * 20u);
+                ++m_drawCallsLastFrame;
+            }
+
+            ID3D11ShaderResourceView* nullVs[6] = {};
+            ID3D11ShaderResourceView* nullPs = nullptr;
+            m_context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+            m_context->VSSetShaderResources(0, 6, nullVs);
+            m_context->PSSetShaderResources(0, 1, &nullPs);
+            m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+    }
+
+    void D3D11NaniteRenderer::MergeSoftwareToUnifiedVis(const PassTargets& t)
+    {
+        m_context->OMSetRenderTargets(1u, m_unifiedVisIdRtv.GetAddressOf(), t.dsv);
+        m_context->RSSetViewports(1, &t.viewport);
+        m_context->OMSetDepthStencilState(t.depthState, 0);
+        const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
+        m_context->RSSetState(m_rsCullNone.Get());
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
+        m_context->PSSetShader(m_psVisMerge.Get(), nullptr, 0);
+        SetDispatchConstants(1u, { UINT(t.frontCCW), 0u, 0u, 0u, UINT(m_packedRaster) });
+        ID3D11Buffer* cbs[2] = { m_frameCb.Get(), m_dispatchCb.Get() };
+        m_context->PSSetConstantBuffers(0, 2, cbs);
+        ID3D11ShaderResourceView* srvs[3] = { m_visDepth.srv.Get(), m_visPayload.srv.Get(), m_visPacked.srv.Get() };
+        m_context->PSSetShaderResources(19, 3, srvs);
+        m_context->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrvs[3] = {};
+        m_context->PSSetShaderResources(19, 3, nullSrvs);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
+    void D3D11NaniteRenderer::ResolveUnifiedVisBuffer(std::uint32_t phase, const PassTargets& t, bool hasSw, bool recordStats)
+    {
+        const UINT zeros[4] = { 0u, 0u, 0u, 0u };
+        m_context->ClearUnorderedAccessViewUint(m_visTileCounts.uav.Get(), zeros);
+        const std::uint32_t tilesX = (m_viewW + 7u) / 8u;
+        const std::uint32_t tilesY = (m_viewH + 7u) / 8u;
+        const std::uint32_t maxTiles = m_visMaxTiles;
+
+        auto* detailed = BindObjectTextures();
+        auto* sampler = detailed ? detailed : m_samplerLinearWrap.Get();
+        m_context->PSSetSamplers(0, 1, &sampler);
+        UpdateDrawConstants(t, 0u, phase, detailed != nullptr);
+
+        // 1. Classify 8x8 tiles into 4 exhaustive opaque material bins.
+        SetDispatchConstants(phase, { tilesX, tilesY, maxTiles, hasSw ? 1u : 0u });
+        ID3D11Buffer* csCbs[3] = { m_frameCb.Get(), m_dispatchCb.Get(), m_drawCb.Get() };
+        m_context->CSSetConstantBuffers(0, 3, csCbs);
+        ID3D11ShaderResourceView* classifySrvs[6] = {
+            m_unifiedVisIdSrv.Get(), m_clusterScratch.srv.Get(), hasSw ? m_swSurvivors.srv.Get() : nullptr,
+            m_clusters.srv.Get(), m_instances.srv.Get(), m_materials.srv.Get()
+        };
+        ID3D11UnorderedAccessView* classifyUavs[2] = { m_visTileLists.uav.Get(), m_visTileCounts.uav.Get() };
+        m_context->CSSetShaderResources(0, 6, classifySrvs);
+        m_context->CSSetUnorderedAccessViews(0, 2, classifyUavs, nullptr);
+        m_context->CSSetShader(m_csVisTileClassify.Get(), nullptr, 0);
+        m_context->Dispatch(tilesX, tilesY, 1u);
+        ++m_dispatchesLastFrame;
+        UnbindCompute();
+
+        if (recordStats && m_visTileCountsStaging && phase >= 1u && phase <= 2u) {
+            const D3D11_BOX countsBox{ 0u, 0u, 0u, 32u, 1u, 1u };
+            m_context->CopySubresourceRegion(m_visTileCountsStaging.Get(), 0u, (phase - 1u) * 32u, 0u, 0u,
+                                             m_visTileCounts.buffer.Get(), 0u, &countsBox);
+        }
+
+        // 2. Build 4 DrawInstancedIndirect argument records from bin tile counts.
+        ID3D11Buffer* argsCb = m_dispatchCb.Get();
+        m_context->CSSetConstantBuffers(1, 1, &argsCb);
+        ID3D11ShaderResourceView* countsSrv = m_visTileCounts.srv.Get();
+        ID3D11UnorderedAccessView* argsUav = m_visTileDrawArgs.uav.Get();
+        m_context->CSSetShaderResources(0, 1, &countsSrv);
+        m_context->CSSetUnorderedAccessViews(0, 1, &argsUav, nullptr);
+        m_context->CSSetShader(m_csVisTileBuildArgs.Get(), nullptr, 0);
+        m_context->Dispatch(1u, 1u, 1u);
+        ++m_dispatchesLastFrame;
+        UnbindCompute();
+
+        // 3. Per-bin tiled resolve (DSV detached; depth is finalized in m_depthDsv).
+        const bool inspect = t.inspect != DebugMode::Lit;
+        m_context->OMSetRenderTargets(t.rtvCount + UINT(inspect), t.rtvs, nullptr);
+        m_context->RSSetViewports(1, &t.viewport);
+        m_context->OMSetDepthStencilState(m_dsDisabled.Get(), 0);
+        const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
+        m_context->RSSetState(m_rsCullNone.Get());
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(m_vsVisTile.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* tileListSrv = m_visTileLists.srv.Get();
+        m_context->VSSetShaderResources(0, 1, &tileListSrv);
+        ID3D11Buffer* cbs[4] = { m_frameCb.Get(), m_dispatchCb.Get(), m_drawCb.Get(), m_emittanceCb.Get() };
+        m_context->VSSetConstantBuffers(0, 2, cbs);
+        m_context->PSSetConstantBuffers(0, 4, cbs);
+
+        ID3D11ShaderResourceView* geometry[5] = {
+            hasSw ? m_swSurvivors.srv.Get() : nullptr, m_clusters.srv.Get(),
+            m_vertices.srv.Get(), m_triangles.srv.Get(), m_instances.srv.Get()
+        };
+        ID3D11ShaderResourceView* visibility[6] = {
+            m_materials.srv.Get(), m_cellMask.srv.Get(), m_instanceBounds.srv.Get(),
+            m_unifiedVisIdSrv.Get(), m_clusterScratch.srv.Get(), inspect ? t.depthSrv : nullptr
+        };
+        m_context->PSSetShaderResources(0, 5, geometry);
+        m_context->PSSetShaderResources(16, 6, visibility);
+
+        const bool useStreamMat = m_streamedMaterialsActive && !inspect;
+        if (useStreamMat)
+            m_materialStream->BindPixelResources(m_context.Get());
+        const int resolveMode = t.material ? 2 : (t.gbuffer ? 1 : 0);
+        for (std::uint32_t b = 0; b < 4u; ++b) {
+            SetDispatchConstants(phase, { UINT(t.frontCCW), b, maxTiles });
+            m_context->PSSetShader(inspect ? m_psVisBinInspect[b][t.material ? 1 : 0].Get()
+                                           : (useStreamMat ? m_psStreamVisBinResolve[b][resolveMode].Get()
+                                                           : m_psVisBinResolve[b][resolveMode].Get()), nullptr, 0);
+            m_context->DrawInstancedIndirect(m_visTileDrawArgs.buffer.Get(), b * 16u);
+            ++m_drawCallsLastFrame;
+        }
+
+        // Preserve frame-level PS t5..t8 (SurfaceMask0/1, DistantSun, LampGrid).
+        if (useStreamMat) m_materialStream->UnbindPixelResources(m_context.Get());
+        ID3D11ShaderResourceView* nullVs = nullptr;
+        ID3D11ShaderResourceView* none[13]{};
+        m_context->VSSetShaderResources(0, 1, &nullVs);
+        m_context->PSSetShaderResources(0, 5, none);
+        m_context->PSSetShaderResources(9, 13, none);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+
+        if (recordStats) {
+            m_unifiedVisStats.active = true;
+            m_unifiedVisStats.totalTiles = tilesX * tilesY;
+            m_unifiedVisStats.phaseCount = phase;
+        }
     }
 
     void D3D11NaniteRenderer::BuildHiZ(const PassTargets& targets)
@@ -4102,9 +5181,26 @@ namespace snan::viewer
         const bool sparse = haveDensity ?
             micros * 4u < prior.DrawnClusters() * 3u && prior.VisibleTriangles() <= m_config.PhysicalTriangleCapacity() :
             m_config.nonblockingReadback;
-        m_indexedCoverage = requested && !m_config.visibilityOnly && m_config.indexedObjects &&
+        const bool unifiedRequested = settings.unifiedVisBuffer && m_config.unifiedVisBuffer &&
+            m_config.indexedObjects && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
+            (mode == DebugMode::Lit || mode == DebugMode::Raster || mode == DebugMode::ClusterId) &&
+            !(targets.composite && targets.composite->fullGeometry) && !targets.photoDepthOnly &&
+            m_sceneCommitted && m_instanceCount;
+        m_unifiedVisBuffer = unifiedRequested && EnsureUnifiedVisBuffer();
+        if (updateHistory) {
+            m_unifiedVisStats = {};
+        }
+        const bool streamMatRequested = settings.streamedMaterials && m_config.streamedMaterials &&
+            updateHistory && !targets.photoDepthOnly && !(targets.composite && targets.composite->fullGeometry) &&
+            !m_frame.enableClipPlane && mode == DebugMode::Lit && m_sceneCommitted && m_instanceCount;
+        m_streamedMaterialsActive = streamMatRequested && EnsureMaterialStreamCache() && m_materialStream->HasCatalog();
+        m_gpuBvhActiveThisFrame = UsingGpuBvhCull() && settings.gpuBvhCull;
+        const bool wantMasked = requested && settings.softwareRasterMasked && !m_unifiedVisBuffer;
+        const bool maskedReady = wantMasked && EnsureSoftwareMaskedRaster();
+        m_indexedCoverage = !m_unifiedVisBuffer && requested && !maskedReady && !m_config.visibilityOnly && m_config.indexedObjects &&
             mode == DebugMode::Lit && sparse;
-        m_softwareRaster = m_indexedCoverage || (requested && EnsureSoftwareRaster(settings.forceSm5Raster));
+        m_softwareRaster = m_indexedCoverage || (requested && EnsureSoftwareRaster(settings.forceSm5Raster, maskedReady));
+        m_softwareRasterMasked = m_softwareRaster && !m_indexedCoverage && maskedReady;
         // With no history, initialize the first cull from this frame's
         // validated native depth and the cleared private DSV. prevViewProj
         // is the current matrix in this case. Private startup draws never
@@ -4216,22 +5312,43 @@ namespace snan::viewer
         }
         stamp(1);
         if (haveScene && !originals) {
-            if (m_indexedCoverage) {
-                EmitCoveredIndices(targets.frontCCW);
-                rasterStamp(RasterEnd);
-            } else if (m_softwareRaster) {
-                // Commit SW winners to the private D32 before HW opaque
-                // and cutout draws. Both paths now seed one depth pyramid.
-                RasterSoftware(targets, false);
-                rasterStamp(RasterEnd);
-                if (!m_packedRaster) {
-                    RasterSoftware(targets, true);
-                    rasterStamp(ReplayEnd);
-                }
-                ResolveSoftware(targets);
-                rasterStamp(ResolveEnd);
+            if (m_streamedMaterialsActive && updateHistory) {
+                m_materialStream->BeginFrame(m_context.Get(), m_frameIndex, m_config.nonblockingReadback);
             }
-            DrawPhase(1u, settings, targets);
+            if (m_unifiedVisBuffer) {
+                const FLOAT zerosF[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                m_context->ClearRenderTargetView(m_unifiedVisIdRtv.Get(), zerosF);
+                if (m_softwareRaster) {
+                    RasterSoftware(targets, false);
+                    rasterStamp(RasterEnd);
+                    if (!m_packedRaster) {
+                        RasterSoftware(targets, true);
+                        rasterStamp(ReplayEnd);
+                    }
+                    MergeSoftwareToUnifiedVis(targets);
+                }
+                DrawPhaseOpaqueVisWrite(1u, targets);
+                ResolveUnifiedVisBuffer(1u, targets, m_softwareRaster, updateHistory);
+                rasterStamp(ResolveEnd);
+                DrawPhase(1u, settings, targets, true);
+            } else {
+                if (m_indexedCoverage) {
+                    EmitCoveredIndices(targets.frontCCW);
+                    rasterStamp(RasterEnd);
+                } else if (m_softwareRaster) {
+                    // Commit SW winners to the private D32 before HW opaque
+                    // and cutout draws. Both paths now seed one depth pyramid.
+                    RasterSoftware(targets, false);
+                    rasterStamp(RasterEnd);
+                    if (!m_packedRaster) {
+                        RasterSoftware(targets, true);
+                        rasterStamp(ReplayEnd);
+                    }
+                    ResolveSoftware(targets);
+                    rasterStamp(ResolveEnd);
+                }
+                DrawPhase(1u, settings, targets);
+            }
         }
         const auto terrainPhase = [&](bool rescue) {
             if (measureTerrain) m_virtualTerrain->BeginPhase(m_context.Get(), rescue);
@@ -4260,11 +5377,22 @@ namespace snan::viewer
         }
         stamp(4);
         if (runPhase2) {
-            // The small set of disocclusion rescues uses the normal HW
-            // buckets, with no second software dispatch or replay.
-            DrawPhase(2u, settings, targets);
+            if (m_unifiedVisBuffer) {
+                const FLOAT zerosF[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                m_context->ClearRenderTargetView(m_unifiedVisIdRtv.Get(), zerosF);
+                DrawPhaseOpaqueVisWrite(2u, targets);
+                ResolveUnifiedVisBuffer(2u, targets, false, updateHistory);
+                DrawPhase(2u, settings, targets, true);
+            } else {
+                // The small set of disocclusion rescues uses the normal HW
+                // buckets, with no second software dispatch or replay.
+                DrawPhase(2u, settings, targets);
+            }
         }
         const bool terrainComplete = terrainDrawn && (!m_frame.prevHiZValid || terrainPhase(true));
+        if (haveScene && !originals && m_streamedMaterialsActive && updateHistory) {
+            m_materialStream->EndFrame(m_context.Get(), m_frameIndex);
+        }
         stamp(5);
         if (runPhase2 && (!targets.composite || m_config.rebuildFinalHiZ)) {
             BuildHiZ(targets);
@@ -4331,7 +5459,7 @@ namespace snan::viewer
                        XMFLOAT3{ 0.0f, 0.0f, 0.0f }, false, targets.reverseZ, targets.frontCCW);
         }
         stamp(9);
-        if (profile && !m_indexedCoverage) {
+        if (profile && !m_indexedCoverage && !m_unifiedVisBuffer) {
             // Repeat the same PS with zeroed visibility after all consumers.
             // No pixel can pass the ID test, so captures and history are intact.
             clearVisibility();
@@ -4360,6 +5488,7 @@ namespace snan::viewer
             dest.rasterBackend = ActiveRasterBackend();
             if (record) {
                 dest.profileRaster = profile;
+                dest.unifiedVisBuffer = m_unifiedVisBuffer;
                 m_lastSlot = slotIndex;
             }
         }
@@ -4410,6 +5539,7 @@ namespace snan::viewer
         }
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(settings.animationTimeSeconds);
+        m_bvhRanLastFrame = false;
         BeginStreamingFrame();
         UpdatePrediction(nullptr);
         UpdateStreaming(false, false);
@@ -4513,6 +5643,7 @@ namespace snan::viewer
         }
         m_nativeTiesActive = false;
         if (!p.isWaterReflection) {
+            m_bvhRanLastFrame = false;
             m_native.resolved = false;
             if (m_inspection.rtv && inspect == DebugMode::Lit) m_inspection = {};
         }
@@ -4599,7 +5730,11 @@ namespace snan::viewer
         RenderSettings settings;
         settings.reverseZ = !reflection;
         settings.softwareRaster = p.softwareRaster;
+        settings.softwareRasterMasked = p.softwareRasterMasked;
         settings.forceSm5Raster = p.forceSm5Raster;
+        settings.unifiedVisBuffer = p.unifiedVisBuffer;
+        settings.streamedMaterials = p.streamedMaterials;
+        settings.gpuBvhCull = p.gpuBvhCull;
         settings.enableHiZ = p.enableHiZ && !reflection && originAtZero;
         settings.enableBackfaceCone = p.enableBackfaceCone;
         settings.errorThresholdPx = reflection ? std::max(6.0f, p.errorThresholdPx * 3.0f) : p.errorThresholdPx;
@@ -5439,7 +6574,8 @@ namespace snan::viewer
         // A requested match means the main pass deferred fog. Never replace
         // finished native color with raw RGB if its inputs are unavailable.
         bool matchFog = false;
-        const bool blendNear = backdrop && fog && fog->constants.sunViewAmount.w > 0.f;
+        const bool enbFade = fog && fog->constants.sunViewAmount.w > 0.f;
+        const bool blendNear = backdrop && enbFade;
         if (fog && m_imageFogCb && m_psImageFog && fog->views[0] && fog->views[1] && fog->views[2] && fog->views[3]) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (SUCCEEDED(m_context->Map(m_imageFogCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -5458,7 +6594,10 @@ namespace snan::viewer
         m_context->OMSetRenderTargets(1, &color, nullptr);
         m_context->OMSetDepthStencilState(m_dsDisabled.Get(), 0);
         const bool dissolve = m_bsDissolve && (m_frame.geometryOptions & 64u) != 0u;
-        m_context->OMSetBlendState(blendNear || dissolve ? m_bsNearFog.Get() : m_bsWaterHorizon.Get(), nullptr, 0xFFFFFFFFu);
+        const bool useBlend = blendNear || dissolve || enbFade;
+        if (useBlend && !m_bsNearFog)
+            return false;
+        m_context->OMSetBlendState(useBlend ? m_bsNearFog.Get() : m_bsWaterHorizon.Get(), nullptr, 0xFFFFFFFFu);
         m_context->RSSetViewports(1, &viewport);
         m_context->RSSetState(m_rsCullNone.Get());
         m_context->IASetInputLayout(nullptr);
@@ -5627,8 +6766,10 @@ namespace snan::viewer
         };
         buffers(use.geometry, { &m_vertices, &m_triangles });
         buffers(use.scene, { &m_clusters, &m_groups, &m_assets, &m_levels, &m_sortedGroups, &m_instances, &m_instanceBounds,
-                             &m_materials, &m_cellMask, &m_residency, &m_streamUploadCmds, &m_streamUploadData });
+                             &m_materials, &m_cellMask, &m_residency, &m_streamUploadCmds, &m_streamUploadData,
+                             &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta, &m_bvhStats });
         for (auto* v : { m_diffuseAtlasSrv.Get(), m_overflowAtlasSrv.Get() }) view(use.diffuse, v);
+        if (m_materialStream) use.diffuse += m_materialStream->BankAllocatedBytes();
         for (auto* v : { m_normalAtlasSrv.Get(), m_normalOverflowSrv.Get() }) view(use.normals, v);
         view(use.glow, m_glowAtlasSrv.Get());
         buffers(use.grass, { &m_grassVertices, &m_grassIndices, &m_grassMeshes, &m_grassYawBounds, &m_grassInstances,
@@ -5639,9 +6780,9 @@ namespace snan::viewer
                             &m_visibleTris, &m_swSurvivors });
 
         for (ID3D11Resource* r : std::initializer_list<ID3D11Resource*>{ m_colorTex.Get(), m_distantColorTex.Get(), m_distantNormalTex.Get(),
-                                                                         m_depthTex.Get(), m_hizTex.Get(), m_beforeFog.Get() })
+                                                                         m_depthTex.Get(), m_hizTex.Get(), m_beforeFog.Get(), m_unifiedVisIdTex.Get() })
             resource(use.targets, r);
-        buffers(use.targets, { &m_visDepth, &m_visPayload, &m_visPacked });
+        buffers(use.targets, { &m_visDepth, &m_visPayload, &m_visPacked, &m_visTileLists, &m_visTileCounts, &m_visTileDrawArgs });
         for (auto* v : { m_inspection.srv.Get(), m_ownedSrv.Get(), m_fogBackdropSrv.Get(), m_packedMaskSrv.Get(), m_cellHistory.srv.Get() })
             view(use.targets, v);
         for (const auto& t : m_native.targets) view(use.targets, t.srv.Get());
@@ -5754,13 +6895,17 @@ namespace snan::viewer
                 for (std::size_t i = 0; i < r.size(); ++i) {
                     if (slot.rasterBackend == RasterBackend::Coverage && i != RasterEnd) continue;
                     if (i == ReplayEnd && slot.rasterBackend == RasterBackend::Nvapi) continue;
+                    if (slot.unifiedVisBuffer && (i == EmptyBegin || i == EmptyEnd)) continue;
                     if (!read(slot.rasterStamps[i].Get(), r[i])) return false;
                 }
                 if (slot.rasterBackend == RasterBackend::Coverage) {
                     r[ClearBegin] = r[ClearEnd] = t[1];
                     r[ResolveEnd] = r[ReplayEnd] = r[RasterEnd];
                     r[EmptyBegin] = r[EmptyEnd] = t[9];
-                } else if (slot.rasterBackend == RasterBackend::Nvapi) r[ReplayEnd] = r[RasterEnd];
+                } else {
+                    if (slot.rasterBackend == RasterBackend::Nvapi) r[ReplayEnd] = r[RasterEnd];
+                    if (slot.unifiedVisBuffer) r[EmptyBegin] = r[EmptyEnd] = t[9];
+                }
                 complete = complete && std::is_sorted(r.begin(), r.end()) &&
                     t[0] <= r[ClearBegin] && r[ClearEnd] <= t[1] && t[1] <= r[RasterEnd] &&
                     r[ResolveEnd] <= t[2] && t[9] <= r[EmptyBegin];
@@ -6025,6 +7170,13 @@ namespace snan::viewer
         const auto assetCount = static_cast<std::uint32_t>(assets.size());
         st.groups.assign(groupCount, StreamGroup{});
         st.clusters.assign(clusterCount, StreamCluster{});
+        if (m_config.compactStreamingPool) {
+            st.compactVHandles.assign(clusterCount, CompactAllocHandle{});
+            st.compactTHandles.assign(clusterCount, CompactAllocHandle{});
+        } else {
+            st.compactVHandles.clear();
+            st.compactTHandles.clear();
+        }
 
         // Parent edges: cluster c (in group P) simplified from group R -> P is a parent of R.
         std::vector<std::uint64_t> pairs;
@@ -6099,23 +7251,103 @@ namespace snan::viewer
             }
         }
 
+        st.compact = m_config.compactStreamingPool;
         st.slotVertices = maxV;
         st.slotTriangles = maxT;
-        const std::uint64_t slotBytes = static_cast<std::uint64_t>(maxV) * sizeof(SnanGpuVertex) + static_cast<std::uint64_t>(maxT) * 4u;
-        std::uint64_t slots = slotBytes ? st.poolBytesSetting / slotBytes : 0u;
-        if (slotBytes) {
-            slots = std::max<std::uint64_t>(slots, 4ull * maxGroupClusters);   // always room for a group + its ancestors
-            // Each cluster can own at most one slot. Even a fully resident small
-            // world cannot use the remaining capacity of a large configured pool.
-            slots = std::min(slots, streamableClusters);
+        std::uint64_t totalVerts = 0u;
+        std::uint64_t totalTris = 0u;
+        if (st.compact) {
+            const std::uint32_t vPageUnits = std::max(256u, CompactPoolAllocator::RoundUpClassSize(std::max(1u, maxV)));
+            const std::uint32_t tPageUnits = std::max(512u, CompactPoolAllocator::RoundUpClassSize(std::max(1u, maxT)));
+            CompactPoolAllocator vProbe, tProbe;
+            vProbe.Initialize(0u, vPageUnits, std::max(1u, maxV));
+            tProbe.Initialize(0u, tPageUnits, std::max(1u, maxT));
+            std::array<std::uint64_t, CompactPoolAllocator::kAllClasses.size() + 1u> vClassCounts{};
+            std::array<std::uint64_t, CompactPoolAllocator::kAllClasses.size() + 1u> tClassCounts{};
+            for (std::uint32_t gi = 0; gi < groupCount; ++gi) {
+                const StreamGroup& g = st.groups[gi];
+                if (g.pinned) continue;
+                for (std::uint32_t c = g.clusterOffset; c < g.clusterOffset + g.clusterCount; ++c) {
+                    const std::uint32_t vc = UnpackClusterVertexCount(st.clusters[c].packedCounts);
+                    const std::uint32_t tc = UnpackClusterTriangleCount(st.clusters[c].packedCounts);
+                    if (vc > 0u) {
+                        const std::uint32_t cls = vProbe.ClassForCount(vc);
+                        if (cls != CompactPoolAllocator::kNoClass) ++vClassCounts[cls];
+                    }
+                    if (tc > 0u) {
+                        const std::uint32_t cls = tProbe.ClassForCount(tc);
+                        if (cls != CompactPoolAllocator::kNoClass) ++tClassCounts[cls];
+                    }
+                }
+            }
+            const std::uint64_t vPageBytes = static_cast<std::uint64_t>(vPageUnits) * sizeof(SnanGpuVertex);
+            const std::uint64_t tPageBytes = static_cast<std::uint64_t>(tPageUnits) * 4ull;
+            std::uint64_t capVPages = 0ull, capTPages = 0ull;
+            for (std::size_t cls = 0; cls < vClassCounts.size(); ++cls) {
+                if (vClassCounts[cls] > 0ull) {
+                    const std::uint32_t perPage = std::max(1u, vProbe.ClassCapacity(static_cast<std::uint32_t>(cls)));
+                    capVPages += (vClassCounts[cls] + perPage - 1ull) / perPage;
+                }
+            }
+            for (std::size_t cls = 0; cls < tClassCounts.size(); ++cls) {
+                if (tClassCounts[cls] > 0ull) {
+                    const std::uint32_t perPage = std::max(1u, tProbe.ClassCapacity(static_cast<std::uint32_t>(cls)));
+                    capTPages += (tClassCounts[cls] + perPage - 1ull) / perPage;
+                }
+            }
+            const std::uint32_t vMaxPerPage = std::max(1u, vProbe.ClassCapacity(vProbe.ClassForCount(std::max(1u, maxV))));
+            const std::uint32_t tMaxPerPage = std::max(1u, tProbe.ClassCapacity(tProbe.ClassForCount(std::max(1u, maxT))));
+            const std::uint64_t floorClusters = 4ull * maxGroupClusters;
+            const std::uint64_t floorVPages = floorClusters ? ((floorClusters + vMaxPerPage - 1ull) / vMaxPerPage) : 0ull;
+            const std::uint64_t floorTPages = floorClusters ? ((floorClusters + tMaxPerPage - 1ull) / tMaxPerPage) : 0ull;
+
+            const std::uint64_t capVBytes = capVPages * vPageBytes;
+            const std::uint64_t capTBytes = capTPages * tPageBytes;
+            const std::uint64_t capTotalBytes = capVBytes + capTBytes;
+            std::uint64_t targetVBytes = 0ull, targetTBytes = 0ull;
+            if (capTotalBytes > 0ull) {
+                targetVBytes = static_cast<std::uint64_t>((static_cast<long double>(st.poolBytesSetting) * static_cast<long double>(capVBytes)) /
+                                                          static_cast<long double>(capTotalBytes));
+                targetTBytes = st.poolBytesSetting > targetVBytes ? (st.poolBytesSetting - targetVBytes) : 0ull;
+            } else {
+                targetVBytes = (st.poolBytesSetting * 4ull) / 5ull;
+                targetTBytes = st.poolBytesSetting - targetVBytes;
+            }
+            const std::uint64_t vPages = std::clamp<std::uint64_t>(vPageBytes ? (targetVBytes / vPageBytes) : 0ull, floorVPages, std::max(floorVPages, capVPages));
+            const std::uint64_t tPages = std::clamp<std::uint64_t>(tPageBytes ? (targetTBytes / tPageBytes) : 0ull, floorTPages, std::max(floorTPages, capTPages));
+
+            const std::uint64_t poolVertsReq = vPages * vPageUnits;
+            const std::uint64_t poolTrisReq = tPages * tPageUnits;
+            if (poolVertsReq > 0xFFFFFFFFull || poolTrisReq > 0xFFFFFFFFull) {
+                SetError(outError, "Compact geometry streaming pool exceeds index limits.");
+                return false;
+            }
+            st.vertexAlloc.Initialize(static_cast<std::uint32_t>(poolVertsReq), vPageUnits, std::max(1u, maxV));
+            st.triangleAlloc.Initialize(static_cast<std::uint32_t>(poolTrisReq), tPageUnits, std::max(1u, maxT));
+            st.poolVertices = st.vertexAlloc.CapacityUnits();
+            st.poolTriangles = st.triangleAlloc.CapacityUnits();
+            st.compactPoolBytes = static_cast<std::uint64_t>(st.poolVertices) * sizeof(SnanGpuVertex) +
+                                  static_cast<std::uint64_t>(st.poolTriangles) * 4ull;
+            st.slotCount = 0u;
+            totalVerts = pinnedVerts + st.poolVertices;
+            totalTris = pinnedTris + st.poolTriangles;
+        } else {
+            const std::uint64_t slotBytes = static_cast<std::uint64_t>(maxV) * sizeof(SnanGpuVertex) + static_cast<std::uint64_t>(maxT) * 4u;
+            std::uint64_t slots = slotBytes ? st.poolBytesSetting / slotBytes : 0u;
+            if (slotBytes) {
+                slots = std::max<std::uint64_t>(slots, 4ull * maxGroupClusters);   // always room for a group + its ancestors
+                // Each cluster can own at most one slot. Even a fully resident small
+                // world cannot use the remaining capacity of a large configured pool.
+                slots = std::min(slots, streamableClusters);
+            }
+            st.slotCount = static_cast<std::uint32_t>(slots);
+            totalVerts = pinnedVerts + slots * maxV;
+            totalTris = pinnedTris + slots * maxT;
         }
-        const std::uint64_t totalVerts = pinnedVerts + slots * maxV;
-        const std::uint64_t totalTris = pinnedTris + slots * maxT;
         if (totalVerts * sizeof(SnanGpuVertex) > 0xFFFFFFFFull || totalTris * 4u > 0xFFFFFFFFull) {
             SetError(outError, "Geometry streaming pool exceeds 4 GB.");
             return false;
         }
-        st.slotCount = static_cast<std::uint32_t>(slots);
         st.pinnedVertices = static_cast<std::uint32_t>(pinnedVerts);
         st.pinnedTriangles = static_cast<std::uint32_t>(pinnedTris);
         st.pinnedBytes = pinnedVerts * sizeof(SnanGpuVertex) + pinnedTris * 4u;
@@ -6185,9 +7417,11 @@ namespace snan::viewer
             m_diskLoader = std::make_unique<DiskPageLoader>(m_diskStore, 64u, 4u);
         }
 
-        st.freeSlots.resize(st.slotCount);
-        for (std::uint32_t i = 0; i < st.slotCount; ++i) {
-            st.freeSlots[i] = st.slotCount - 1u - i;   // pop_back hands out slot 0, 1, 2, ...
+        if (!st.compact) {
+            st.freeSlots.resize(st.slotCount);
+            for (std::uint32_t i = 0; i < st.slotCount; ++i) {
+                st.freeSlots[i] = st.slotCount - 1u - i;   // pop_back hands out slot 0, 1, 2, ...
+            }
         }
 
         // Residency bits: pinned roots resident from frame 1.
@@ -6539,6 +7773,9 @@ namespace snan::viewer
                         if (gr.speculative && rb.frameIndex >= gr.lastUsed) {
                             gr.speculative = false;
                             st.speculativeSlots -= gr.clusterCount;
+                            if (st.compact) {
+                                st.speculativeBytes = st.speculativeBytes >= gr.uploadBytes ? (st.speculativeBytes - gr.uploadBytes) : 0ull;
+                            }
                             ++m_streamStats.totalPrefetchHits;
                         }
                         TouchGroup(g, rb.frameIndex);
@@ -6648,9 +7885,32 @@ namespace snan::viewer
             return waiting;
         };
 
+        std::vector<std::uint32_t> closureVerts;
+        std::vector<std::uint32_t> closureTris;
+        auto canEverFit = [](const CompactPoolAllocator& alloc, std::span<const std::uint32_t> counts) -> bool {
+            std::array<std::uint32_t, CompactPoolAllocator::kAllClasses.size() + 1u> need{};
+            for (const std::uint32_t c : counts) {
+                if (c == 0u) continue;
+                const std::uint32_t cls = alloc.ClassForCount(c);
+                if (cls == CompactPoolAllocator::kNoClass) return false;
+                ++need[cls];
+            }
+            std::uint64_t pages = 0ull;
+            for (std::uint32_t cls = 0u; cls < static_cast<std::uint32_t>(need.size()); ++cls) {
+                if (need[cls] == 0u) continue;
+                const std::uint32_t cap = alloc.ClassCapacity(cls);
+                if (cap == 0u) return false;
+                pages += (static_cast<std::uint64_t>(need[cls]) + cap - 1ull) / cap;
+            }
+            return pages <= alloc.TotalPages();
+        };
+
         std::vector<std::uint32_t> deferred;
+        constexpr std::uint32_t kMaxCompactBlockedSkip = 16u;
         for (int pass = 0; pass < 2; ++pass) {
             deferred.clear();
+            bool exhaustedCold = false;
+            std::uint32_t compactBlockedSkipped = 0u;
             std::size_t i = 0;
             for (; i < st.pending.size(); ++i) {
                 const std::uint32_t g = st.pending[i];
@@ -6662,11 +7922,23 @@ namespace snan::viewer
                 visit(visit, g);
                 std::uint64_t bytes = 0;
                 std::uint32_t slotsNeeded = 0;
-                for (const std::uint32_t x : closure) {
-                    bytes += st.groups[x].uploadBytes;
-                    slotsNeeded += st.groups[x].clusterCount;
+                if (st.compact) {
+                    closureVerts.clear();
+                    closureTris.clear();
                 }
-                if (slotsNeeded > st.slotCount) {
+                for (const std::uint32_t x : closure) {
+                    const StreamGroup& gx = st.groups[x];
+                    bytes += gx.uploadBytes;
+                    slotsNeeded += gx.clusterCount;
+                    if (st.compact) {
+                        for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                            closureVerts.push_back(UnpackClusterVertexCount(st.clusters[c].packedCounts));
+                            closureTris.push_back(UnpackClusterTriangleCount(st.clusters[c].packedCounts));
+                        }
+                    }
+                }
+                if (st.compact ? (!canEverFit(st.vertexAlloc, closureVerts) || !canEverFit(st.triangleAlloc, closureTris))
+                               : (slotsNeeded > st.slotCount)) {
                     ++m_streamStats.tooLargeThisFrame;
                     continue;   // can never fit this pool: the resident ancestor keeps rendering (crack-free)
                 }
@@ -6697,7 +7969,26 @@ namespace snan::viewer
                         }
                     }
                 }
-                if (st.freeSlots.size() < slotsNeeded && !EvictForSlots(slotsNeeded)) {
+                if (st.compact) {
+                    const auto vNeed = st.vertexAlloc.ComputeNeed(closureVerts);
+                    const auto tNeed = st.triangleAlloc.ComputeNeed(closureTris);
+                    const bool fitsNow = st.vertexAlloc.CanAllocate(vNeed) && st.triangleAlloc.CanAllocate(tNeed);
+                    if (!fitsNow && (exhaustedCold || !EvictForClosure(vNeed, tNeed, exhaustedCold))) {
+                        m_streamStats.poolBlockedThisFrame = true;
+                        deferred.push_back(g);
+                        if (++compactBlockedSkipped >= kMaxCompactBlockedSkip) {
+                            ++i;
+                            break;
+                        }
+                        continue; // Skip blocked class so other classes with free slots keep streaming (M2).
+                    }
+                    if (!AllocateClosureCompact(closure)) {
+                        m_streamStats.poolBlockedThisFrame = true;
+                        deferred.push_back(g);
+                        ++i;
+                        break;
+                    }
+                } else if (st.freeSlots.size() < slotsNeeded && !EvictForSlots(slotsNeeded)) {
                     m_streamStats.poolBlockedThisFrame = true;
                     break;      // pool saturated by geometry in use: keep the cut, retry when something cools down
                 }
@@ -6749,7 +8040,8 @@ namespace snan::viewer
             std::partial_sort(st.predicted.begin(), st.predicted.begin() + count, st.predicted.end(), first);
             st.predicted.resize(count);
             for (const auto g : st.predicted) {
-                if (!left || !spare || st.freeSlots.size() <= reserve || st.speculativeSlots >= limit) break;
+                if (!left || !spare) break;
+                if (!st.compact && (st.freeSlots.size() <= reserve || st.speculativeSlots >= limit)) break;
                 if (st.groups[g].resident) continue;
                 ++st.visitEpoch;
                 closure.clear();
@@ -6758,19 +8050,43 @@ namespace snan::viewer
                 std::uint64_t bytes = 0;
                 std::uint32_t slots = 0;
                 bool failed = false;
-                for (const auto x : closure) {
-                    bytes += st.groups[x].uploadBytes;
-                    slots += st.groups[x].clusterCount;
-                    failed |= st.groups[x].disk && st.diskState[x] == kDiskFailed;
+                if (st.compact) {
+                    closureVerts.clear();
+                    closureTris.clear();
                 }
-                if (failed || bytes > spare || slots + reserve > st.freeSlots.size() ||
-                    st.speculativeSlots + slots > limit) continue;
+                for (const auto x : closure) {
+                    const StreamGroup& gx = st.groups[x];
+                    bytes += gx.uploadBytes;
+                    slots += gx.clusterCount;
+                    failed |= gx.disk && st.diskState[x] == kDiskFailed;
+                    if (st.compact) {
+                        for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                            closureVerts.push_back(UnpackClusterVertexCount(st.clusters[c].packedCounts));
+                            closureTris.push_back(UnpackClusterTriangleCount(st.clusters[c].packedCounts));
+                        }
+                    }
+                }
+                if (failed || bytes > spare) continue;
+                if (st.compact) {
+                    const std::uint64_t byteReserve = (st.compactPoolBytes + 7ull) / 8ull;
+                    const std::uint64_t usedBytes = static_cast<std::uint64_t>(st.vertexAlloc.UsedSlottedUnits()) * sizeof(SnanGpuVertex) +
+                                                    static_cast<std::uint64_t>(st.triangleAlloc.UsedSlottedUnits()) * 4ull;
+                    const std::uint64_t freeBytes = st.compactPoolBytes > usedBytes ? (st.compactPoolBytes - usedBytes) : 0ull;
+                    const std::uint64_t specLimitBytes = std::max<std::uint64_t>(5120ull, byteReserve);
+                    if (bytes + byteReserve > freeBytes || st.speculativeBytes + bytes > specLimitBytes ||
+                        !st.vertexAlloc.CanAllocate(closureVerts) || !st.triangleAlloc.CanAllocate(closureTris)) {
+                        continue;
+                    }
+                } else if (slots + reserve > st.freeSlots.size() || st.speculativeSlots + slots > limit) {
+                    continue;
+                }
                 if (st.anyDisk && closureOnDisk(false) &&
                     (st.diskInFlight + closure.size() > 128u || st.diskInFlightBytes + bytes > (4u << 20u) ||
                      st.diskReadyBytes + st.diskInFlightBytes + bytes > st.diskCacheCapBytes / 2u)) continue;
                 spare -= bytes;
                 left -= static_cast<std::uint32_t>(closure.size());
                 if (st.anyDisk && closureOnDisk(true)) continue;
+                if (st.compact && !AllocateClosureCompact(closure)) continue;
                 for (const auto x : closure) MakeGroupResident(x, true);
                 st.uploadedBytesThisFrame += bytes;
             }
@@ -6802,19 +8118,110 @@ namespace snan::viewer
         return st.freeSlots.size() >= slotsNeeded;
     }
 
+    bool D3D11NaniteRenderer::EvictForClosure(const CompactPoolAllocator::ClassNeed& vNeed,
+                                              const CompactPoolAllocator::ClassNeed& tNeed,
+                                              bool& exhaustedCold)
+    {
+        StreamingState& st = m_stream;
+        if (!st.haveFeedback) {
+            exhaustedCold = true;
+            return false;
+        }
+        auto fits = [&]() {
+            return st.vertexAlloc.CanAllocate(vNeed) && st.triangleAlloc.CanAllocate(tNeed);
+        };
+        if (fits()) {
+            return true;
+        }
+        for (int sweep = 0; sweep < 2; ++sweep) {
+            std::uint32_t x = st.lruTail;
+            bool evictedAny = false;
+            while (x != kNoGroup) {
+                const StreamGroup& gx = st.groups[x];
+                const std::uint32_t prev = gx.lruPrev;
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                    EvictGroup(x);
+                    evictedAny = true;
+                    if (fits()) {
+                        return true;
+                    }
+                }
+                x = prev;
+            }
+            if (!evictedAny) {
+                break;
+            }
+        }
+        exhaustedCold = true;
+        return false;
+    }
+
+    bool D3D11NaniteRenderer::AllocateClosureCompact(std::span<const std::uint32_t> closure)
+    {
+        StreamingState& st = m_stream;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> byVerts;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> byTris;
+        for (const std::uint32_t g : closure) {
+            const StreamGroup& gr = st.groups[g];
+            for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                const StreamCluster& sc = st.clusters[c];
+                byVerts.emplace_back(UnpackClusterVertexCount(sc.packedCounts), c);
+                byTris.emplace_back(UnpackClusterTriangleCount(sc.packedCounts), c);
+            }
+        }
+        // Descending order matches CanAllocate's largest-to-smallest simulation + larger-class borrow.
+        std::sort(byVerts.begin(), byVerts.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(byTris.begin(), byTris.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        bool ok = true;
+        for (const auto& [vc, c] : byVerts) {
+            if (!st.vertexAlloc.Allocate(vc, st.compactVHandles[c])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            for (const auto& [tc, c] : byTris) {
+                if (!st.triangleAlloc.Allocate(tc, st.compactTHandles[c])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            assert(false && "AllocateClosureCompact failed after CanAllocate succeeded");
+            for (const auto& [vc, c] : byVerts) {
+                (void)vc;
+                st.vertexAlloc.Free(st.compactVHandles[c]);
+            }
+            for (const auto& [tc, c] : byTris) {
+                (void)tc;
+                st.triangleAlloc.Free(st.compactTHandles[c]);
+            }
+            return false;
+        }
+        return true;
+    }
+
     void D3D11NaniteRenderer::EvictGroup(std::uint32_t g)
     {
         StreamingState& st = m_stream;
         StreamGroup& gr = st.groups[g];
         for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
             StreamCluster& sc = st.clusters[c];
-            if (sc.slot != 0xFFFFFFFFu) {
+            if (st.compact) {
+                st.vertexAlloc.Free(st.compactVHandles[c]);
+                st.triangleAlloc.Free(st.compactTHandles[c]);
+            } else if (sc.slot != 0xFFFFFFFFu) {
                 st.freeSlots.push_back(sc.slot);
                 sc.slot = 0xFFFFFFFFu;
             }
         }
         if (gr.speculative) {
             st.speculativeSlots -= gr.clusterCount;
+            if (st.compact) {
+                st.speculativeBytes = st.speculativeBytes >= gr.uploadBytes ? (st.speculativeBytes - gr.uploadBytes) : 0ull;
+            }
             gr.speculative = false;
             ++m_streamStats.prefetchDiscards;
         }
@@ -6845,10 +8252,17 @@ namespace snan::viewer
             payloadIt = st.diskReady.find(g);
             payload = payloadIt != st.diskReady.end() ? &payloadIt->second : nullptr;
         }
-        for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
-            st.clusters[c].slot = st.freeSlots.back();
-            st.freeSlots.pop_back();
-            QueueClusterUpload(c, payload);
+        if (st.compact) {
+            for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                assert(st.compactVHandles[c].Valid() && st.compactTHandles[c].Valid());
+                QueueClusterUpload(c, payload);
+            }
+        } else {
+            for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                st.clusters[c].slot = st.freeSlots.back();
+                st.freeSlots.pop_back();
+                QueueClusterUpload(c, payload);
+            }
         }
         if (gr.disk) {
             // The payload now lives in the upload batch / GPU pool: free the CPU copy (re-read from disk after eviction).
@@ -6873,6 +8287,7 @@ namespace snan::viewer
             else st.lruHead = g;
             st.lruTail = g;
             st.speculativeSlots += gr.clusterCount;
+            if (st.compact) st.speculativeBytes += gr.uploadBytes;
             ++m_streamStats.prefetchedThisFrame;
             ++m_streamStats.totalPrefetched;
         } else {
@@ -6912,8 +8327,8 @@ namespace snan::viewer
         }
         std::uint32_t* cmd = st.mappedCmds + static_cast<std::size_t>(st.batchCmds) * 4u;
         cmd[0] = clusterIndex;
-        cmd[1] = st.pinnedVertices + sc.slot * st.slotVertices;
-        cmd[2] = st.pinnedTriangles + sc.slot * st.slotTriangles;
+        cmd[1] = st.pinnedVertices + (st.compact ? st.compactVHandles[clusterIndex].offset : sc.slot * st.slotVertices);
+        cmd[2] = st.pinnedTriangles + (st.compact ? st.compactTHandles[clusterIndex].offset : sc.slot * st.slotTriangles);
         cmd[3] = st.batchWords;
         const void* srcV = nullptr;
         const void* srcT = nullptr;
@@ -7039,12 +8454,29 @@ namespace snan::viewer
         s.residentGroups = st.residentCount;
         s.pinnedRootGroups = st.pinnedCount;
         s.pendingRequests = static_cast<std::uint32_t>(st.pending.size());
-        s.poolSlotsTotal = st.slotCount;
-        s.poolSlotsUsed = st.slotCount - static_cast<std::uint32_t>(st.freeSlots.size());
+        s.poolSlotsTotal = st.compact ? 0u : st.slotCount;
+        s.poolSlotsUsed = st.compact ? st.vertexAlloc.LiveAllocations() : (st.slotCount - static_cast<std::uint32_t>(st.freeSlots.size()));
         s.slotVertices = st.slotVertices;
         s.slotTriangles = st.slotTriangles;
-        s.poolUsedMB = slotBytes * s.poolSlotsUsed / 1048576.0;
-        s.poolBudgetMB = slotBytes * s.poolSlotsTotal / 1048576.0;
+        s.compactPool = st.compact;
+        if (st.compact) {
+            s.compactVertexPagesUsed = st.vertexAlloc.ActivePages();
+            s.compactVertexPagesTotal = st.vertexAlloc.TotalPages();
+            s.compactTrianglePagesUsed = st.triangleAlloc.ActivePages();
+            s.compactTrianglePagesTotal = st.triangleAlloc.TotalPages();
+            s.compactExactBytes = static_cast<std::uint64_t>(st.vertexAlloc.UsedExactUnits()) * sizeof(SnanGpuVertex) +
+                                  static_cast<std::uint64_t>(st.triangleAlloc.UsedExactUnits()) * 4ull;
+            s.compactSlottedBytes = static_cast<std::uint64_t>(st.vertexAlloc.UsedSlottedUnits()) * sizeof(SnanGpuVertex) +
+                                    static_cast<std::uint64_t>(st.triangleAlloc.UsedSlottedUnits()) * 4ull;
+            s.poolUsedMB = static_cast<double>(s.compactSlottedBytes) / 1048576.0;
+            s.poolBudgetMB = static_cast<double>(st.compactPoolBytes) / 1048576.0;
+        } else {
+            s.compactVertexPagesUsed = s.compactVertexPagesTotal = 0u;
+            s.compactTrianglePagesUsed = s.compactTrianglePagesTotal = 0u;
+            s.compactExactBytes = s.compactSlottedBytes = 0ull;
+            s.poolUsedMB = slotBytes * s.poolSlotsUsed / 1048576.0;
+            s.poolBudgetMB = slotBytes * s.poolSlotsTotal / 1048576.0;
+        }
         s.pinnedMB = static_cast<double>(st.pinnedBytes) / 1048576.0;
         s.feedbackFrame = st.lastFeedbackFrame;
         s.diskBacked = st.anyDisk;
@@ -7076,9 +8508,11 @@ namespace snan::viewer
         }
         const auto groupCount = static_cast<std::uint32_t>(st.groups.size());
         std::vector<std::uint32_t> residentChildren(groupCount, 0u);
-        std::uint64_t usedSlots = 0, speculativeSlots = 0, speculativeGroups = 0;
+        std::uint64_t usedSlots = 0, speculativeSlots = 0, speculativeGroups = 0, speculativeBytes = 0;
         std::uint32_t resident = 0;
-        std::vector<std::uint8_t> slotSeen(st.slotCount, 0u);
+        std::vector<std::uint8_t> slotSeen(st.compact ? 0u : st.slotCount, 0u);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> vIntervals;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> tIntervals;
         for (std::uint32_t g = 0; g < groupCount; ++g) {
             const StreamGroup& gr = st.groups[g];
             const bool bit = ((st.residencyBits[g >> 5u] >> (g & 31u)) & 1u) != 0u;
@@ -7089,6 +8523,7 @@ namespace snan::viewer
                 if (gr.pinned || !gr.resident) return "invalid speculative residency";
                 ++speculativeGroups;
                 speculativeSlots += gr.clusterCount;
+                speculativeBytes += gr.uploadBytes;
             }
             if (gr.pinned && !gr.resident) {
                 return "pinned root group " + std::to_string(g) + " is not resident";
@@ -7107,12 +8542,36 @@ namespace snan::viewer
             }
             if (!gr.pinned) {
                 for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
-                    const std::uint32_t slot = st.clusters[c].slot;
-                    if (slot >= st.slotCount || slotSeen[slot]) {
-                        return "cluster " + std::to_string(c) + " has an invalid or shared pool slot";
+                    const StreamCluster& sc = st.clusters[c];
+                    if (st.compact) {
+                        const std::uint32_t vc = UnpackClusterVertexCount(sc.packedCounts);
+                        const std::uint32_t tc = UnpackClusterTriangleCount(sc.packedCounts);
+                        const CompactAllocHandle& vh = st.compactVHandles[c];
+                        const CompactAllocHandle& th = st.compactTHandles[c];
+                        if (!vh.Valid() || !th.Valid()) {
+                            return "compact cluster " + std::to_string(c) + " holds invalid slab handle";
+                        }
+                        if (vc > 0u) {
+                            if (static_cast<std::uint64_t>(vh.offset) + vc > st.poolVertices) {
+                                return "compact cluster " + std::to_string(c) + " vertex interval out of bounds";
+                            }
+                            vIntervals.emplace_back(vh.offset, vh.offset + vc);
+                        }
+                        if (tc > 0u) {
+                            if (static_cast<std::uint64_t>(th.offset) + tc > st.poolTriangles) {
+                                return "compact cluster " + std::to_string(c) + " triangle interval out of bounds";
+                            }
+                            tIntervals.emplace_back(th.offset, th.offset + tc);
+                        }
+                        ++usedSlots;
+                    } else {
+                        const std::uint32_t slot = sc.slot;
+                        if (slot >= st.slotCount || slotSeen[slot]) {
+                            return "cluster " + std::to_string(c) + " has an invalid or shared pool slot";
+                        }
+                        slotSeen[slot] = 1u;
+                        ++usedSlots;
                     }
-                    slotSeen[slot] = 1u;
-                    ++usedSlots;
                 }
             }
         }
@@ -7122,13 +8581,32 @@ namespace snan::viewer
             }
         }
         if (speculativeSlots != st.speculativeSlots ||
+            (st.compact && speculativeBytes != st.speculativeBytes) ||
             speculativeGroups + m_streamStats.totalPrefetchHits + m_streamStats.prefetchDiscards != m_streamStats.totalPrefetched) {
             return "prefetch accounting mismatch";
         }
         if (resident != st.residentCount) {
             return "resident group count mismatch";
         }
-        if (usedSlots + st.freeSlots.size() != st.slotCount) {
+        if (st.compact) {
+            if (const std::string ve = st.vertexAlloc.Validate(); !ve.empty()) return ve;
+            if (const std::string te = st.triangleAlloc.Validate(); !te.empty()) return te;
+            if (vIntervals.size() != st.vertexAlloc.LiveAllocations() || tIntervals.size() != st.triangleAlloc.LiveAllocations()) {
+                return "compact pool live allocation count mismatch";
+            }
+            std::sort(vIntervals.begin(), vIntervals.end());
+            for (std::size_t i = 1; i < vIntervals.size(); ++i) {
+                if (vIntervals[i - 1].second > vIntervals[i].first) {
+                    return "compact pool vertex interval overlap detected";
+                }
+            }
+            std::sort(tIntervals.begin(), tIntervals.end());
+            for (std::size_t i = 1; i < tIntervals.size(); ++i) {
+                if (tIntervals[i - 1].second > tIntervals[i].first) {
+                    return "compact pool triangle interval overlap detected";
+                }
+            }
+        } else if (usedSlots + st.freeSlots.size() != st.slotCount) {
             return "pool slot accounting mismatch (used " + std::to_string(usedSlots) + " + free " + std::to_string(st.freeSlots.size()) +
                    " != " + std::to_string(st.slotCount) + ")";
         }

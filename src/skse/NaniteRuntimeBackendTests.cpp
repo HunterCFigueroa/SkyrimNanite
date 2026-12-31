@@ -1837,6 +1837,10 @@ TEST_CASE("Cell water heights follow the load order and the worldspace defaults"
     auto broken = Join({Header({"Skyrim.esm"}), World(0x3c, {}, Cell(0x106, 6, -4, 2.f))});
     broken.resize(broken.size() - 5);
     Save(root / "Broken.esp", broken);
+    // A compressed record whose stream is damaged. xEdit and the game may still open the rest of the file.
+    auto damaged = Record("CELL", 0x01000123, 0x40000u, Join({Sub("XCLC", Join({Pod(6), Pod(-4), Blob(4)})), Sub("XCLW", Pod(3.f))}));
+    damaged[damaged.size() - 2] ^= 0xffu; // in the Adler-32 checksum
+    Save(root / "Damaged.esp", Join({Header({"Skyrim.esm"}), World(0x3c, {}, damaged)}));
 
     const std::vector<std::string> full{"skyrim.esm", "patch.esp", "orphan.esp", "broken.esp", "absent.esp"}, light{"island.esl"};
     const std::vector<fs::path> files{root / "Skyrim.esm", root / "Patch.esp", root / "Island.esl",
@@ -1879,6 +1883,19 @@ TEST_CASE("Cell water heights follow the load order and the worldspace defaults"
     std::stop_source stop;
     stop.request_stop();
     CHECK(ReadCellWaterHeights(files, full, light, 0x3c, stop.get_token()).heights.empty());
+
+    // A damaged plugin is named with the record, and leaves the heights of the plugins before it.
+    std::vector<std::string> withDamaged = full;
+    withDamaged.push_back("damaged.esp");
+    std::vector<fs::path> damagedFiles = files;
+    damagedFiles.push_back(root / "Damaged.esp");
+    const auto named = ReadCellWaterHeights(damagedFiles, withDamaged, light, 0x3c);
+    CHECK(named.skipped == 3);
+    CHECK(at(named, 6, -4) == -4650.f);
+    REQUIRE(named.problems.size() == 3);
+    CHECK(named.problems[0].starts_with("Broken.esp: "));
+    CHECK(named.problems[1] == "absent.esp: Missing file");
+    CHECK(named.problems[2] == "Damaged.esp: CELL 01000123: Damaged compressed record");
 }
 
 TEST_CASE("Whiterun's creek is far above Tamriel's sea in Skyrim.esm", "[water][corpus]") {
@@ -2531,7 +2548,9 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
 
     // A season is a folder with its own manifests. Meshes and unchanged textures stay with the world.
     CHECK_FALSE(backend.SetSeason(60, "win")); // Not baked yet, so it uses the usual world.
+    CHECK(backend.SeasonNotice().contains("unseasoned Tamriel"));
     fs::create_directory(cache / "win");
+    std::ofstream(cache / "win/season.txt") << "Missing MainFormSwap_WIN.ini. Non-winter .cgid files.";
     for (const auto& e : fs::directory_iterator(cache))
         if (e.is_regular_file() && e.path().extension() != ".satl") fs::copy_file(e.path(), cache / "win" / e.path().filename());
     for (const auto* name : {"diffuse.satl", "normal.satl"})
@@ -2539,14 +2558,24 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
             CHECK(pipeline::SnanTextureAtlas::Load(cache / name).SaveShared(cache / "win" / name) == 0);
     inside();
     CHECK(backend.SetSeason(60, "win"));
+    CHECK(backend.SeasonNotice().contains("MainFormSwap_WIN.ini"));
+    CHECK(backend.SeasonNotice().contains(".cgid"));
+    CHECK(backend.SeasonNotice().contains("xLODGen"));
+    fs::create_directories(data / "Textures/Terrain/Tamriel");
+    std::ofstream(data / "Textures/Terrain/Tamriel/Tamriel.4.0.0.WIN.dds") << "tile";
     change(60, WorldChange::ReturnFromInterior); // The season changed indoors, so nothing is kept.
     active(10);
     inside();
     CHECK_FALSE(backend.SetSeason(60, "win"));
+    CHECK_FALSE(backend.SeasonNotice().contains("xLODGen"));
     change(60, WorldChange::ReturnFromInterior);
     active(10); // Same season: kept.
     CHECK(backend.SetSeason(60, "sum")); // No data for summer: back to the usual world.
+    CHECK(backend.SeasonNotice().empty()); // No summer or spring swaps were planned.
     CHECK_FALSE(backend.SetSeason(60, "spr"));
+    CHECK(backend.SeasonNotice().empty());
+    CHECK_FALSE(backend.SetSeason(60, ""));
+    CHECK(backend.SeasonNotice().empty());
     change(60, WorldChange::Replace);
     active(11);
     inside();

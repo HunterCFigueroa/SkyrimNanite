@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -39,6 +40,7 @@ struct CellWaterHeights {
     float standard{kNone};      // of cells without their own height
     unsigned cells{}, own{};    // inside the window, and those with their own height
     unsigned skipped{};         // plugins that could not be read
+    std::vector<std::string> problems; // "<plugin>: <record>: <reason>" of those, in load order
 };
 
 // The records of one plugin that matter here. FormIDs are the engine's.
@@ -117,8 +119,14 @@ class CellWaterPlugin {
             bytes = bytes.subspan(4);
             constexpr int kZlibWithChecksum = 1 | 8; // TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32
             if (tinfl_decompress_mem_to_mem(scratch_.data(), scratch_.size(), bytes.data(), bytes.size(),
-                                            kZlibWithChecksum) != scratch_.size())
-                throw std::runtime_error("Damaged compressed record");
+                                            kZlibWithChecksum) != scratch_.size()) {
+                // Name the record, as the scan behind the cache does, so a player can find it in xEdit.
+                char sig[5]{};
+                std::memcpy(sig, &record.type, 4);
+                for (char* c = sig; c != sig + 4; ++c)
+                    if (*c < 32 || *c > 126) *c = '?';
+                throw std::runtime_error(std::format("{} {:08X}: Damaged compressed record", sig, record.form));
+            }
             bytes = scratch_;
         }
         std::optional<std::uint32_t> extended;
@@ -196,6 +204,7 @@ inline CellWaterHeights ReadCellWaterHeights(std::span<const std::filesystem::pa
 
     CellWaterHeights result;
     std::vector<CellWaterPlugin> plugins(files.size());
+    std::vector<std::string> problems(files.size());
     std::atomic_uint skipped{};
     ParallelFor(files.size(), 8, [&](std::size_t i) {
         if (stop.stop_requested()) return;
@@ -214,12 +223,18 @@ inline CellWaterHeights ReadCellWaterHeights(std::span<const std::filesystem::pa
                     throw std::runtime_error("Read failed");
             }
             plugins[i] = CellWaterPlugin(mapping ? mapping->bytes() : CellWaterPlugin::Bytes(copy), name, target, slots, names);
-        } catch (const std::exception&) {
+        } catch (const std::exception& e) {
             ++skipped;
+            try {
+                const auto text = files[i].filename().u8string();
+                problems[i] = std::string(reinterpret_cast<const char*>(text.data()), text.size()) + ": " + e.what();
+            } catch (...) {}
         }
     });
     if (stop.stop_requested()) return {};
     result.skipped = skipped;
+    for (auto& problem : problems)
+        if (!problem.empty()) result.problems.push_back(std::move(problem));
 
     // The last plugin wins, for the whole record.
     std::unordered_map<std::uint32_t, CellWaterPlugin::World> worlds;

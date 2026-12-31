@@ -19,11 +19,13 @@
 #include <psapi.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <exception>
 #include <format>
+#include <fstream>
 #include <ranges>
 #include <string>
 #include <unordered_set>
@@ -209,7 +211,8 @@ struct NaniteRuntimeBackend::ExteriorUpload {
     static constexpr std::array kRequiredTopFiles{"world.ssrc", "world.swld", "world.sman", "diffuse.satl"};
     static constexpr std::array kOptionalTopFiles{"build.json", "world.spar", "world.smtl", "normal.satl",
                                                   "grass.sgrs", "grass.slod", "terrain.sthf", "mountains.sthf",
-                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit"};
+                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit",
+                                                  "city-buildings.txt"};
     // A season folder takes most of its texture slices from the world's own files.
     static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl"};
     static constexpr std::array kTerrainFiles{"world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl"};
@@ -228,8 +231,9 @@ struct NaniteRuntimeBackend::ExteriorUpload {
 
     // Per-pass lighting, grass range, visibility and material settings are
     // reapplied independently. These settings affect the upload itself.
-    bool Matches(std::uint32_t id, std::string_view wanted, const Config& cfg) const {
-        return worldId == id && season == wanted && cfg.diskBackedStreaming && settings == UploadSettings(cfg);
+    bool Matches(std::uint32_t id, std::string_view wanted, const Config& cfg, bool streamedMaterialsReady) const {
+        return worldId == id && season == wanted && cfg.diskBackedStreaming &&
+               settings == UploadSettings(cfg, streamedMaterialsReady);
     }
 
     bool UsesTerrain() const noexcept { return settings.virtualTerrain && worldId == 0x3cu; }
@@ -342,8 +346,16 @@ bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) 
     std::error_code ec;
     const auto dir = WorldDirectory(id);
     const bool baked = !season.empty() && std::filesystem::is_regular_file(dir / season / "world.swld", ec);
-    if (!season.empty())
+    seasonNotice_.clear();
+    if (!season.empty()) {
         spdlog::info("[Seasons] {:08X} {}: {}", id, season, baked ? "has its own data" : "uses the usual world");
+        // AutoCook only makes season folders for Tamriel. Other worlds normally have none.
+        if (id == 0x3c && (baked || std::filesystem::is_regular_file(dir / "world.swld", ec))) {
+            const auto data = dataDir_.parent_path().parent_path().parent_path();
+            seasonNotice_ = autocook::SeasonNotice(data, dir, season, baked);
+            if (!seasonNotice_.empty()) spdlog::warn("[Seasons] {}", seasonNotice_);
+        }
+    }
     const std::string next(baked ? season : std::string_view{});
     return std::exchange(season_, next) != next;
 }
@@ -509,7 +521,11 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
 
     p.enableHiZ = f.settings.enableHiZ;
     p.softwareRaster = f.settings.softwareRaster;
+    p.softwareRasterMasked = f.settings.softwareRasterMasked;
     p.forceSm5Raster = f.settings.forceSm5Raster;
+    p.unifiedVisBuffer = f.settings.unifiedVisBuffer && !worldMap;
+    p.streamedMaterials = f.settings.streamedMaterials && !worldMap;
+    p.gpuBvhCull = f.settings.gpuBvhCull && !worldMap;
     p.enableBackfaceCone = true;
     p.errorThresholdPx = worldMap ? ResolveMapErrorThresholdPx(f.settings.errorThresholdPx) : f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;
@@ -598,7 +614,13 @@ std::string LightingFallback::Describe(Reason reason, std::string_view error) {
 void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings) try {
     viewer::RendererConfig cfg;
     cfg.compactWorkBuffers = settings.compactWorkBuffers || settings.doubleTriangleCapacity;
+    cfg.unifiedVisBuffer = settings.unifiedVisBuffer;
     if (settings.doubleTriangleCapacity) cfg.visibleTriangleCapacity *= 2u;
+    cfg.streamedMaterials = settings.streamedMaterials;
+    cfg.materialStreamPoolMB = settings.materialStreamPoolMB;
+    cfg.materialStreamBudgetMBPerFrame = settings.materialStreamBudgetMBPerFrame;
+    cfg.gpuBvhCull = settings.gpuBvhCull;
+    cfg.compactStreamingPool = settings.compactStreamingPool;
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;
@@ -607,9 +629,14 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     std::string error;
     const auto shaders = dataDir_ / "Shaders";
     nativeLightingError_.clear();
+    streamedMaterialsAtStart_ = settings.streamedMaterials;
     initialized_ = renderer_.InitializeExternal(device, context, cfg, shaders, &error);
     if (initialized_)
-        spdlog::info("Nanite renderer ready on {} (shaders {})", renderer_.AdapterName(), autocook::Utf8(shaders));
+        spdlog::info("Nanite renderer ready on {} (shaders {}, unifiedVisBuffer={}, streamedMaterials={}, matPoolMB={}, matBudgetMB={}, gpuBvhCull={}, compactStreamingPool={})",
+                     renderer_.AdapterName(), autocook::Utf8(shaders),
+                     cfg.unifiedVisBuffer, cfg.streamedMaterials,
+                     cfg.materialStreamPoolMB, cfg.materialStreamBudgetMBPerFrame,
+                     cfg.gpuBvhCull, cfg.compactStreamingPool);
     else
         spdlog::error("Nanite renderer initialization failed: {}", nativeLightingError_ = error.empty() ? "unknown error" : error);
     if (initialized_ && settings.nativeLighting) {
@@ -643,22 +670,75 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
+    lastParityMask_ = 0xFFFFFFFFu;
 } catch (const std::exception& e) {
     OnShutdown();
     spdlog::error("Renderer setup failed, keeping vanilla LOD: {}", e.what());
 }
 
+// ApplyCityBuildings writes "ID path.nif replaced ID path.nif ..." for successful swaps.
+// Paths can contain spaces. Ignore retained proxies, supplements and incomplete rows.
+static std::vector<SpinReplacement> CityReplacements(std::istream& report) {
+    const auto takeModel = [](std::string_view& row) -> std::uint32_t {
+        const auto end = row.find(".nif");
+        if (end == row.npos || end <= 9 || row[8] != ' ') return 0;
+        std::uint32_t id{};
+        const auto parsed = std::from_chars(row.data(), row.data() + 8, id, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != row.data() + 8) return 0;
+        row.remove_prefix(end + 4);
+        return id;
+    };
+    std::vector<SpinReplacement> pairs;
+    for (std::string line; std::getline(report, line);) {
+        std::string_view row(line);
+        if (row.ends_with('\r')) row.remove_suffix(1);
+        const auto proxy = takeModel(row);
+        constexpr std::string_view replaced = " replaced";
+        if (!proxy || !row.starts_with(replaced)) continue;
+        row.remove_prefix(replaced.size());
+        const auto start = pairs.size();
+        while (!row.empty()) {
+            if (row.front() != ' ') break;
+            row.remove_prefix(1);
+            const auto piece = takeModel(row);
+            if (!piece || piece == proxy) {
+                pairs.resize(start);
+                break;
+            }
+            pairs.push_back({piece, proxy, true});
+        }
+        if (!row.empty()) pairs.resize(start);
+    }
+    return pairs;
+}
+
 SpinBindings BindSpins(std::uint32_t world, std::span<const viewer::SceneInstance> placements,
-                       std::span<const DynamicLodPlacement> generated) {
+                       std::span<const DynamicLodPlacement> generated, std::istream* cityReport) {
     SpinBindings result;
+    // The optional report predates this handoff. Only bind IDs in the active
+    // Tamriel scene, and never suppress a child if the proxy itself was kept.
+    std::unordered_map<std::uint32_t, bool> present;
+    if (world == 0x3c && cityReport) {
+        result.replacements = CityReplacements(*cityReport);
+        for (const auto& pair : result.replacements) {
+            present.emplace(pair.live, false);
+            present.emplace(pair.cooked, false);
+        }
+    }
     // BOS may have selected a different sail mesh. Match the authored REFR
     // transform, before either model starts rotating, never its current phase.
     std::vector<const viewer::SceneInstance*> spins;
     for (const auto& p : placements) {
+        if (!present.empty()) {
+            if (auto it = present.find(p.formId); it != present.end()) it->second = true;
+        }
         if (!p.formId || !p.spin.Active()) continue;
         result.originals.push_back(p.formId);
         if (!generated.empty()) spins.push_back(&p);
     }
+    std::erase_if(result.replacements, [&](const auto& pair) {
+        return !present.at(pair.cooked) || present.at(pair.live);
+    });
     std::ranges::sort(result.originals);
     result.originals.erase(std::unique(result.originals.begin(), result.originals.end()), result.originals.end());
     for (const auto& proxy : generated) {
@@ -732,6 +812,9 @@ std::vector<float> NaniteRuntimeBackend::ReadWaterHeights(std::uint32_t id, cons
     spdlog::info("[Water] {:08X} {} cells, {} with their own water height, others {}, {} of {} plugins skipped, {:.1f} ms", id,
                  water.cells, water.own, water.standard, water.skipped, files.size(),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    // The game may load these anyway. Name them, so a player can clean or re-save them in xEdit.
+    for (std::size_t i = 0; i < water.problems.size() && i < 8; ++i)
+        spdlog::warn("[Water] skipped {}", water.problems[i]);
     return std::move(water.heights);
 } catch (const std::exception& e) {
     spdlog::warn("[Water] {:08X} using the sea level only: {}", id, e.what());
@@ -746,6 +829,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     worldMapFirstGpuFrame_ = 0;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
+    lastParityMask_ = 0xFFFFFFFFu;
     photoSources_.Reset();
     sourceCatalog_.reset();
     spins_ = {};
@@ -753,6 +837,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     emittance_.reset();
     atlasSlices_.clear();
     if (!initialized_) return;
+    renderer_.ClearMaterialStreamCatalog();
     shadowBatcher_.SetDiffuseAtlas(nullptr);
     renderer_.SetDiffuseAtlas(nullptr);
     renderer_.SetNormalAtlas(nullptr);
@@ -771,9 +856,9 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     spdlog::info("Worldspace {:08X} {}", id, editorId);
     const bool eligible = initialized_ && settings.enabled && upload_ && !renderer_.StreamingStats().diskReadErrors;
     const bool suspend = change == WorldChange::EnterInterior && !id && eligible && mainPasses_ &&
-                         uploadedWorld_ == requestedWorld_ && upload_->Matches(requestedWorld_, upload_->season, settings);
+                         uploadedWorld_ == requestedWorld_ && upload_->Matches(requestedWorld_, upload_->season, settings, streamedMaterialsAtStart_);
     const bool resume = change == WorldChange::ReturnFromInterior && !requestedWorld_ && id && eligible &&
-                        upload_->Matches(id, season_, settings);
+                        upload_->Matches(id, season_, settings, streamedMaterialsAtStart_);
     // Invalidate temporal state even when prewarm is disabled. No queued
     // result from the old activation can represent the new camera.
     renderer_.InvalidateExternalHistory();
@@ -785,6 +870,7 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
+    lastParityMask_ = 0xFFFFFFFFu;
     uploadedWorld_ = 0;
     parents_.reset();
     emittance_.reset();
@@ -818,7 +904,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         return;
     const auto dir = SeasonDirectory(id);
     const bool resuming = bool(suspended);
-    auto load = [this, generation, id, dir, settings, season = season_, suspended = std::move(suspended)](std::stop_token stop)
+    const bool streamedMaterialsReady = streamedMaterialsAtStart_;
+    auto load = [this, generation, id, dir, settings, streamedMaterialsReady, season = season_, suspended = std::move(suspended)](std::stop_token stop)
         -> std::unique_ptr<Dataset> {
         const auto start = std::chrono::steady_clock::now();
         const auto started = pipeline::ProfileTimestamp();
@@ -826,7 +913,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", autocook::Utf8(dir.filename()));
             return {};
         }
-        auto dataset = std::make_unique<Dataset>(settings);
+        auto dataset = std::make_unique<Dataset>(settings, streamedMaterialsReady);
         dataset->worldspaceFormId = id;
         dataset->generation = generation;
         std::error_code exists;
@@ -919,7 +1006,10 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         try {
             ok = viewer::BuildRealTamrielScene(dir / "world.swld", dir / "world.sman", dir / "diffuse.satl",
                                                dataset->scene, &diffuseSource, &error, options);
-            if (ok) dataset->spins = BindSpins(id, dataset->scene.instances, dynamicLod_);
+            if (ok) {
+                std::ifstream cityReport(dir / "city-buildings.txt");
+                dataset->spins = BindSpins(id, dataset->scene.instances, dynamicLod_, &cityReport);
+            }
             if (ok && checkedOrder && *checkedOrder != dataset->scene.loadOrderHash) {
                 ok = false;
                 error = "world.ssrc and world.swld load order mismatch";
@@ -1143,6 +1233,56 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             spdlog::warn("[GlowAtlas] unavailable: {}", e.what());
         }
         if (stop.stop_requested()) return {};
+        if (dataset->settings.streamedMaterials && (!dataset->atlas.Paths().empty() || !dataset->normals.Paths().empty())) {
+            try {
+                const auto data = dataDir_.parent_path().parent_path().parent_path();
+                auto vfs = std::make_shared<world::VirtualFileSystem>();
+                vfs->MountLooseRoot(data);
+                std::vector<std::string> modArchives;
+                std::unordered_set<std::string> modArchiveSet;
+                std::error_code matEc;
+                if (loadedSources) {
+                    for (const auto& a : loadedSources->archives) {
+                        std::string lower = a.path;
+                        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        modArchiveSet.insert(std::move(lower));
+                        modArchives.push_back(a.path);
+                    }
+                } else if (std::filesystem::exists(dir / "world.ssrc", matEc)) {
+                    const auto sources = pipeline::LoadProfileSources(dir / "world.ssrc");
+                    for (const auto& a : sources.archives) {
+                        std::string lower = a.path;
+                        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        modArchiveSet.insert(std::move(lower));
+                        modArchives.push_back(a.path);
+                    }
+                }
+                std::vector<std::filesystem::path> archives;
+                for (int idx = 0; idx <= 8; ++idx) {
+                    const auto name = std::format("Skyrim - Textures{}.bsa", idx);
+                    std::string lower = name;
+                    std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (!modArchiveSet.contains(lower)) archives.push_back(data / name);
+                }
+                for (const auto& name : modArchives) {
+                    const auto u8name = std::u8string(reinterpret_cast<const char8_t*>(name.data()), name.size());
+                    archives.push_back(data / std::filesystem::path(u8name));
+                }
+                std::vector<std::string> requests;
+                requests.reserve(dataset->atlas.Paths().size() + dataset->normals.Paths().size());
+                for (const auto& p : dataset->atlas.Paths()) if (!p.empty()) requests.push_back(p);
+                for (const auto& p : dataset->normals.Paths()) if (!p.empty()) requests.push_back(p);
+                vfs->MountOptionalFiles(archives, requests, stop);
+                if (!stop.stop_requested()) {
+                    dataset->materialVfs = std::move(vfs);
+                    spdlog::info("[StreamedMaterials] Mounted VFS for {} texture requests", requests.size());
+                }
+            } catch (const std::exception& e) {
+                dataset->materialVfs.reset();
+                spdlog::warn("[StreamedMaterials] VFS unavailable (using .satl fallback): {}", e.what());
+            }
+        }
+        if (stop.stop_requested()) return {};
         dataset->verifiedTerrain = checkedOrder.has_value() && !dataset->terrain.samples.empty();
         if (complete && checkedOrder && dataset->scene.diskStore) {
             auto upload = std::make_shared<ExteriorUpload>(dataset->settings);
@@ -1264,7 +1404,7 @@ bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target,
     // Shared by the device-only worker and the render-thread compatibility path.
     // No live renderer, shadow state or borrowed context is touched by the worker.
     const auto start = std::chrono::steady_clock::now();
-    if (!settings.pool && !atlas.Paths().empty()) {
+    if ((!settings.pool || settings.streamedMaterials) && !atlas.Paths().empty()) {
         try {
             sourceCatalog = std::make_shared<viewer::PhotoCatalog>();
             sourceCatalog->Add(atlas, false);
@@ -1397,7 +1537,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     const auto start = std::chrono::steady_clock::now();
     ready_.store(false);
     // A hot reload or a changed cache can invalidate work while the loader is busy.
-    if (dataset->restart || dataset->settings != UploadSettings(settings)) {
+    if (dataset->restart || dataset->settings != UploadSettings(settings, streamedMaterialsAtStart_)) {
         dataset.reset();
         ReleaseExterior();
         StartLoad(requestedWorld_, settings);
@@ -1406,7 +1546,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     if (dataset->reuse) {
         // A settings reload can race verification. The upload is still
         // private at this point. Never draw with a differently sized pool.
-        if (!dataset->upload->Matches(requestedWorld_, season_, settings) ||
+        if (!dataset->upload->Matches(requestedWorld_, season_, settings, streamedMaterialsAtStart_) ||
             (dataset->scene.parents && !renderer_.SetConditionVisibilityMask(
                 viewer::InitialParentMask(*dataset->scene.parents, settings.trackEnableParents)))) {
             ReleaseExterior();
@@ -1496,9 +1636,26 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     atlasSlices_ = std::move(dataset->atlasSlices);
     photoSources_.Reset();
     sourceCatalog_ = std::move(dataset->sourceCatalog);
+    if (dataset->settings.streamedMaterials && sourceCatalog_ && dataset->materialVfs) {
+        auto vfs = std::move(dataset->materialVfs);
+        renderer_.SetMaterialStreamCatalog(
+            sourceCatalog_,
+            [vfs = std::move(vfs)](const std::string& path, std::span<std::uint8_t> headBuf,
+                                   const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<const std::uint8_t>, std::uint64_t)>& choose,
+                                   std::vector<std::uint8_t>& outBytes, std::uint64_t& outTransferred) -> bool {
+                return vfs->ReadSelected(path, headBuf,
+                    [&choose](std::span<const std::uint8_t> h, std::uint64_t sz) {
+                        const auto [off, len] = choose(h, sz);
+                        return world::VirtualFileSystem::FileRange{ off, len };
+                    },
+                    outBytes, outTransferred);
+            });
+    } else {
+        renderer_.ClearMaterialStreamCatalog();
+    }
     spins_ = std::move(dataset->spins);
     if (!spins_.replacements.empty())
-        spdlog::info("[LiveRefs] world={:08X} matched {} spinning placements to DynDOLOD FullLOD references",
+        spdlog::info("[LiveRefs] world={:08X} matched {} cooked placements to live proxies",
                      dataset->worldspaceFormId, spins_.replacements.size());
     terrainActive_ = false;
     if (!renderer_.SetTerrain(std::move(dataset->terrain), false, std::move(dataset->mountainCasters))) {
@@ -1508,13 +1665,14 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     renderer_.InvalidateHiZHistory();
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
+    lastParityMask_ = 0xFFFFFFFFu;
     mainPasses_ = reflectionPasses_ = 0;
     gpuStatsLogged_ = grassFallbackLogged_ = false;
     uploadedWorld_ = dataset->worldspaceFormId;
     parents_ = std::move(dataset->scene.parents);
     emittance_ = std::move(dataset->scene.emittance);
     ++completedUploads_;
-    if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings))
+    if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings, streamedMaterialsAtStart_))
         upload_ = std::move(dataset->upload);
     const auto& s = renderer_.Summary();
     spdlog::info(DescribeWorkBuffers(renderer_));
@@ -1526,17 +1684,38 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     spdlog::info("[ExteriorCache] activated {:08X} backgroundUpload={} activationMs={:.3f}", uploadedWorld_,
                  staged, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     const auto [privateMB, workingSetMB] = ProcessMemoryMB();
-    if (gs.enabled)
-        spdlog::info("Geometry streaming ON ({}): {:.1f} MB geometry VRAM (static would be {:.1f} MB) = pinned roots {:.1f} "
-                     "MB ({}/{} groups) + {:.1f} MB LRU pool ({} slots of {} verts + {} tris), upload budget {} MB/frame, CPU "
-                     "backing store {:.1f} MB; process RAM {:.0f} MB private / {:.0f} MB working set",
-                     gs.diskBacked ? "disk-backed: non-root groups read from .snan by a background thread" : "in-RAM backing store",
-                     static_cast<double>(s.geometryBytes) / 1048576.0, static_cast<double>(s.staticGeometryBytes) / 1048576.0,
-                     gs.pinnedMB, gs.pinnedRootGroups, gs.totalGroups, gs.poolBudgetMB, gs.poolSlotsTotal, gs.slotVertices,
-                     gs.slotTriangles, settings.streamBudgetMBPerFrame, gs.cpuBackingStoreMB, privateMB, workingSetMB);
-    else
+    if (gs.enabled) {
+        if (gs.compactPool) {
+            spdlog::info("Geometry streaming ON ({}, compact slab pool): {:.1f} MB geometry VRAM (static would be {:.1f} MB) = pinned roots {:.1f} "
+                         "MB ({}/{} groups) + {:.1f} MB compact pool (V pages {}/{}, T pages {}/{}, {} live clusters), upload budget {} MB/frame, CPU "
+                         "backing store {:.1f} MB; process RAM {:.0f} MB private / {:.0f} MB working set",
+                         gs.diskBacked ? "disk-backed: non-root groups read from .snan by a background thread" : "in-RAM backing store",
+                         static_cast<double>(s.geometryBytes) / 1048576.0, static_cast<double>(s.staticGeometryBytes) / 1048576.0,
+                         gs.pinnedMB, gs.pinnedRootGroups, gs.totalGroups, gs.poolBudgetMB,
+                         gs.compactVertexPagesUsed, gs.compactVertexPagesTotal,
+                         gs.compactTrianglePagesUsed, gs.compactTrianglePagesTotal,
+                         gs.poolSlotsUsed, settings.streamBudgetMBPerFrame, gs.cpuBackingStoreMB, privateMB, workingSetMB);
+        } else {
+            spdlog::info("Geometry streaming ON ({}): {:.1f} MB geometry VRAM (static would be {:.1f} MB) = pinned roots {:.1f} "
+                         "MB ({}/{} groups) + {:.1f} MB LRU pool ({} slots of {} verts + {} tris), upload budget {} MB/frame, CPU "
+                         "backing store {:.1f} MB; process RAM {:.0f} MB private / {:.0f} MB working set",
+                         gs.diskBacked ? "disk-backed: non-root groups read from .snan by a background thread" : "in-RAM backing store",
+                         static_cast<double>(s.geometryBytes) / 1048576.0, static_cast<double>(s.staticGeometryBytes) / 1048576.0,
+                         gs.pinnedMB, gs.pinnedRootGroups, gs.totalGroups, gs.poolBudgetMB, gs.poolSlotsTotal, gs.slotVertices,
+                         gs.slotTriangles, settings.streamBudgetMBPerFrame, gs.cpuBackingStoreMB, privateMB, workingSetMB);
+        }
+    } else {
         spdlog::info("Geometry streaming OFF (GeometryPoolMB=0): {:.1f} MB static geometry VRAM",
                      static_cast<double>(s.geometryBytes) / 1048576.0);
+    }
+    if (settings.gpuBvhCull) {
+        if (renderer_.UsingGpuBvhCull()) {
+            spdlog::info("[GpuBvhCull] active=true");
+        } else {
+            spdlog::warn("[GpuBvhCull] requested=true active=false fallback=flat reason=\"{}\"",
+                         renderer_.GpuBvhFallbackReason());
+        }
+    }
 }
 
 viewer::VideoMemoryUse NaniteRuntimeBackend::MeasureVideoMemory() const {
@@ -1913,7 +2092,49 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     const auto count = reflection ? ++reflectionPasses_ : ++mainPasses_;
     if (count == 1 || count == 600) // pass 600 = settled gameplay frame (pass 1 can be the fade-in)
         LogFrameDiagnostic(frame, params, reflection);
+    if (!reflection && !privatePass && !params.isWorldMap) {
+        const bool activeSw = renderer_.ActiveRasterBackend() != viewer::RasterBackend::Hardware;
+        const bool activeMasked = renderer_.UsingMaskedSoftwareRaster();
+        const bool activeNvapi = renderer_.UsingNvapiRaster();
+        const bool activeVis = renderer_.UsingUnifiedVisBuffer();
+        const bool activeSm = renderer_.UsingStreamedMaterials();
+        const bool activeBvh = renderer_.RanGpuBvhLastFrame();
+        const bool activeCp = renderer_.UsingCompactStreamingPool();
+        const std::uint32_t mask =
+            (unsigned(params.softwareRaster) << 0) | (unsigned(params.softwareRasterMasked) << 1) |
+            (unsigned(params.unifiedVisBuffer) << 2) | (unsigned(params.streamedMaterials) << 3) |
+            (unsigned(params.gpuBvhCull) << 4) |
+            (unsigned(activeSw) << 8) | (unsigned(activeMasked) << 9) |
+            (unsigned(activeNvapi) << 10) | (unsigned(activeVis) << 11) |
+            (unsigned(activeSm) << 12) | (unsigned(activeBvh) << 13) |
+            (unsigned(activeCp) << 14);
+        if (mask != lastParityMask_) {
+            lastParityMask_ = mask;
+            spdlog::info("[ParityState] pass={} req(sw={},m={},vis={},sm={},bvh={}) "
+                         "active(sw={},m={},nv={},vis={},sm={},bvh={},cp={})",
+                         count, params.softwareRaster, params.softwareRasterMasked,
+                         params.unifiedVisBuffer, params.streamedMaterials, params.gpuBvhCull,
+                         activeSw, activeMasked, activeNvapi, activeVis, activeSm, activeBvh, activeCp);
+            if (auto logger = spdlog::default_logger()) logger->flush();
+        }
+    }
     if (!reflection && (count == 1 || count == 60 || count == 600)) {
+        if (params.unifiedVisBuffer && !privatePass && params.debugMode == viewer::DebugMode::Lit &&
+            !params.fullGeometry && !renderer_.UsingUnifiedVisBuffer()) {
+            static bool warnedUnifiedFallback = false;
+            if (!warnedUnifiedFallback) {
+                warnedUnifiedFallback = true;
+                spdlog::warn("[UnifiedVisBuffer] Requested in config but inactive (using legacy path); restart or check shader/device init logs.");
+            }
+        }
+        if (params.streamedMaterials && !privatePass && params.debugMode == viewer::DebugMode::Lit &&
+            !params.fullGeometry && !renderer_.UsingStreamedMaterials()) {
+            static bool warnedStreamFallback = false;
+            if (!warnedStreamFallback) {
+                warnedStreamFallback = true;
+                spdlog::warn("[StreamedMaterials] Requested in config but inactive (using .satl fallback); restart or check VFS/catalog/init logs.");
+            }
+        }
         spdlog::info("[TreeSway] pass={} enabled={} strength={:.2f} windSpeed={:.2f} dir=({:.2f},{:.2f}) amp={:.1f} t={:.2f}",
                      count, frame.settings.treeSway, frame.settings.treeSwayStrength, frame.windSpeed,
                      params.treeWind.x, params.treeWind.y, params.treeWind.z, params.treeWind.w);
@@ -1922,6 +2143,17 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                          count, frame.settings.csSnowCover, renderer_.NativeSnowCoverCompiled(),
                          renderer_.NativeSnowCoverActive(), params.nativeLighting->textures[38] != nullptr,
                          params.nativeLighting->textures[44] != nullptr);
+    }
+    if (!reflection && renderer_.UsingStreamedMaterials() &&
+        (count == 1 || count == 60 || count == 600 || (count % 3600 == 0))) {
+        const auto ms = renderer_.MaterialStreamingStats();
+        spdlog::info("[StreamedMaterials] pass={} resident={}(d={},n={}) banks={} bankMB={:.1f}/{:.1f} readMB={:.1f} pending={} errors={} streamed={} demotedMip0={} evicted={} denied={}",
+                     count, ms.residentKeys, ms.residentDiffuseKeys, ms.residentNormalKeys, ms.activeBanks,
+                     static_cast<double>(ms.bankAllocatedBytes) / 1048576.0,
+                     static_cast<double>(ms.poolBudgetBytes) / 1048576.0,
+                     static_cast<double>(ms.readBytesTotal) / 1048576.0,
+                     ms.pendingReads, ms.readErrorsTotal,
+                     ms.streamedInTotal, ms.demotedMip0Total, ms.evictedTotal, ms.deniedKeys);
     }
     // Not at the upload: grass and targets are created by the first draw, and the game's own textures follow later.
     if (!reflection && (count == 1 || count == 600))
@@ -2055,6 +2287,8 @@ void NaniteRuntimeBackend::OnRenderWaterReflection(const SkyrimFrameSnapshot& fr
 }
 
 void NaniteRuntimeBackend::OnShutdown() {
+    streamedMaterialsAtStart_ = false;
+    lastParityMask_ = 0xFFFFFFFFu;
     photoSources_.Shutdown();
     sourceCatalog_.reset();
     StopLoaders();
@@ -2078,6 +2312,7 @@ void NaniteRuntimeBackend::OnShutdown() {
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
+    lastParityMask_ = 0xFFFFFFFFu;
     spdlog::info("Nanite renderer shutdown");
     if (auto logger = spdlog::default_logger())
         logger->flush();

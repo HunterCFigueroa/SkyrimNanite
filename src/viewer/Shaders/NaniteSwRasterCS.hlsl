@@ -163,6 +163,25 @@ void EmitCoveredCS(uint3 gid : SV_GroupID, uint thread : SV_GroupIndex)
 }
 
 #else
+#ifdef SW_MASKED
+StructuredBuffer<NaniteMaterial> Materials     : register(t5);
+Texture2DArray<float4>           DiffuseAtlas  : register(t10);
+Texture2DArray<float4>           OverflowAtlas : register(t11);
+SamplerState                     SwAlphaLinear : register(s0);
+SamplerState                     SwAlphaSingle : register(s1);
+SamplerState                     SwLeafAniso   : register(s2);
+#define SW_MATERIAL_MISSING_DIFFUSE 1024u
+
+float4 SampleSwDiffuse(uint slice, float2 uv, float2 dx, float2 dy, SamplerState state)
+{
+    float4 texel;
+    [branch] if (slice >= 2048u)
+        texel = OverflowAtlas.SampleGrad(state, float3(uv, float(slice - 2048u)), dx, dy);
+    else
+        texel = DiffuseAtlas.SampleGrad(state, float3(uv, float(slice)), dx, dy);
+    return texel;
+}
+#endif
 StructuredBuffer<uint>           VisDepth    : register(t7);
 Texture2D<float>                 SceneZ      : register(t8);
 #ifdef SW_ATOMIC64
@@ -173,6 +192,12 @@ RWStructuredBuffer<uint>         Result      : register(u0);
 #endif
 
 groupshared float Depth[64];
+#ifdef SW_MASKED
+groupshared float  InvW[64];
+groupshared float2 VertUv[64];
+groupshared float  VertAlpha[64];
+groupshared float2 VertWorldXY[64];
+#endif
 
 #if defined(SW_ATOMIC64) || defined(SW_PAYLOAD)
 // Visibility IDs are one-based and survivor slots are not stable across
@@ -228,7 +253,12 @@ void Claim(uint pixel, uint slot, uint tri, uint2 key)
 }
 #endif
 
+#ifdef SW_MASKED
+void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoSided,
+                    bool isAlphaTest, bool isTreeLeaf, uint diffuseSlice, float baseAlpha, float alphaThreshold)
+#else
 void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoSided)
+#endif
 {
     const uint packed = Triangles[c.triangleOffset + lane];
     const uint3 idx = (packed >> uint3(0,8,16)) & 255u;
@@ -250,6 +280,38 @@ void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoS
     const int3 tie = order > 0 ? 1 : 0;
     const float za = Depth[idx.x];
     const float2 dz = (float2(Depth[idx.y], Depth[idx.z]) - za) / float(abs(area));
+#ifdef SW_MASKED
+    precise float depthBias = 0.0f;
+    float3 iw = 0.0f;
+    float2 uv0 = 0.0f, uv1 = 0.0f, uv2 = 0.0f;
+    float va0 = 1.0f, va1 = 1.0f, va2 = 1.0f;
+    float2 wxy0 = 0.0f, wxy1 = 0.0f, wxy2 = 0.0f;
+    precise float2 dU_dx = 0.0f, dU_dy = 0.0f;
+    precise float dS_dx = 0.0f, dS_dy = 0.0f;
+    float footprint = 1.0f;
+    float leafFootprint = 1.0f;
+    [branch] if (isAlphaTest)
+    {
+        // Match D3D11 D32_FLOAT constant DepthBias = 8 (m_rsCullNoneAlpha / m_rsCullBackCWAlpha).
+        const float maxTriZ = max(za, max(Depth[idx.y], Depth[idx.z]));
+        const uint expMax = asuint(max(maxTriZ, 0.0f)) & 0x7F800000u;
+        const float unit = (expMax > (23u << 23u)) ? asfloat(expMax - (23u << 23u))
+                         : (expMax >= (1u << 23u) ? asfloat(1u << ((expMax >> 23u) - 1u)) : asfloat(1u));
+        depthBias = 8.0f * unit;
+        iw = float3(InvW[idx.x], InvW[idx.y], InvW[idx.z]);
+        uv0 = VertUv[idx.x]; uv1 = VertUv[idx.y]; uv2 = VertUv[idx.z];
+        va0 = VertAlpha[idx.x]; va1 = VertAlpha[idx.y]; va2 = VertAlpha[idx.z];
+        wxy0 = VertWorldXY[idx.x]; wxy1 = VertWorldXY[idx.y]; wxy2 = VertWorldXY[idx.z];
+        const float3 dw_dx = float3(-bd.y, -da.y, -ab.y) * 256.0f * iw;
+        const float3 dw_dy = float3(bd.x, da.x, ab.x) * 256.0f * iw;
+        dU_dx = uv0 * dw_dx.x + uv1 * dw_dx.y + uv2 * dw_dx.z;
+        dU_dy = uv0 * dw_dy.x + uv1 * dw_dy.y + uv2 * dw_dy.z;
+        dS_dx = dw_dx.x + dw_dx.y + dw_dx.z;
+        dS_dy = dw_dy.x + dw_dy.y + dw_dy.z;
+        footprint = isTreeLeaf ? ((Param5 & 8u) != 0u ? 0.45f : 0.55f) : 1.0f;
+        leafFootprint = (Param5 & 8u) != 0u ? (2.0f / 3.0f) : 1.0f;
+    }
+#endif
     [loop] for (int y = lo.y; y <= hi.y; ++y)
     {
         [loop] for (int x = lo.x; x <= hi.x; ++x)
@@ -263,6 +325,79 @@ void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoS
             if ((biased.x | biased.y | biased.z) < 0) continue;
             const uint pixel = uint(y) * uint(ScreenWidth) + uint(x);
             precise float z = za + dot(float2(e.yz), dz);
+#ifdef SW_MASKED
+            if (isAlphaTest) z = min(z + depthBias, 1.0f);
+#if defined(SW_PAYLOAD)
+            if (asuint(z) != VisDepth[pixel]) continue;
+            if (Param1)
+            {
+                const float scene = SceneZ[int2(x,y)];
+                if (scene > 0.f && scene < 1.f &&
+                    z < mad(scene, asfloat(Param2), asfloat(Param3)) - 2e-6f) continue;
+            }
+#elif defined(SW_ATOMIC64)
+            // Keep the pure NVAPI UAV pattern (no raw PackedVis.Load on the
+            // same UAV marked with dummy stores).
+            if (Param1)
+            {
+                const float scene = SceneZ[int2(x,y)];
+                if (scene > 0.f && scene < 1.f &&
+                    z < mad(scene, asfloat(Param2), asfloat(Param3)) - 2e-6f) continue;
+            }
+#else
+            if (asuint(z) <= Result[pixel]) continue;
+#endif
+            [branch] if (isAlphaTest)
+            {
+                precise float3 w = float3(e) * iw;
+                precise float sumW = w.x + w.y + w.z;
+                precise float invS = rcp(max(sumW, 1e-20f));
+                // Constant-preserving barycentric interpolation matches NaniteVisResolve::Interpolate
+                // so flat vertex alpha (e.g. 1.0) never rounds to 0.99999994 at an exact threshold.
+                precise float2 b = w.yz * invS;
+                precise float2 uv = uv0 + (uv1 - uv0) * b.x + (uv2 - uv0) * b.y;
+                precise float vAlpha = va0 + (va1 - va0) * b.x + (va2 - va0) * b.y;
+                precise float2 dx = (dU_dx - uv * dS_dx) * invS;
+                precise float2 dy = (dU_dy - uv * dS_dy) * invS;
+                precise float4 texel = float4(1.0f, 1.0f, 1.0f, 1.0f);
+                [branch] if (diffuseSlice > 0u)
+                {
+                    if (twoSided)
+                        texel = SampleSwDiffuse(diffuseSlice, uv, dx * footprint, dy * footprint, SwAlphaLinear);
+                    else
+                        texel = SampleSwDiffuse(diffuseSlice, uv, dx * footprint, dy * footprint, SwAlphaSingle);
+                    [branch] if (isTreeLeaf && NativeDetail > 0.0f)
+                    {
+                        precise float2 wxy = wxy0 + (wxy1 - wxy0) * b.x + (wxy2 - wxy0) * b.y;
+                        precise float leafDetail = NearDetailWeight(float3(wxy, 0.0f));
+                        [branch] if (leafDetail > 0.0f)
+                        {
+                            precise float roundness = 2.0f * abs(dx.x * dy.y - dx.y * dy.x) /
+                                max(dot(dx, dx) + dot(dy, dy), 1e-20f);
+                            precise float weight = leafDetail * (1.0f - smoothstep(0.8f, 1.0f, roundness));
+                            [branch] if (weight > 0.0f)
+                            {
+                                precise float4 leaf = SampleSwDiffuse(
+                                    diffuseSlice, uv, dx * leafFootprint, dy * leafFootprint, SwLeafAniso);
+                                texel = lerp(texel, leaf, weight);
+                            }
+                        }
+                    }
+                }
+                precise float alphaOut = baseAlpha * vAlpha * texel.a;
+                if (alphaOut < alphaThreshold) continue;
+            }
+            // Coplanar masked-on-masked ties resolve deterministically by Precedes()
+            // (lowest instance, cluster, triangle), whereas coplanar masked-over-opaque
+            // decals beat opaque strictly via DepthBias = 8 above.
+#ifdef SW_ATOMIC64
+            Publish(pixel * 8u, ((slot << 8u) | lane) + 1u, asuint(z), key);
+#elif defined(SW_PAYLOAD)
+            Claim(pixel, slot, lane, key);
+#else
+            InterlockedMax(Result[pixel], asuint(z));
+#endif
+#else
 #if defined(SW_PAYLOAD) || defined(SW_ATOMIC64)
 #ifdef SW_PAYLOAD
             if (asuint(z) != VisDepth[pixel]) continue;
@@ -281,6 +416,7 @@ void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoS
 #else
             InterlockedMax(Result[pixel], asuint(z));
 #endif
+#endif
         }
     }
 }
@@ -296,6 +432,42 @@ void SwRasterCS(uint3 gid : SV_GroupID, uint thread : SV_GroupIndex)
     key.y &= NANITE_CLUSTER_INDEX_MASK;
     const SnanGpuCluster c = Clusters[key.y];
     const NaniteInstance inst = Instances[key.x];
+#ifdef SW_MASKED
+    const uint materialIndex = min(ClusterMaterial(c), max(inst.materialCount, 1u) - 1u);
+    const NaniteMaterial material = Materials[inst.materialBase + materialIndex];
+    const uint matFlags = MaterialFlags(material);
+    const bool isAlphaTest = (matFlags & MATERIAL_FLAG_ALPHA_TEST) != 0u;
+    const bool isFoliage = (matFlags & MATERIAL_FLAG_FOLIAGE) != 0u;
+    const uint diffuseSlice = MaterialDiffuseSlice(material);
+    const bool missingDiffuse = !diffuseSlice && ((matFlags & SW_MATERIAL_MISSING_DIFFUSE) != 0u);
+    const bool isTree = (inst.flags & INSTANCE_FLAG_TREE_PLACEMENT) != 0u;
+    const uint leafFlags = MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED | MATERIAL_FLAG_FOLIAGE;
+    const bool leafCard = (matFlags & (leafFlags | MATERIAL_FLAG_ALPHA_BLEND)) == leafFlags;
+    const bool isTreeLeaf = isAlphaTest && isTree && leafCard;
+    if (thread < ClusterVertexCount(c))
+    {
+        const SnanGpuVertex v = Vertices[c.vertexOffset + thread];
+        const float vertexAlpha = UnpackRgba8(v.colorRgba8).a;
+        float3 wp = TransformPoint(inst, v.pos);
+        if ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
+            wp = ApplyTreeSway(inst, wp, vertexAlpha, isTreeLeaf);
+        const float4 clip = ObjectClip(wp);
+        const float invW = rcp(clip.w);
+        const float3 ndc = clip.xyz * invW;
+        Screen[thread] = int2(SnapRasterPosition(ndc.xy));
+        Depth[thread] = ndc.z;
+        InvW[thread] = invW;
+        VertUv[thread] = UnpackHalf2(v.uvHalf);
+        VertAlpha[thread] = vertexAlpha;
+        VertWorldXY[thread] = wp.xy;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (slot >= count || (missingDiffuse && (isAlphaTest || isFoliage))) return;
+    // The cluster can have twice as many triangles as vertices.
+    [loop] for (uint tri = thread; tri < ClusterTriangleCount(c); tri += 64u)
+        RasterTriangle(slot, tri, key, c, twoSided, isAlphaTest, isTreeLeaf,
+                       diffuseSlice, material.baseColor.a, material.alphaThreshold);
+#else
     if (thread < ClusterVertexCount(c))
     {
         const float3 samplePoint = ProjectSample(inst, c.vertexOffset + thread);
@@ -307,5 +479,6 @@ void SwRasterCS(uint3 gid : SV_GroupID, uint thread : SV_GroupIndex)
     // The cluster can have twice as many triangles as vertices.
     [loop] for (uint tri = thread; tri < ClusterTriangleCount(c); tri += 64u)
         RasterTriangle(slot, tri, key, c, twoSided);
+#endif
 }
 #endif // SW_COVERAGE

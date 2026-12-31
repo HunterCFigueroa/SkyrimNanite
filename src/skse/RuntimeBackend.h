@@ -222,6 +222,7 @@ class IRuntimeNaniteBackend {
     // The season for this world's next load: win, spr, sum, aut or empty. A season without data of
     // its own uses the usual world. True if that load would now use other data than before.
     virtual bool SetSeason(std::uint32_t, std::string_view) { return false; }
+    virtual std::string_view SeasonNotice() const { return {}; }
     virtual bool HasWorld(std::uint32_t) const { return false; }
     virtual bool PrepareTerrainBoundary(const world::TerrainBoundary&, float&) { return false; }
     // Same dataset, different native grid. Keep the upload and any pending load.

@@ -60,8 +60,15 @@ bool within(const fs::path& folder, const fs::path& other) {
 }
 std::uint64_t folderBytes(const fs::path& folder) {
     std::uint64_t bytes = 0;
-    for (const auto& e : fs::recursive_directory_iterator(folder))
-        if (e.is_regular_file()) bytes += e.file_size();
+    for (const auto& e : fs::recursive_directory_iterator(folder)) {
+        if (!e.is_regular_file()) continue;
+        // A season may point at the same physical grass file as the base world.
+        const auto& path = e.path();
+        std::error_code ec;
+        if (path.filename() == "grass.sgrs" &&
+            fs::equivalent(path, path.parent_path().parent_path() / "grass.sgrs", ec)) continue;
+        bytes += e.file_size();
+    }
     return bytes;
 }
 std::string worldFolder(const fs::path& cooked) {
@@ -89,11 +96,20 @@ std::string buildName() {
     return name;
 }
 
+std::unique_ptr<std::ofstream> openLog(const fs::path& path) {
+    std::error_code ec;
+    auto log = std::make_unique<std::ofstream>();
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
+    if (!ec) log->open(path, std::ios::binary | std::ios::app);
+    return log;
+}
+
 class Worker {
     const BakeRequest& request_;
     const std::function<void(const BakeProgress&)>& report_;
     std::stop_token stop_;
     std::unique_ptr<std::ostream> log_;
+    bool triedFallback_ = false;
     std::string lastError_;
     double base_{}, share_{}, shown_{};
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
@@ -104,7 +120,15 @@ public:
     Worker(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop,
            std::unique_ptr<std::ostream> log)
         : request_(request), report_(report), stop_(stop), log_(std::move(log)) {}
-    void Log(std::string_view line) { *log_ << line << "\r\n" << std::flush; }
+    void Log(std::string_view line) {
+        if (*log_ << line << "\r\n" << std::flush || triedFallback_) return;
+        triedFallback_ = true;
+        const auto fallback = LogFolder({}) / request_.log.filename();
+        if (fallback == request_.log) return;
+        log_ = openLog(fallback);
+        *log_ << "[Warning] Cannot write to LogPath " << Utf8(request_.log) << ". Using default log folder.\r\n"
+              << line << "\r\n" << std::flush;
+    }
     void Range(double base, double share) { base_ = base, share_ = share; }
     void Report(const std::string& step, double done) {
         shown_ = std::max(shown_, base_ + share_ * std::clamp(done, 0., 1.));
@@ -314,14 +338,24 @@ void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<c
     SaveCandidates(build, remaining);
 }
 
+bool RetirePreviousCache(const fs::path& previous, const fs::path& folder) {
+    if (previous.empty() || within(folder, previous)) return true;
+    const auto record = previous / L"gpu-hang.ini";
+    std::error_code ec;
+    if (fs::exists(record, ec))
+        fs::copy_file(record, folder / record.filename(), fs::copy_options::overwrite_existing, ec);
+    if (ec) return false;
+    removeAll(previous);
+    return true;
+}
+
 BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop) {
     const auto start = std::chrono::steady_clock::now();
     BakeResult result;
     const auto name = buildName();
     const auto work = request.folder / FromUtf8(name + ".tmp");
+    Worker worker(request, report, stop, openLog(request.log));
     try {
-        fs::create_directories(request.log.parent_path());
-        Worker worker(request, report, stop, std::make_unique<std::ofstream>(request.log, std::ios::binary | std::ios::app));
         fs::create_directories(work);
         // Leftovers of a build that was cut short by a power loss or the task manager.
         for (const auto& e : fs::directory_iterator(request.folder))
@@ -389,7 +423,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
                                          [&](const std::string& season) {
                 before += before == 0 ? 1 : kSeason;
                 range(kSeason, 1);
-                return season == "win" ? "winter" : season == "aut" ? "autumn" : season;
+                return season == "win" ? "winter" : season == "aut" ? "autumn" : season == "spr" ? "spring" : "summer";
             });
             before = 0;
             if (code > 1 || !present(cooked / L"world.ssrc")) {
@@ -407,8 +441,13 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             range(units, .03, .97);
             addGrass(cooked);
             if (tamriel)
-                for (const auto& season : request.plan.seasons)
-                    if (present(cooked / FromUtf8(season) / L"world.ssrc")) addGrass(cooked / FromUtf8(season));
+                for (const auto& season : request.plan.seasons) {
+                    const auto dir = cooked / FromUtf8(season);
+                    const bool baked = present(dir / L"world.swld");
+                    if (const auto notice = SeasonNotice(request.game.data, cooked, season, baked); !notice.empty())
+                        worker.Log("[Seasons] " + notice);
+                    if (baked) addGrass(dir);
+                }
             {
                 std::ofstream label2(cooked / L"world.txt", std::ios::binary);
                 label2 << world;
@@ -520,7 +559,8 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         for (const auto& e : fs::directory_iterator(request.folder))
             if (e.is_directory() && e.path().filename().wstring().starts_with(L"build-") && e.path().filename() != FromUtf8(record.build))
                 removeAll(e.path());
-        if (!request.previous.empty() && !within(request.folder, request.previous)) removeAll(request.previous);
+        if (!RetirePreviousCache(request.previous, request.folder))
+            worker.Log("[Warning] Could not transfer gpu-hang.ini. Kept the previous cache.");
         worker.Log(std::format("Finished in {} s, {:.1f} GB. {} models with {} placements are missing from your mods.", record.seconds,
                                double(record.bytes) / 1e9, record.failedMeshes, record.failedPlacements));
         result.code = Built;
@@ -532,7 +572,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         result.code = Failed;
         result.message = e.what();
         result.temporary = dynamic_cast<const MissingTool*>(&e) != nullptr;
-        std::ofstream(request.log, std::ios::binary | std::ios::app) << "Failed: " << e.what() << "\r\n";
+        worker.Log(std::string("Failed: ") + e.what());
     }
     return result;
 }

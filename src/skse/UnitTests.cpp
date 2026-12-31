@@ -57,10 +57,26 @@
 #include <fstream>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/spdlog.h>
+#include <sstream>
 #include <stdexcept>
 
 using namespace snan::skse;
 using Microsoft::WRL::ComPtr;
+
+TEST_CASE("The installed lighting is used only with the host buffer sizes it was compiled for", "[deferred-ownership][host-buffers]") {
+    // A live change in the host's menu must never hand the compiled lighting a buffer of another layout.
+    snan::viewer::HostBufferSizes sizes;
+    CHECK(sizes.Check({0, 0, 0}) == -1);
+    CHECK(sizes.Check({256, 0, 1024}) == -1); // The first sizes seen are the compiled ones.
+    CHECK(sizes.Check({256, 512, 1024}) == -1); // b6 bound for the first time.
+    CHECK(sizes.Check({256, 512, 1024}) == -1);
+    CHECK(sizes.Check({256, 0, 1024}) == -1); // Unbound is the caller's to judge.
+    CHECK(sizes.Check({256, 528, 1024}) == 6);
+    CHECK(sizes.Check({272, 512, 1024}) == 5);
+    CHECK(sizes.Check({256, 512, 1040}) == 12);
+    CHECK(sizes.Check({256, 512, 1024}) == -1); // The old layout is still the compiled one.
+    CHECK(sizes.First(1) == 512);
+}
 
 TEST_CASE("Deferred pass ownership survives only a verified Community Shaders chain", "[deferred-ownership]") {
     // Only module identities are used. No shader loader, trampoline or device.
@@ -632,6 +648,48 @@ TEST_CASE("Community Shaders settings distinguish disabled, dynamic, and unavail
           "Linear Lighting=disabled ACEScg=false (settings)");
     CHECK(HostLighting(R"({"Disable at Boot":{"PostProcessing":true}})") ==
           "Linear Lighting=disabled ACEScg=false (settings)");
+}
+
+TEST_CASE("Community Shaders resolves ACEScg from ordered baselines and user differences", "[stability][acescg]") {
+    namespace fs = std::filesystem;
+    const auto root = fs::current_path() / ("snan-acescg-" + std::to_string(std::random_device{}()));
+    REQUIRE(fs::create_directory(root));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{root};
+    const auto on = root / "Presets/Bottled/Baseline";
+    const auto off = root / "Presets/Other/Baseline";
+    REQUIRE(fs::create_directories(on));
+    REQUIRE(fs::create_directories(off));
+    auto check = [&](std::string_view json, bool expected) {
+        CAPTURE(json);
+        CHECK(snan::viewer::ResolveACEScg(json, root) == expected);
+        CHECK(diagnostics::HostLighting(json, root) ==
+              std::format("Linear Lighting=runtime ACEScg={} (settings)", expected));
+    };
+    constexpr auto bottled = R"({"Presets":{"baselinePackIds":["Bottled"]}})";
+    check("{}", false);
+    check("{", false);
+    check(R"({"Presets":{"baselinePackIds":["Missing"]}})", false);
+    check(bottled, false);
+    std::ofstream(on / "LinearLighting.json") << R"({"enableACEScg":1})";
+    std::ofstream(off / "LinearLighting.json") << R"({"enableACEScg":0})";
+    check(bottled, true);
+    check(R"({"Presets":{"baselinePackIds":["Bottled"]},"Linear Lighting":{"enableACEScg":0}})", false);
+    check(R"({"Presets":{"baselinePackIds":["Bottled"]},"Linear Lighting":{"enableACEScg":false}})", false);
+    check(R"({"Presets":{"baselinePackIds":["Other"]},"Linear Lighting":{"enableACEScg":true}})", true);
+    check(R"({"Presets":{"baselinePackIds":["Bottled","Other"]}})", false);
+    check(R"({"Presets":{"baselinePackIds":["Other","Bottled","Missing"]}})", true);
+    std::ofstream(on / "z_LINEARLIGHTING.JSON") << R"({"enableACEScg":false})";
+    std::ofstream(on / "x_LinearLighting.json") << R"({"enableACEScg":true})";
+    check(bottled, false);
+    std::ofstream(on / "z_LINEARLIGHTING.JSON") << R"({"_metadata":{"enabled":false},"enableACEScg":0})";
+    std::ofstream(on / "zz_LinearLighting.json") << R"({"enableACEScg":false)";
+    std::ofstream(on / "zzzLinearLighting.json") << R"({"enableACEScg":false})";
+    check(bottled, true);
+    std::ofstream(on / "zz_LinearLighting.json") << R"({"Linear Lighting":{"enableACEScg":0}})";
+    check(bottled, false);
 }
 
 TEST_CASE("BOS support counts resolved swaps only, and never invents a missing count", "[stability]") {
@@ -2227,6 +2285,41 @@ TEST_CASE("Without native grass ours follows the objects", "[grass-handoff]") {
     CHECK(mask.IsVisible(1, 0));
 }
 
+TEST_CASE("A live Dragonsreach proxy hides every replaced piece until it detaches", "[object-handoff][city-handoff]") {
+    constexpr std::uint32_t proxy = 0x5d2be;
+    constexpr std::array pieces{0x56abfu, 0x56ac0u, 0x56ac2u, 0x8fc42u};
+    std::array<snan::viewer::SceneInstance, 5> scene{};
+    for (size_t i = 0; i < pieces.size(); ++i) scene[i].formId = pieces[i];
+    scene.back().formId = 0x5d2bf; // The tower base stays in Tamriel.
+    const auto report =
+        "City buildings: 1 of 2 proxies replaced with 4 detailed placements\n"
+        "0005D2BE meshes\\castle lod.nif replaced 00056AC0 hall.nif 00056ABF entrance.nif "
+        "00056AC2 wood tower.nif 0008FC42 top.nif\r\n"
+        "0005D2C0 porch.nif retained (changed dependency)\n"
+        "0005D2C1 anchor.nif supplemented 0005D2BF tower.nif\n"
+        "0005D2C2 broken.nif replaced 0005D2BF tower.nif BAD\n"
+        "0005D2C3 stale.nif replaced 00001234 missing.nif\n"
+        "0005D2BF kept.nif replaced 00056AC0 hall.nif\n";
+    std::istringstream input(report);
+    const auto bindings = BindSpins(0x3c, scene, {}, &input);
+    REQUIRE(bindings.replacements.size() == pieces.size());
+    CHECK(bindings.originals.empty());
+    SpinHandoff handoff;
+    bool visible = false;
+    const auto live = [&](const SpinReplacement& pair) { return visible && pair.cityBuilding && pair.live == proxy; };
+    CHECK(handoff.Hidden({}, bindings.replacements, live).empty());
+    visible = true;
+    CHECK(std::ranges::equal(handoff.Hidden({}, bindings.replacements, live), pieces));
+    const std::array native{pieces[0], proxy};
+    CHECK(std::ranges::equal(handoff.Hidden(native, bindings.replacements, live),
+                             std::array{pieces[0], pieces[1], pieces[2], proxy, pieces[3]}));
+    visible = false;
+    CHECK(std::ranges::equal(handoff.Hidden(native, bindings.replacements, live), native));
+    std::istringstream otherWorld(report);
+    CHECK(BindSpins(0x1a26f, scene, {}, &otherWorld).replacements.empty());
+    CHECK(BindSpins(0x3c, scene, {}).replacements.empty());
+}
+
 TEST_CASE("DynDOLOD windmill fans hand off only while their replacement is live", "[object-handoff][spin-handoff]") {
     using snan::viewer::MakeSkyrimRefTransform;
     using snan::viewer::SceneInstance;
@@ -2261,7 +2354,7 @@ TEST_CASE("DynDOLOD windmill fans hand off only while their replacement is live"
 
     SpinHandoff handoff;
     const std::array native{tower.formId, 0xf0000u};
-    const auto one = handoff.Hidden(native, bound, [](auto id) { return id == livePelagia; });
+    const auto one = handoff.Hidden(native, bound, [](auto pair) { return !pair.cityBuilding && pair.live == livePelagia; });
     CHECK(std::ranges::equal(one, std::array{tower.formId, pelagia, 0xf0000u}));
     // A city using the parent dataset has no ordinary live-reference scan.
     const auto both = handoff.Hidden({}, bound, [](auto) { return true; });
@@ -3730,6 +3823,50 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
     REQUIRE(shipped);
     CHECK(shipped->autoNativeGrassLimit);
     CHECK_FALSE(shipped->softwareRaster);
+    CHECK_FALSE(shipped->softwareRasterMasked);
+    CHECK_FALSE(shipped->unifiedVisBuffer);
+    CHECK_FALSE(shipped->streamedMaterials);
+    CHECK(shipped->materialStreamPoolMB == 256u);
+    CHECK(shipped->materialStreamBudgetMBPerFrame == 4u);
+    CHECK_FALSE(shipped->gpuBvhCull);
+    CHECK_FALSE(shipped->compactStreamingPool);
+    CHECK(read("SoftwareRasterMasked=false").softwareRasterMasked == false);
+    CHECK(read("SoftwareRasterMasked=true").softwareRasterMasked == true);
+    CHECK(read("UnifiedVisBuffer=false").unifiedVisBuffer == false);
+    CHECK(read("UnifiedVisBuffer=true").unifiedVisBuffer == true);
+    CHECK(read("StreamedMaterials=false").streamedMaterials == false);
+    CHECK(read("StreamedMaterials=true\nMaterialStreamPoolMB=512\nMaterialStreamBudgetMBPerFrame=8").streamedMaterials == true);
+    CHECK(read("StreamedMaterials=true\nMaterialStreamPoolMB=512\nMaterialStreamBudgetMBPerFrame=8").materialStreamPoolMB == 512u);
+    CHECK(read("StreamedMaterials=true\nMaterialStreamPoolMB=512\nMaterialStreamBudgetMBPerFrame=8").materialStreamBudgetMBPerFrame == 8u);
+    CHECK(read("GpuBvhCull=false").gpuBvhCull == false);
+    CHECK(read("GpuBvhCull=true").gpuBvhCull == true);
+    CHECK(read("CompactStreamingPool=false").compactStreamingPool == false);
+    CHECK(read("CompactStreamingPool=true").compactStreamingPool == true);
+    {
+        const auto baseHash = read("").BenchmarkPreset();
+        const auto offHash = read("UnifiedVisBuffer=false").BenchmarkPreset();
+        const auto onHash = read("UnifiedVisBuffer=true").BenchmarkPreset();
+        const auto smOffHash = read("StreamedMaterials=false").BenchmarkPreset();
+        const auto smOnHash = read("StreamedMaterials=true").BenchmarkPreset();
+        const auto bvhOffHash = read("GpuBvhCull=false").BenchmarkPreset();
+        const auto bvhOnHash = read("GpuBvhCull=true").BenchmarkPreset();
+        const auto cspOffHash = read("CompactStreamingPool=false").BenchmarkPreset();
+        const auto cspOnHash = read("CompactStreamingPool=true").BenchmarkPreset();
+        const auto swBaseHash = read("SoftwareRaster=true").BenchmarkPreset();
+        const auto swMaskedOffHash = read("SoftwareRaster=true\nSoftwareRasterMasked=false").BenchmarkPreset();
+        const auto swMaskedOnHash = read("SoftwareRaster=true\nSoftwareRasterMasked=true").BenchmarkPreset();
+        CHECK(offHash == baseHash);
+        CHECK(onHash != baseHash);
+        CHECK(smOffHash == baseHash);
+        CHECK(smOnHash != baseHash);
+        CHECK(bvhOffHash == baseHash);
+        CHECK(bvhOnHash != baseHash);
+        CHECK(cspOffHash == baseHash);
+        CHECK(cspOnHash != baseHash);
+        CHECK(bvhOnHash != cspOnHash);
+        CHECK(swMaskedOffHash == swBaseHash);
+        CHECK(swMaskedOnHash != swBaseHash);
+    }
     for (const auto& cfg : {read(""), read("NativeGrassLimit=aUtO ; live"), read("NativeGrassLimit=0", "AUTO"),
                             read("NativeGrassLimit=14500", "auto")}) {
         CHECK(cfg.autoNativeGrassLimit);
@@ -4712,7 +4849,7 @@ TEST_CASE("Only complete ENB exterior settings and valid time weights change lig
     CHECK_FALSE(ExteriorPreset::Load(path));
     write(true, false, "1");
     CHECK_FALSE(ExteriorPreset::Load(path));
-    for (const auto* invalid : {"", "oops", "-1", "nan", "inf", "9"}) {
+    for (const auto* invalid : {"", "oops", "-1", "nan", "inf", "17"}) {
         write(true, true, invalid);
         CHECK_FALSE(ExteriorPreset::Load(path));
     }
@@ -4822,15 +4959,77 @@ TEST_CASE("Only complete ENB exterior settings and valid time weights change lig
     };
     for (const char* tint : {"", "1,2", "1,1,1x", "-.1,0,0", "0,0,nan", "1,1,1,0", "0,,0", "1,1,1.01"})
         CHECK_FALSE(image(tint, "false", "1").HasImageFog());
+    // FogColorFilterHDRWeighting=true with non-zero FogColorFilterAmount (0.1 here) stays uncalibrated
+    // so deferred mode preserves ENB's native ISSAOCompositeFog pass.
     CHECK_FALSE(image("0,0,1", "true", "1").HasImageFog());
     CHECK_FALSE(image("0,0,1", "false", "nan").HasImageFog());
-    CHECK_FALSE(image("0,0,1", "false", "0").HasImageFog());
+    CHECK_FALSE(image("0,0,1", "false", "-0.1").HasImageFog());
+    CHECK_FALSE(image("0,0,1", "false", "21").HasImageFog());
+    CHECK(image("0,0,1", "false", "0").HasImageFog());
     auto sample = image("0, 0.5, 1", "false", ".5");
     REQUIRE(sample.HasImageFog());
+    CHECK(sample.enableIBL);
     CHECK(sample.filter[0] == .5f);
     CHECK(sample.filter[1] == .75f);
     CHECK(sample.filter[2] == .5f);
     CHECK(sample.fogAmount == .75f);
+
+    // FogColorFilterHDRWeighting=true with FogColorFilterAmount=0 is calibrated even with IBL/Skylighting off.
+    {
+        write(true, true, "1.25");
+        std::ofstream out(path, std::ios::app);
+        out << "FogColorFilterHDRWeighting=true\n";
+        for (auto time : {"Dawn", "Sunrise", "Day", "Sunset", "Dusk", "Night"}) {
+            out << "FogColorFilter" << time << "=0.8, 0.9, 1.0\n"
+                << "FogColorFilterAmount" << time << "=0.0\n"
+                << "FogAmountMultiplier" << time << "=6.0\n"
+                << "FogColorCurve" << time << "=8.0\n";
+        }
+        out << "[EFFECT]\nEnableSkylighting=false\nEnableImageBasedLighting=false\n";
+        out.close();
+        const auto loaded = ExteriorPreset::Load(path);
+        REQUIRE(loaded);
+        const auto day = loaded->Sample({0, 0, 1, 0, 0, 0});
+        REQUIRE(day);
+        CHECK(day->HasImageFog());
+        CHECK_FALSE(day->enableIBL);
+        CHECK(day->fogAmount == 6.f);
+        CHECK(day->colorCurve == 8.f);
+
+        // Blend propagates enableIBL conservatively (both endpoints must have IBL enabled).
+        auto withIbl = *day;
+        withIbl.enableIBL = true;
+        CHECK_FALSE(ExteriorPreset::Blend(*day, withIbl, 0.5f).enableIBL);
+        CHECK(ExteriorPreset::Blend(withIbl, withIbl, 0.5f).enableIBL);
+    }
+
+    // High-intensity presets (Silent Horizons 2 / Kauz) and an invalid unused Night slot keep daytime imageFog usable.
+    {
+        std::ofstream out(path);
+        out << "[GLOBAL]\nUseEffect=true\n[ENVIRONMENT]\nIgnoreWeatherSystem=true\n";
+        for (auto time : {"Dawn", "Sunrise", "Day", "Sunset", "Dusk", "Night"}) {
+            const bool night = std::string_view(time) == "Night";
+            out << "AmbientLightingIntensity" << time << "=7.5\n"
+                << "DirectLightingIntensity" << time << "=20.0\n"
+                << "FogColorMultiplier" << time << "=6.0\n"
+                << "FogCurveMultiplier" << time << "=5.0\n"
+                << "FogColorFilter" << time << "=0.882, 0.914, 1.0\n"
+                << "FogColorFilterAmount" << time << "=0.0\n"
+                << "FogAmountMultiplier" << time << "=" << (night ? "99.0" : "10.0") << '\n'
+                << "FogColorCurve" << time << "=0.35\n";
+        }
+        out.close();
+        const auto loaded = ExteriorPreset::Load(path);
+        REQUIRE(loaded);
+        const auto day = loaded->Sample({0, 0, 1, 0, 0, 0});
+        REQUIRE(day);
+        CHECK(day->HasImageFog());
+        CHECK(day->direct == 20.f);
+        CHECK(day->fogAmount == 10.f);
+        const auto night = loaded->Sample({0, 0, 0, 0, 0, 1});
+        REQUIRE(night);
+        CHECK_FALSE(night->HasImageFog());
+    }
 }
 
 TEST_CASE("Exterior neutral fog preserves raw data on fallback and matches the composite normal sign", "[fog]") {
@@ -4850,26 +5049,63 @@ TEST_CASE("Exterior neutral fog preserves raw data on fallback and matches the c
     Fog raw;
     REQUIRE(light.PrepareImageFog(f, raw));
     CHECK(raw.sunViewAmount.z == -1.f);
-    CHECK(raw.sunViewAmount.w == .75f);
+    CHECK(raw.sunViewAmount.w == 1.f); // Only the switch for the ENB repair path.
     CHECK(raw.sunColor.x == .75f);
+    CHECK(raw.sunColor.w == 0.f); // enableIBL=true leaves sunColor.w zero so the IBL fill runs.
     CHECK(raw.ambientBase.x == .125f);
-    CHECK(raw.nearColorDistance.x == .03125f);
+    // Tint multiplies after FogColorCurve: 0.5 * 0.5 * (0 + 0.5)^2 = 0.0625.
+    CHECK(std::abs(raw.nearColorDistance.x - .0625f) < 1e-6f);
+    CHECK(std::abs(raw.farColorDistance.x - .25f) < 1e-6f);
     CHECK(raw.farColorDistance.y == .5f);
-    CHECK(raw.nearColorDistance.w == 100.f);
-    CHECK(raw.farColorDistance.w == 9000.f);
+    // FogAmountMultiplier .75 reaches each fog distance later: depth * .75 == distance / .75.
+    CHECK(raw.nearColorDistance.w == 100.f / .75f);
+    CHECK(raw.farColorDistance.w == 9000.f / .75f);
     CHECK(raw.curve.x == .75f);
     CHECK(raw.curve.y == .8f);
     CHECK(raw.curve.w == 15.f);
     CHECK_FALSE(light.PrepareImageFog(f, raw)); // Never apply the transfer twice.
+
+    // FogAmountMultiplier == 0 disables distance fog cleanly without dividing by zero,
+    // rejects negative raw near distance, and enableIBL=false sets sunColor.w = 1.
+    {
+        auto fogOffLight = light;
+        fogOffLight.fogAmount = 0.f;
+        fogOffLight.enableIBL = false;
+        Fog off;
+        REQUIRE(fogOffLight.PrepareImageFog(f, off));
+        CHECK(off.nearColorDistance.w == 1.0e9f);
+        CHECK(off.farColorDistance.w == 2.0e9f);
+        CHECK(off.sunColor.w == 1.f);
+        CHECK(off.sunViewAmount.w == 1.f);
+
+        Fog negNear;
+        negNear.nearColorDistance.w = -10.f;
+        CHECK_FALSE(fogOffLight.PrepareImageFog(f, negNear));
+        CHECK(negNear.sunViewAmount.w == 0.f);
+    }
     f.viewProjMat._34 = -1.f;
     Fog rh;
     REQUIRE(light.PrepareImageFog(f, rh));
     CHECK(rh.sunViewAmount.z == 1.f);
+    // Foggy weathers clamp at 1. Grade them as well, or our distance shows ungraded fog
+    // next to ENB's near scene. The opaque test then uses ENB's scaled far distance.
     Fog opaque;
     opaque.curve.y = 1.f;
-    CHECK_FALSE(light.PrepareImageFog(f, opaque));
-    CHECK(opaque.nearColorDistance.x == 0.f);
-    CHECK(opaque.sunViewAmount.w == 0.f);
+    REQUIRE(light.PrepareImageFog(f, opaque));
+    CHECK(opaque.curve.y == 1.f);
+    CHECK(opaque.farColorDistance.y == .5f);
+    CHECK(opaque.farColorDistance.w == 9000.f / .75f);
+    CHECK(opaque.sunViewAmount.w == 1.f);
+    for (const float clamp : {0.f, 1.0001f, std::numeric_limits<float>::quiet_NaN()}) {
+        Fog odd;
+        odd.curve.y = clamp;
+        CHECK_FALSE(light.PrepareImageFog(f, odd));
+        CHECK(odd.sunViewAmount.w == 0.f);
+    }
+    Fog inverted; // A far distance before the near one stays raw.
+    inverted.farColorDistance.w = 50.f;
+    CHECK_FALSE(light.PrepareImageFog(f, inverted));
+    CHECK(inverted.farColorDistance.w == 50.f);
     Fog bad;
     f.sunDir = {};
     CHECK_FALSE(light.PrepareImageFog(f, bad));
@@ -6367,6 +6603,23 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(std::abs(blended->ambient - 0.34f) < 1e-5f);
     CHECK(std::abs(blended->direct - 0.40f) < 1e-5f);
     CHECK(std::abs(blended->fogColor - 0.40f) < 1e-5f);
+
+    // A weather INI that omits fog keys falls back cleanly to global enbseries.ini fog controls.
+    {
+        std::ofstream out(dir / "enbseries" / "Weather" / "Storm.ini");
+        out << "[ENVIRONMENT]\n";
+        for (auto time : {"Dawn", "Sunrise", "Day", "Sunset", "Dusk", "Night"}) {
+            out << "AmbientLightingIntensity" << time << "=0.44\n"
+                << "DirectLightingIntensity" << time << "=0.30\n";
+        }
+    }
+    const auto partialPreset = ExteriorPreset::Load(mainIni);
+    REQUIRE(partialPreset);
+    const auto stormFallback = partialPreset->SampleWeather({0, 0, 1, 0, 0, 0}, 0x0010A242u);
+    REQUIRE(stormFallback);
+    CHECK(stormFallback->HasImageFog());
+    CHECK(stormFallback->fogColor == 1.f);
+    CHECK(stormFallback->fogAmount == 1.f);
 }
 
 TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {

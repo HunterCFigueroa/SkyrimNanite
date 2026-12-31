@@ -9,6 +9,30 @@ and the matching Address Library. See [game versions and verification](docs/RUNT
 
 ## One-click mod
 
+Version 0.4.0 removes the billboard snow limit from distant tree meshes.
+AutoCook follows the Seasons of Skyrim calendar in Tamriel and adds spring or
+summer when their swap rules apply. Seasonal caches refresh once for the new
+diagnostics. Check Shift+Home for missing terrain, grass or winter swaps.
+
+Distant silhouettes no longer look dark or flat in heavy ENB fog, including with per-weather presets. Skyrim Nanite now detects `enableACEScg` in Community Shaders 2.x preset packs, fixing overly bright or neon green distant trees on ACEScg presets such as Azure Soul.
+
+This release keeps the existing renderer settings by default. Unified visibility,
+masked software rasterization, GPU BVH culling, compact geometry streaming and
+material streaming are opt-in. The experimental foliage LOD builder stays disabled
+in the world cooker. It has no in-game switch.
+
+This release fixes overlapping distant city buildings, including the top of
+Dragonsreach. The plugin reads the Tamriel cache's `city-buildings.txt` to hide
+the detailed pieces while Skyrim draws their large reference. Existing caches
+with this report need no rebuild. If the report is missing or damaged, the cache
+still loads. Rebuild Tamriel with city buildings enabled to restore the mappings.
+
+TruePBR surfaces without a glow texture no longer use leftover emissive tints.
+Existing caches with diffuse paths under `textures\pbr\` are corrected at upload,
+including Tomato's Whiterun lattice. Old caches do not store the NIF's TruePBR
+shader bit. If a mesh uses only that bit and a conventional texture path, it needs
+a fresh geometry cook to pick up the fix. The TruePBR correction preserves the geometry cache format and reuse key.
+
 Version 0.3.5 adds **3D World Map LOD** (`WorldMap=auto`, toggleable in `Shift+Home` and
 `SkyrimNanite.ini` — renders 3D landmarks, buildings, and trees on the 3D World Map using
 the loaded exterior cache, automatically skips Flat/Paper World Maps such as FWMF, never
@@ -85,6 +109,34 @@ first launch builds the distance from the installed mods in a small window,
 later launches go straight in. **Shift+Home** or **Ctrl+Shift+N** opens the settings.
 See the [one-click guide](docs/ONE_CLICK.md). The builder kit described
 below remains for controlled tests and command-line builds.
+
+### What it replaces, next to xLODGen and DynDOLOD
+
+```text
+Part of the distance                   Skyrim Nanite                         xLODGen          DynDOLOD / TexGen
+--------------------------------------------------------------------------------------------------------------------
+Distant buildings, rocks, ruins        Yes, real 3D models of your mods      No               Object LOD
+Distant trees                          Yes, 3D models of your trees          No               Tree LOD (billboard/3D)
+Distant grass                          Yes, from an NGIO grass cache         No               Grass LOD (DynDOLOD 3)
+Terrain LOD meshes and textures        No, keeps yours                       Yes              No
+Distant water                          No, the game's own                    With terrain     No
+Moving and switching objects           Windmill sails, enable parents        No               DynDOLOD.esp/.dll
+3D world map                           No, keeps yours                       Terrain          Objects and trees
+Worlds                                 Tamriel, DLC, auto-found and visited  Any you pick     Any you pick
+```
+
+So keep xLODGen (or your terrain LOD) installed. Skyrim Nanite hides the game's object and tree LOD only while it is on, so DynDOLOD can stay too, and `Ctrl+Shift+F9` switches back to it.
+
+**Built once, streamed while you play.** Skyrim Nanite does not make LOD every frame. The first launch builds a cache on disk from your mods: every model split into small clusters at several levels of detail, plus texture atlases. It is built again only when your mods or build settings change. While you play, the plugin streams parts of that cache to the graphics card, and each frame the GPU only chooses which of the already built levels to draw for each cluster, by its size on screen.
+
+### Logs for a bug report
+
+- `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimNanite.log`: the game, every launch.
+- `%LOCALAPPDATA%\SkyrimNanite\Logs\build.log` and `build-background.log`: the build window and worlds built
+  while playing. `[Cache] LogPath=` moves them (`LogPath=cache` uses `<CachePath>\Logs`) and keeps a copy of
+  `SkyrimNanite.log` there.
+- `<cache folder>\<profile>\gpu-hang.ini`: written when the graphics driver reset while drawing. With
+  `Detail=auto`, a reset on High makes the next build Balanced.
 
 ## License
 

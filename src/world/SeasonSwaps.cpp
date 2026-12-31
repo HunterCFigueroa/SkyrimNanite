@@ -39,8 +39,7 @@ template <class F> void lines(std::string_view ini, F&& line) {
         else line(std::string_view(section), s);
     }
 }
-std::string setting(std::string_view ini, std::string_view section, std::string_view key) {
-    std::string value;
+std::string setting(std::string_view ini, std::string_view section, std::string_view key, std::string value = {}) {
     lines(ini, [&](std::string_view in, std::string_view s) {
         const auto equals = s.find('=');
         if (in != section || equals == s.npos || lower(trim(s.substr(0, equals))) != key) return;
@@ -64,7 +63,8 @@ SeasonSwaps::SeasonSwaps(std::string_view season, std::string_view settings) {
         on_[i] = sections[i].setting.empty() || on(setting(settings, name, sections[i].setting), true);
         generatedOn_[i] = !on(setting(settings, "winter", sections[i].skip), false);
     }
-    const auto list = lower(setting(settings, name, "worldspaces"));
+    // AutoCook only schedules Tamriel. Allow its swaps before SoS writes the first INI.
+    const auto list = lower(setting(settings, name, "worldspaces", "tamriel"));
     for (size_t at = 0; at <= list.size();) {
         const auto end = std::min(list.find('|', at), list.size());
         if (const auto world = trim(std::string_view(list).substr(at, end - at)); !world.empty()) worlds_.emplace_back(world);
@@ -74,6 +74,19 @@ SeasonSwaps::SeasonSwaps(std::string_view season, std::string_view settings) {
 
 bool SeasonSwaps::UsesGeneratedList(std::string_view settings) {
     return !on(setting(settings, "winter", "ignore auto generated win formswap"), false);
+}
+
+bool SeasonSwaps::HasRules(std::string_view ini) const {
+    bool found = false;
+    lines(ini, [&](std::string_view section, std::string_view line) {
+        if (found) return;
+        const auto it = std::ranges::find(sections, section, &Section::name);
+        if (it == sections.end() || !on_[size_t(it - sections.begin())]) return;
+        line = line.substr(0, line.find(';'));
+        const auto bar = line.find('|');
+        found = bar != line.npos && !trim(line.substr(0, bar)).empty() && !trim(line.substr(bar + 1)).empty();
+    });
+    return found;
 }
 
 void SeasonSwaps::Read(std::string_view ini, bool generated, const Lookup& find, const KindOf& kindOf) {

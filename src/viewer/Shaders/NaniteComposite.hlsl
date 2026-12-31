@@ -634,7 +634,8 @@ float4 PSRepair(float4 svPos : SV_Position) : SV_Target0
         discard;
     float3 scene = source;
     float depthZ = distanceZ;
-    [branch] if (ImageFogSunViewAmount.w > 0.0f)
+    const bool enbFog = ImageFogSunViewAmount.w > 0.0f;
+    [branch] if (enbFog)
     {
         // Invert EncodeViewNormal. The matched t3 view uses positive Z towards the eye.
         // The guard admits 8-bit rounding of a unit-disk rim, but rejects cleared XY.
@@ -642,11 +643,14 @@ float4 PSRepair(float4 svPos : SV_Position) : SV_Target0
         const float nz = 1.0f - 8.0f * dot(p, p);
         if (nz < -1.025f)
             discard;
-        const float3 n = float3(p * sqrt(max(0.0f, 8.0f * (1.0f + nz))), max(-1.0f, nz));
-        const float lambert = saturate(dot(n, ImageFogSunViewAmount.xyz));
-        const float3 light = ImageFogAmbientBase.rgb + ImageFogSunColor.rgb * lambert;
-        // Subtle pre-fog sky fill matching ENB IBL without washing out shadowed foliage and rocks.
-        scene += 0.12f * saturate(ImageFogFar.rgb) * saturate(source / max(0.7f, light));
+        [branch] if (ImageFogSunColor.w == 0.0f)
+        {
+            const float3 n = float3(p * sqrt(max(0.0f, 8.0f * (1.0f + nz))), max(-1.0f, nz));
+            const float lambert = saturate(dot(n, ImageFogSunViewAmount.xyz));
+            const float3 light = ImageFogAmbientBase.rgb + ImageFogSunColor.rgb * lambert;
+            // Subtle pre-fog sky fill matching ENB IBL without washing out shadowed foliage and rocks.
+            scene += 0.12f * saturate(ImageFogFar.rgb) * saturate(source / max(0.7f, light));
+        }
         depthZ *= ImageFogSunViewAmount.w;
     }
     const float t = saturate((depthZ - ImageFogNear.w) / (ImageFogFar.w - ImageFogNear.w));
@@ -666,6 +670,16 @@ float4 PSRepair(float4 svPos : SV_Position) : SV_Target0
         const float invBackground = min(((ImageFogCurve.z - 1.0f) + gap) / ImageFogCurve.w, rcp(distanceZ));
         const float ratio = min(distanceZ, ImageFogAmbientBase.w) * invBackground;
         repair = 1.0f - smoothstep(0.5f, 1.0f, ratio);
+    }
+    [branch] if (enbFog)
+    {
+        // As ENB distance fog becomes heavy or opaque, ENB's own ISSAOCompositeFog pass
+        // matches vanilla across per-weather curves, HDR weighting and live GUI edits, while
+        // any pre-fog sky-haze bias vanishes with (1 - f). Fade repair smoothly back into
+        // ENB's native result so foggy silhouettes and weather transitions stay seamless.
+        repair *= 1.0f - smoothstep(0.75f, 0.96f, f);
+        if (repair <= 0.0f)
+            discard;
     }
     // Neutral image-space gain observed in the offscreen native PS replay.
     return float4(lerp(scene, fog, f) * (5.0f / 6.0f), blended ? repair * winner.a : repair);

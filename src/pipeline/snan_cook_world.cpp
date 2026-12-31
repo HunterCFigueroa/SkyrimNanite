@@ -169,7 +169,7 @@ template <class T> class Side
 class Milestones
 {
   public:
-    enum Part : unsigned { Placements = 1, Models = 2, Colors = 4, Normals = 8, Everything = 16 };
+    enum Part : unsigned { Placements = 1, Models = 2, Colors = 4, Normals = 8, Everything = 16, GrassReady = 32 };
     void Done(Part part)
     {
         const std::lock_guard guard(mutex_);
@@ -210,6 +210,8 @@ struct Shared
     std::atomic_size_t scanned{};
     CookMemo memo;
     std::unique_ptr<ReadAhead> ahead; // For a first build. Uses `meshes`.
+    std::string baseGrassSeason;
+    GrassCookStats baseGrassStats;
     Milestones parts;
 };
 // A few seasons beside the usual world need another 2 GB or so.
@@ -286,7 +288,7 @@ try
         for (const auto *name : {"world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi",
                                  "world.sani", "world.sfx", "world.slit", "world.land", "land.satl", "terrain.sthf",
                                  "world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl",
-                                 "mountains.sthf", "grass.sgrs", "grass.slod", "city-buildings.txt", "build.json"})
+                                 "mountains.sthf", "grass.sgrs", "grass.slod", "season.txt", "city-buildings.txt", "build.json"})
         {
             if (!fs::exists(from / name)) continue;
             fs::copy_file(from / name, work / name);
@@ -545,6 +547,7 @@ try
     if (opts.package) devices = std::jthread([] { PrepareAtlasDevices(6); });
     Shared shared;
     shared.base = out;
+    shared.baseGrassSeason = grassOpts.season;
     shared.scans = 1 + mo2.moreSeasons.size();
     if (fastReuse) shared.previous = opts.reuseDirectory;
     opts.fastSources = fastReuse;
@@ -573,7 +576,7 @@ try
         catch (const std::exception &e)
         {
             // The usual world stays in place for that season.
-            log << "Left out the season " << season << ". " << e.what() << '\n';
+            log << "Warning: Missing " << season << " folder. Using the unseasoned world. " << e.what() << '\n';
             std::error_code ec;
             fs::remove_all(work, ec);
         }
@@ -624,7 +627,7 @@ void addSeason(const fs::path &world, const fs::path &work, const std::string &s
         "world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi", "world.sani", "animation.sidx", "world.sfx",
         "geometry.sidx", "sources.sidx", "diffuse.sidx", "normal.sidx", "terrain.sthf", "mountains.sthf",
         "world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl",
-        "grass.sgrs", "grass.sidx", "grass.slod",
+        "grass.sgrs", "grass.sidx", "grass.slod", "season.txt",
         "city-buildings.txt", "diffuse.satl", "normal.satl", "meshes"};
     std::vector<fs::path> extra;
     for (const auto &e : fs::directory_iterator(work))
@@ -931,10 +934,24 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         std::ostringstream side;
         StageTimer sideTimer(side, scope);
         auto start = std::chrono::steady_clock::now();
-        const bool reused = opts.package && !previousGrass.empty() && grassDir.empty() &&
-                            ReuseGrassCache(previousGrass, out, grassWorld, meshes, grassOpts, opts.linkReuse, grass, grassStats, keepGrass);
-        if (reused) side << "grass.sgrs: unchanged\n";
-        else BuildDistantGrassCache(grassDir, grassWorld, meshes, grassOpts, grass, grassStats);
+        bool reused = false;
+        if (seasonal && SameGrassCells(grassDir, grassWorld, meshes, grassOpts, shared.baseGrassSeason))
+        {
+            // Other seasons keep cooking in parallel. A matching one needs the final UV flags.
+            shared.parts.Wait(Milestones::GrassReady);
+            if (LinkBaseGrass(shared.base, out, grass, keepGrass))
+            {
+                grassStats = shared.baseGrassStats;
+                reused = true;
+                side << "grass.sgrs: shared with the base world (same .cgid files)\n";
+            }
+        }
+        if (!reused && opts.package && !previousGrass.empty() && grassDir.empty())
+        {
+            reused = ReuseGrassCache(previousGrass, out, grassWorld, meshes, grassOpts, opts.linkReuse, grass, grassStats, keepGrass);
+            if (reused) side << "grass.sgrs: unchanged\n";
+        }
+        if (!reused) BuildDistantGrassCache(grassDir, grassWorld, meshes, grassOpts, grass, grassStats);
         for (const auto &problem : grassStats.skippedCells) side << "Skipped malformed grass cell: " << problem << '\n';
         if (!grassDir.empty() && grass.cells.empty()) throw std::runtime_error("No matching grass cells");
         if (!grass.cells.empty())
@@ -1093,6 +1110,19 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     auto [grass, grassStats, grassLog] = grassBeside.Get();
     const bool wantCards = grassLod && !grass.cells.empty();
     log << grassLog;
+    if (rules->season == "win")
+    {
+        auto notice = *rulesWarning;
+        if (const auto grassWarning = WinterGrassNotice(grassStats); !grassWarning.empty())
+        {
+            log << "Warning: " << grassWarning << '\n';
+            if (!notice.empty()) notice += '\n';
+            notice += grassWarning;
+        }
+        io::Writer file(out / "season.txt");
+        file.bytes(notice.data(), notice.size());
+        file.finish();
+    }
     timer.Mark("waiting for grass");
     const auto opaqueLandscapeUses = OpaqueLandscapeUses(landscape, world, manifest, landscapeReport.cutouts);
     std::vector<std::string> grassCandidates, grassOnly, foliageUses;
@@ -1130,6 +1160,11 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         // SGRS shaders always test this value, independently of stacked-DDS cropping.
         for (const auto &m : grass.meshes) diffuseTests.emplace_back(m.diffusePath, m.alphaThreshold);
         if (!keepGrass) grass = {};
+    }
+    if (!seasonal && !mo2.moreSeasons.empty())
+    {
+        shared.baseGrassStats = grassStats;
+        shared.parts.Done(Milestones::GrassReady);
     }
     // Prioritize textures by total worldspace placement count weighted by mesh cluster complexity so both
     // heavily instanced rocks/trees/buildings AND large unique hero landmarks (e.g. Dragonsreach) receive

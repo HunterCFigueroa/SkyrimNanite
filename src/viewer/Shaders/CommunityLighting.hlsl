@@ -325,9 +325,9 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #endif
         if (grass || treeLeaf)
         {
-            // Match native SnowCover::GetGrassSnow flat base visibility (GrassBaseVisibility = 0.55)
-            // and grass normal angle (0.5 * n.z + 0.5) uniformly across grass meshes and far LOD cards.
-            const float baseVis = grass ? 0.55f : 0.15f;
+            // NaniteDraw preserves the authored canopy normal on both faces. Use CS's
+            // outdoor TREE_ANIM visibility without skylighting, not the billboard fallback.
+            const float baseVis = grass ? 0.55f : 1.0f;
             const float skylight = baseVis * saturate(waterDist);
             const float3 snowNormal = normalize(n + float3(0.0f, 0.0f, 0.5f));
             const float snowAngleZ = grass ? (0.5f * n.z + 0.5f) : snowNormal.z;

@@ -1,6 +1,8 @@
 #include "AutoCook.h"
 #include "pipeline/ProfileSources.h"
 #include "skse/Config.h"
+#include "skse/SeasonTracker.h"
+#include "world/SeasonSwaps.h"
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
 #ifndef NOMINMAX
@@ -180,6 +182,13 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
             const auto path = FromUtf8(trim(v));
             if (path.is_absolute()) s.location = path;
         }
+        if (const char* v = in.GetValue(section, "LogPath")) {
+            const auto text = trim(v);
+            const auto path = FromUtf8(text);
+            // An empty value in a later file goes back to the usual folder.
+            s.logsWithCache = lower(text) == "cache";
+            s.logs = path.is_absolute() ? path : fs::path{};
+        }
         if (const char* v = in.GetValue(section, "Worlds"); v && !trim(v).empty()) {
             s.worlds.clear();
             s.discover = false;
@@ -332,18 +341,59 @@ std::string ProfileId(const Game& game, const std::optional<ModOrganizer>& mo2) 
     return std::format("{}-{:08x}", name, std::uint32_t(XXH64(place.data(), place.size(), 0)));
 }
 
-std::vector<std::string> SeasonsToBake(std::string_view text) {
-    if (trim(text).empty()) return {};
-    const auto chosen = value(text, "Settings", "Season Type");
-    const auto type = chosen.empty() ? 5 : number(chosen); // As the plugin itself reads it.
-    switch (type) {
-    // Spring and summer look alike in the usual bake, which already is the green one.
-    case 1: return {"win"};
-    case 4: return {"aut"};
-    case 5: return {"win", "aut"};
-    default: return {};
+std::vector<std::string> SeasonsToBake(std::string_view text, const fs::path& rules) {
+    using Tracker = skse::SeasonTracker;
+    Tracker calendar;
+    calendar.Settings(text); // SoS creates its INI after SKSEPlugin_Load. Empty selects its default calendar.
+    std::vector<std::string> result;
+    for (auto season : {Tracker::Winter, Tracker::Spring, Tracker::Summer, Tracker::Autumn}) {
+        if (!calendar.Uses(season)) continue;
+        const std::string name(Tracker::Folder(season));
+        if (season == Tracker::Spring || season == Tracker::Summer) {
+            if (rules.empty()) continue;
+            const world::SeasonSwaps swaps(name, text);
+            if (!swaps.InWorld("Tamriel")) continue;
+            bool found = false;
+            list(rules / FromUtf8("*_" + name + ".ini"), [&](std::wstring_view file, auto, auto) {
+                if (!found) found = swaps.HasRules(ReadText(rules / file));
+            });
+            if (!found) continue;
+        }
+        result.push_back(name);
     }
+    return result;
 }
+
+std::string SeasonNotice(const fs::path& data, const fs::path& world, std::string_view season, bool baked) {
+    if (!world::IsSeason(season)) return {};
+    if (!baked && (season == "spr" || season == "sum")) {
+        const auto planned = SeasonsToBake(ReadText(data / L"SKSE/Plugins/po3_SeasonsOfSkyrim.ini"), data / L"Seasons");
+        if (!std::ranges::contains(planned, season)) return {};
+    }
+    const auto dir = baked ? world / season : world;
+    const auto name = season == "win" ? "Winter" : season == "spr" ? "Spring" : season == "sum" ? "Summer" : "Autumn";
+    std::string notice;
+    if (!baked)
+        notice = std::format("{} has no cached folder ({}). Using unseasoned Tamriel.", name, season);
+    else
+        notice = ReadText(dir / "season.txt");
+
+    // Skyrim's terrain can change independently of our cache. Check for loose xLODGen
+    // diffuse tiles only at build/load time. Packed textures are invisible to Win32.
+    if ((season == "win" || season == "aut") && !isFile(dir / "world.svt")) {
+        const auto pattern = data / "Textures/Terrain/Tamriel" / FromUtf8(std::format("Tamriel.*.{}.dds", season));
+        WIN32_FIND_DATAW tile{};
+        const auto h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &tile, FindExSearchNameMatch, nullptr, 0);
+        if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        else {
+            if (!notice.empty()) notice += '\n';
+            notice += std::format("{} terrain LOD: no loose seasonal textures detected. Generate seasonal terrain "
+                                  "with xLODGen if the ground does not match.", name);
+        }
+    }
+    return notice;
+}
+
 bool SimpleSnow(std::string_view text) { return value(text, "Display", "bEnableImprovedSnow") == "0"; }
 
 Plan MakePlan(const Game& game, const Settings& settings) {
@@ -369,7 +419,7 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     if (!game.prefs.empty()) plan.snow = SimpleSnow(ReadText(game.prefs));
     const auto plugins = game.data / L"SKSE" / L"Plugins";
     if (settings.seasons && isFile(plugins / L"po3_SeasonsOfSkyrim.dll"))
-        plan.seasons = SeasonsToBake(ReadText(plugins / L"po3_SeasonsOfSkyrim.ini"));
+        plan.seasons = SeasonsToBake(ReadText(plugins / L"po3_SeasonsOfSkyrim.ini"), game.data / L"Seasons");
     return plan;
 }
 
@@ -564,6 +614,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     key.Number(names.size());
     for (const auto& name : names) key.Text(name);
     if (!plan.seasons.empty()) {
+        key.Text("season-notices-1"); // Existing seasonal builds lack winter provenance.
         // The whole file, since most of it decides what is swapped. The plugin rewrites it unchanged.
         eachLine(ReadText(plugins / L"po3_SeasonsOfSkyrim.ini"), [&](std::string_view line) {
             if (line.front() != '#' && line.front() != ';') key.Text(lower(line));
@@ -589,6 +640,11 @@ fs::path UserFolder() {
 }
 fs::path OwnSettings(std::string_view id) { return UserFolder() / FromUtf8(std::string(id) + ".ini"); }
 fs::path GlobalSettings() { return UserFolder() / L"settings.ini"; }
+fs::path LogFolder(const Settings& s) {
+    if (s.logsWithCache && !s.location.empty()) return s.location / L"Logs";
+    if (!s.logs.empty()) return s.logs;
+    return UserFolder() / L"Logs";
+}
 
 std::uint64_t FreeSpace(const fs::path& folder) {
     for (auto p = folder; !p.empty(); p = p.parent_path()) {
@@ -717,6 +773,50 @@ void SaveFailure(const fs::path& folder, const Failure& f) {
     text += std::format("Message={}\r\n", oneLine(f.message));
     writeText(folder / kFailure, text);
 }
+bool IsDriverReset(std::uint32_t reason) {
+    return reason == 0x887A0006u || reason == 0x887A0007u || reason == 0x887A0020u;
+}
+std::optional<GpuHang> LoadGpuHang(const fs::path& folder) {
+    const auto text = ReadText(folder / L"gpu-hang.ini");
+    GpuHang h;
+    h.count = std::uint32_t(number(value(text, "GpuHang", "Count")));
+    if (!h.count) return {};
+    h.reason = std::uint32_t(number(value(text, "GpuHang", "Reason"), 16));
+    h.detail = ParseDetail(value(text, "GpuHang", "Detail"));
+    h.build = value(text, "GpuHang", "Build");
+    return h;
+}
+GpuHang RecordGpuHang(const fs::path& folder, std::uint32_t reason, Detail detail, std::string_view build) {
+    auto h = LoadGpuHang(folder).value_or(GpuHang{});
+    // A High reset stays on record. A later reset of the Balanced build made because of it must not hide it.
+    const bool kept = h.count && h.detail == Detail::High && IsDriverReset(h.reason);
+    if (!kept || (detail == Detail::High && IsDriverReset(reason))) {
+        h.reason = reason;
+        h.detail = detail;
+        h.build = oneLine(build);
+    }
+    ++h.count;
+    writeText(folder / L"gpu-hang.ini",
+              std::format("; Written by SkyrimNanite when the graphics driver reset while drawing. With Detail=auto a\r\n"
+                          "; reset on High builds Balanced from then on. Choose High in the game's settings, or delete\r\n"
+                          "; this file, to try High again.\r\n[GpuHang]\r\nCount={}\r\nReason={:08X}\r\nDetail={}\r\nBuild={}\r\n",
+                          h.count, h.reason, Name(h.detail), h.build));
+    return h;
+}
+Detail AutoDetail(std::uint64_t vram, const std::optional<GpuHang>& hang) {
+    if (vram < (19ull << 29)) return Detail::Balanced; // 9.5 GB, as cards report a little less.
+    if (hang && hang->detail == Detail::High && IsDriverReset(hang->reason)) return Detail::Balanced;
+    return Detail::High;
+}
+bool ReportDriverReset(const fs::path& folder, std::uint32_t reason, const Record& drawn, Detail chosen) {
+    RecordGpuHang(folder, reason, drawn.detail, drawn.build);
+    if (!IsDriverReset(reason) || chosen != Detail::Auto || drawn.detail != Detail::High) return false;
+    if (RebuildReason(folder).empty())
+        RequestRebuild(folder, std::format("The graphics driver reset (0x{:08X}) while drawing High detail, so "
+                                           "automatic detail builds Balanced", reason));
+    return true;
+}
+
 std::string RebuildReason(const fs::path& folder) { return oneLine(ReadText(folder / kRequest)); }
 void RequestRebuild(const fs::path& folder, std::string_view reason) { writeText(folder / kRequest, oneLine(reason)); }
 bool ReportMismatch(const fs::path& folder, std::string_view reason) {

@@ -1,5 +1,10 @@
 #include "viewer/D3D11NaniteRenderer.h"
 
+#include "viewer/CommunityLightingSettings.h"
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#pragma comment(lib, "windowsapp.lib")
+
 #include <algorithm>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
@@ -42,6 +47,64 @@ namespace snan::viewer
             return std::vector<char>{std::istreambuf_iterator<char>(in), {}};
         }
 
+        using namespace winrt::Windows::Data::Json;
+
+        JsonObject ParseSettings(std::string_view text)
+        {
+            JsonObject result{nullptr};
+            if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+            // Do not cache a factory across RoUninitialize on a short-lived worker.
+            const auto parser = winrt::get_activation_factory<IJsonObjectStatics>(winrt::name_of<JsonObject>());
+            if (!text.empty() && parser.TryParse(winrt::to_hstring(text), result)) return result;
+            return nullptr;
+        }
+
+        std::optional<bool> AcesFlag(const JsonObject& object)
+        {
+            if (!object) return {};
+            const auto value = object.TryLookup(L"enableACEScg");
+            if (!value) return {};
+            if (value.ValueType() == JsonValueType::Boolean) return value.GetBoolean();
+            if (value.ValueType() == JsonValueType::Number) {
+                const auto number = value.GetNumber();
+                if (number == 0 || number == 1) return number == 1;
+            }
+            return {};
+        }
+
+        void ApplyBaseline(const std::filesystem::path& directory, bool& resolved)
+        {
+            namespace fs = std::filesystem;
+            std::vector<fs::path> files;
+            std::error_code ec;
+            for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto name = it->path().filename().wstring();
+                constexpr std::wstring_view suffix = L"LinearLighting.json";
+                if (name.size() < suffix.size()) continue;
+                const auto offset = name.size() - suffix.size();
+                if ((offset == 0 || name[offset - 1] == L'_') &&
+                    _wcsicmp(name.c_str() + offset, suffix.data()) == 0 && it->is_regular_file(ec))
+                    files.push_back(it->path());
+            }
+            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+                return _wcsicmp(a.c_str(), b.c_str()) < 0;
+            });
+            for (const auto& file : files) {
+                try {
+                    const auto bytes = ReadFile(file);
+                    if (!bytes || bytes->empty()) continue;
+                    const auto root = ParseSettings({bytes->data(), bytes->size()});
+                    if (!root) continue;
+                    const auto metadata = root.GetNamedObject(L"_metadata", nullptr);
+                    if (metadata && !metadata.GetNamedBoolean(L"enabled", true)) continue;
+                    const auto lighting = root.GetNamedObject(L"Linear Lighting", root);
+                    if (const auto flag = AcesFlag(lighting)) resolved = *flag;
+                } catch (const winrt::hresult_error&) {
+                    // A bad preset must not suppress later files or the user override.
+                } catch (const std::ios_base::failure&) {}
+            }
+        }
+
         // CS addresses all nested includes from Data/Shaders. Only our own surface
         // description comes from the plugin. Keep the source buffers alive until
         // D3DCompile returns, including across nested includes.
@@ -69,6 +132,35 @@ namespace snan::viewer
         };
     }
 
+    bool ResolveACEScg(std::string_view settings, const std::filesystem::path& communityShaders)
+    {
+        // Both the render thread and the diagnostics worker can call this with or without COM initialized.
+        struct Apartment {
+            HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
+            ~Apartment() { if (SUCCEEDED(result)) RoUninitialize(); }
+        } apartment;
+        bool resolved = false;
+        try {
+            const auto user = ParseSettings(settings);
+            if (!user) return false;
+            // An explicit false is just as authoritative as true.
+            if (const auto flag = AcesFlag(user.GetNamedObject(L"Linear Lighting", nullptr))) return *flag;
+            const auto presets = user.GetNamedObject(L"Presets", nullptr);
+            if (!presets || communityShaders.empty()) return false;
+            const auto packs = presets.GetNamedArray(L"baselinePackIds", nullptr);
+            if (!packs) return false;
+            for (const auto& pack : packs) {
+                if (pack.ValueType() != JsonValueType::String) continue;
+                const auto id = pack.GetString();
+                const std::wstring_view name(id);
+                if (name.empty() || name == L"." || name == L".." || name.find_first_of(L"/\\:") != name.npos ||
+                    name.contains(L'\0')) continue;
+                ApplyBaseline(communityShaders / "Presets" / name / "Baseline", resolved);
+            }
+        } catch (const winrt::hresult_error&) {}
+        return resolved;
+    }
+
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
         const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings,
         bool* outSnowCover, bool virtualTerrain, bool* usesPages)
@@ -86,7 +178,8 @@ namespace snan::viewer
         const auto shared = ReadFile(host / "Common/SharedData.hlsli");
         if (!source || !shared) return fail("missing CommunityLighting.hlsl or installed SharedData.hlsli");
 
-        const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
+        const auto communityShaders = directory.parent_path() / "CommunityShaders";
+        const auto settings = ReadFile(communityShaders / "SettingsUser.json");
         const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
         auto flag = [&](std::string_view section, std::string_view name) {
             const auto start = json.find(section);
@@ -181,7 +274,7 @@ namespace snan::viewer
                 feature("GrassLighting", "GRASS_LIGHTING", "GrassLighting/GrassLighting.hlsli");
             if (!dynamicLinear && enabled("LinearLighting") && enabled("PostProcessing")) {
                 feature("", "ENABLE_LL", "Common/ColorManagement.hlsli");
-                if (flag("\"Linear Lighting\"", "enableACEScg")) macros.push_back({"ENABLE_ACESCG", "1"});
+                if (ResolveACEScg(json, communityShaders)) macros.push_back({"ENABLE_ACESCG", "1"});
             }
         } else {
             if (!dynamicLinear) feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");

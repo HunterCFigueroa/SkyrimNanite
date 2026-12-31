@@ -118,7 +118,16 @@ uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned)
                                    std::bit_cast<uint32_t>(cfg.normalWeight),
                                    std::bit_cast<uint32_t>(cfg.uvWeight),
                                    cfg.foliageBorderDilation};
-    return ComputeFnv1a64(fields.data(), sizeof(fields));
+    const uint64_t base = ComputeFnv1a64(fields.data(), sizeof(fields));
+    if (cfg.foliageLodMode == FoliageLodMode::None && !cfg.foliageTrimEmptyCards)
+        return base;
+    std::array<uint64_t, 4> extra{
+        base,
+        (uint64_t(uint32_t(cfg.foliageLodMode)) << 32) | uint64_t(cfg.foliageTrimEmptyCards ? 1u : 0u),
+        (uint64_t(std::bit_cast<uint32_t>(cfg.foliageDilationMaxRatio)) << 32) |
+            uint64_t(std::bit_cast<uint32_t>(cfg.foliageCardScaleMax)),
+        uint64_t(cfg.foliageRootTriTarget)};
+    return ComputeFnv1a64(extra.data(), sizeof(extra));
 }
 void texture(std::vector<std::string> &list, const std::string &path)
 {
@@ -376,6 +385,12 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
     const bool force = opts.forceRebuild;
     CookedMesh result;
     result.sourceHash = input.hash;
+    if (config.foliageLodMode != FoliageLodMode::None || config.foliageTrimEmptyCards)
+    {
+        result.error =
+            "WorldCooker does not yet wire alpha-mask providers or diffuse-keyed caching for non-default FoliageLodMode";
+        return result;
+    }
     const bool allowSkinned = allowsSkinned(mesh);
     result.recipe = recipeHash(config, allowSkinned);
     const auto relative = relativePath(input.hash, allowSkinned);

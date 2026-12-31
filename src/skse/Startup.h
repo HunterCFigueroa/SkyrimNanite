@@ -96,6 +96,7 @@ struct Startup {
     std::string status;                 // One line for the settings panel
     Environment environment;
     bool automatic{};                   // This plugin looks after the cache
+    autocook::Detail chosenDetail = autocook::Detail::Auto; // Detail as written, before the card decided
 };
 
 // Parses a "SNAN_BG_PROGRESS <0..100> <step>" line emitted by SkyrimNaniteBuilder --background.

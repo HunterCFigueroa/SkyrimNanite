@@ -24,6 +24,8 @@ public:
     using KindOf = std::function<SeasonKind(uint32_t)>;
 
     explicit SeasonSwaps(std::string_view season = {}, std::string_view settings = {});
+    // Pre-load check before form IDs are available. Ignore empty files and disabled sections.
+    [[nodiscard]] bool HasRules(std::string_view ini) const;
     // `generated` marks MainFormSwap_WIN.ini, which has its own switches and never beats a user's file.
     void Read(std::string_view ini, bool generated, const Lookup& find, const KindOf& kindOf);
     // Adds the forms a *_NOSNOW.ini names.

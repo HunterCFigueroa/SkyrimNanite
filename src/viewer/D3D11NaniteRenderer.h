@@ -26,6 +26,8 @@
 #include "viewer/GrassLeaving.h"
 #include "viewer/ObjectPlacement.h"
 #include "viewer/NativeLighting.h"
+#include "viewer/MaterialStreamCache.h"
+#include "viewer/CompactPoolAllocator.h"
 #include "core/SnanFormat.h"
 
 #include <DirectXMath.h>
@@ -456,6 +458,12 @@ namespace snan::viewer
         bool compactWorkBuffers = false;
         std::uint32_t compactIndexWindows = 2;
         bool reuseGrass = false; // Compile the culling that ExternalRenderParams::reuseGrass needs.
+        bool unifiedVisBuffer = false; // Opt-in unified SW+HW VisBuffer + 8x8 tiled 4-bin material resolve.
+        bool streamedMaterials = false; // Opt-in pure D3D11.0 demand-streamed BC/RGBA material page cache.
+        std::uint32_t materialStreamPoolMB = 256u;
+        std::uint32_t materialStreamBudgetMBPerFrame = 4u;
+        bool gpuBvhCull = false;           // Opt-in GPU hierarchical BVH traversal over SnanGpuBvhNode forests.
+        bool compactStreamingPool = false; // Opt-in segregated page-slab geometry streaming pool packing.
         // A game hook must not wait for a GPU query to recycle a telemetry slot.
         bool nonblockingReadback = false;
         [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
@@ -557,6 +565,14 @@ namespace snan::viewer
         double diskReadMsTotal = 0.0;             // worker-thread I/O time (never on the render thread)
         double diskReadyMB = 0.0;                 // CPU payload cache (bounded)
         double cpuBackingStoreMB = 0.0;           // CPU copies of streamable geometry (0 when every asset is disk-backed)
+        // Compact variable-size page-slab pool telemetry (only populated when CompactStreamingPool=true).
+        bool compactPool = false;
+        std::uint32_t compactVertexPagesUsed = 0;
+        std::uint32_t compactVertexPagesTotal = 0;
+        std::uint32_t compactTrianglePagesUsed = 0;
+        std::uint32_t compactTrianglePagesTotal = 0;
+        std::uint64_t compactExactBytes = 0;
+        std::uint64_t compactSlottedBytes = 0;
     };
 
     // Distant grass GPU telemetry (blocking readback, see ReadbackGrassStats).
@@ -631,7 +647,11 @@ namespace snan::viewer
         bool enableHiZ = true;                  // 2-phase Hi-Z occlusion culling
         bool enableBackfaceCone = true;
         bool softwareRaster = false;
+        bool softwareRasterMasked = false;
         bool forceSm5Raster = false;
+        bool unifiedVisBuffer = false;
+        bool streamedMaterials = false;
+        bool gpuBvhCull = true;
         float errorThresholdPx = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
         bool isWorldMap = false;
@@ -871,7 +891,11 @@ namespace snan::viewer
         bool enableHiZ = true;
         bool enableBackfaceCone = true;
         bool softwareRaster = false;
+        bool softwareRasterMasked = false;
         bool forceSm5Raster = false;
+        bool unifiedVisBuffer = false;
+        bool streamedMaterials = false;
+        bool gpuBvhCull = true;
         float errorThresholdPx = 2.0f;
         float distantRenderScale = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
@@ -1223,6 +1247,46 @@ namespace snan::viewer
         // Allocated per-pixel queue and visibility bytes, including cached buffers.
         [[nodiscard]] std::uint64_t VisibilityStorageBytes() const noexcept;
         [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && !m_indexedCoverage && m_packedRaster; }
+        [[nodiscard]] bool UsingMaskedSoftwareRaster() const noexcept { return m_softwareRaster && !m_indexedCoverage && m_softwareRasterMasked; }
+        [[nodiscard]] bool UsingUnifiedVisBuffer() const noexcept { return m_unifiedVisBuffer; }
+        struct UnifiedVisStats
+        {
+            bool active = false;
+            std::uint32_t binTiles[4] = {};
+            std::uint32_t nonEmptyTiles = 0;
+            std::uint32_t opaquePixels = 0;
+            std::uint32_t swPixels = 0;
+            std::uint32_t hwPixels = 0;
+            std::uint32_t totalTiles = 0;
+            std::uint32_t phaseCount = 0;
+        };
+        [[nodiscard]] const UnifiedVisStats& LatestUnifiedVisStats() const noexcept { return m_unifiedVisStats; }
+        // Synchronous (stalling) diagnostic readback of the last frame's unified VisBuffer tile/pixel counters.
+        [[nodiscard]] UnifiedVisStats ReadbackUnifiedVisStats() const;
+        // Opt-in pure D3D11.0 demand-streamed material page cache (default OFF).
+        void SetMaterialStreamCatalog(std::shared_ptr<const PhotoCatalog> catalog, MaterialSourceLoader loader);
+        void ClearMaterialStreamCatalog() noexcept;
+        void SetMaterialStreamingMB(std::uint32_t poolMB, std::uint32_t budgetMBPerFrame) noexcept;
+        void FlushMaterialStreamingSync(std::uint32_t maxIterations = 8u);
+        [[nodiscard]] bool UsingStreamedMaterials() const noexcept { return m_streamedMaterialsActive; }
+        [[nodiscard]] MaterialStreamStats MaterialStreamingStats() const noexcept;
+        [[nodiscard]] bool ValidateMaterialStreamingInvariants(std::string* outReason = nullptr) const;
+        struct BvhCullStats
+        {
+            bool active = false;
+            std::uint32_t rootsEmitted = 0;
+            std::uint32_t nodesVisited = 0;
+            std::uint32_t nodesPrunedError = 0;
+            std::uint32_t nodesPrunedFrustum = 0;
+            std::uint32_t leavesVisited = 0;
+            std::uint32_t candidatesEmitted = 0;
+        };
+        [[nodiscard]] bool UsingGpuBvhCull() const noexcept { return m_config.gpuBvhCull && m_bvhShadersCompiled && m_bvhSceneReady; }
+        [[nodiscard]] bool RanGpuBvhLastFrame() const noexcept { return m_bvhRanLastFrame; }
+        [[nodiscard]] const std::string& GpuBvhFallbackReason() const noexcept { return m_bvhFallbackReason; }
+        [[nodiscard]] bool UsingCompactStreamingPool() const noexcept { return m_stream.enabled && m_stream.compact; }
+        // Synchronous diagnostic readback of the last frame's GPU BVH traversal counters (never called on hot path).
+        [[nodiscard]] BvhCullStats ReadbackBvhCullStats() const;
         // Submission state. Delayed statistics report the completed frame,
         // including a hardware fallback when an index window fills up.
         [[nodiscard]] RasterBackend ActiveRasterBackend() const noexcept {
@@ -1338,6 +1402,7 @@ namespace snan::viewer
             std::array<ComPtr<ID3D11Query>, 10> stamps;
             std::array<ComPtr<ID3D11Query>, RasterStampCount> rasterStamps;
             bool profileRaster = false;
+            bool unifiedVisBuffer = false;
             ComPtr<ID3D11Buffer> statsStaging;
             bool pending = false;
             bool retired = false;
@@ -1385,12 +1450,19 @@ namespace snan::viewer
         void UnbindCompute();
         struct OriginalBatch { std::uint32_t first, count; };
         void RunCullPhase(std::uint32_t phase, const OriginalBatch* originals = nullptr);
-        void DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets);
+        void DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets, bool skipOpaque = false);
         void DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets,
-                        std::uint32_t drawTable);
+                        std::uint32_t drawTable, bool skipOpaque = false);
         void BuildHiZ(const PassTargets& targets);
         ID3D11SamplerState* BindObjectTextures();
-        bool EnsureSoftwareRaster(bool forceSm5);
+        bool EnsureSoftwareRaster(bool forceSm5, bool masked = false);
+        bool EnsureSoftwareMaskedRaster();
+        bool EnsureUnifiedVisBuffer();
+        void ReleaseUnifiedVisResources();
+        bool EnsureMaterialStreamCache();
+        void DrawPhaseOpaqueVisWrite(std::uint32_t phase, const PassTargets& targets);
+        void MergeSoftwareToUnifiedVis(const PassTargets& targets);
+        void ResolveUnifiedVisBuffer(std::uint32_t phase, const PassTargets& targets, bool hasSw, bool recordStats);
         bool UpdateDrawConstants(const PassTargets& targets, UINT bucket, UINT phase, bool detailed);
         void EmitCoveredIndices(bool frontCCW);
         void RasterSoftware(const PassTargets& targets, bool payload);
@@ -1429,8 +1501,9 @@ namespace snan::viewer
             std::uint32_t srcVertex = 0;          // into m_stream.vertices (CPU backing store) or the .snan vertex section
             std::uint32_t srcTriangle = 0;        // into m_stream.triangles or the .snan triangle section
             std::uint32_t packedCounts = 0;
-            std::uint32_t slot = 0xFFFFFFFFu;     // pool slot while resident (non-pinned)
+            std::uint32_t slot = 0xFFFFFFFFu;     // pool slot while resident (non-pinned, fixed mode)
         };
+        static_assert(sizeof(StreamCluster) == 16);
 
         struct StreamReadbackSlot
         {
@@ -1461,6 +1534,7 @@ namespace snan::viewer
         struct StreamingState
         {
             bool enabled = false;
+            bool compact = false;
             std::uint64_t poolBytesSetting = 0;
             std::uint64_t budgetBytesSetting = 8ull << 20u;
             std::uint32_t groupWords = 0;
@@ -1468,11 +1542,19 @@ namespace snan::viewer
             std::uint32_t slotVertices = 0;
             std::uint32_t slotTriangles = 0;
             std::uint32_t slotCount = 0;
+            std::uint32_t poolVertices = 0;
+            std::uint32_t poolTriangles = 0;
+            std::uint64_t compactPoolBytes = 0;
+            std::uint64_t speculativeBytes = 0;
+            CompactPoolAllocator vertexAlloc;
+            CompactPoolAllocator triangleAlloc;
             std::uint32_t pinnedVertices = 0;
             std::uint32_t pinnedTriangles = 0;
             std::vector<StreamGroup> groups;
             std::vector<std::uint32_t> edges;             // parent lists (CSR)
             std::vector<StreamCluster> clusters;
+            std::vector<CompactAllocHandle> compactVHandles; // sized to clusterCount only when compact == true (L1)
+            std::vector<CompactAllocHandle> compactTHandles;
             std::vector<SnanGpuVertex> vertices;          // CPU backing store (every cluster)
             std::vector<std::uint32_t> triangles;
             std::vector<std::uint32_t> freeSlots;
@@ -1534,6 +1616,8 @@ namespace snan::viewer
         bool RequestDiskRead(std::uint32_t g, bool unlimited);
         void DrainDiskCompletions();
         bool EvictForSlots(std::uint32_t slotsNeeded);
+        bool EvictForClosure(const CompactPoolAllocator::ClassNeed& vNeed, const CompactPoolAllocator::ClassNeed& tNeed, bool& exhaustedCold);
+        bool AllocateClosureCompact(std::span<const std::uint32_t> closure);
         void EvictGroup(std::uint32_t g);
         void MakeGroupResident(std::uint32_t g, bool speculative = false);
         void QueueClusterUpload(std::uint32_t clusterIndex, const DiskPayload* payload);
@@ -1577,12 +1661,25 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csOriginals;
         ComPtr<ID3D11ComputeShader> m_csBuildArgs;
         ComPtr<ID3D11ComputeShader> m_csGroupCull;
+        ComPtr<ID3D11ComputeShader> m_csBvhInstanceCull;
+        ComPtr<ID3D11ComputeShader> m_csBvhTraverse;
+        GpuBuffer m_bvhNodes;
+        GpuBuffer m_bvhRoots;
+        GpuBuffer m_assetBvhMeta;
+        GpuBuffer m_bvhStats;
+        ComPtr<ID3D11Buffer> m_bvhStatsStaging;
+        bool m_bvhShadersCompiled = false;
+        bool m_bvhSceneReady = false;
+        bool m_bvhRanLastFrame = false;
+        bool m_gpuBvhActiveThisFrame = false;
+        std::string m_bvhFallbackReason;
         ComPtr<ID3D11ComputeShader> m_csClusterCull;
         ComPtr<ID3D11ComputeShader> m_csBucketPrefix;
         ComPtr<ID3D11ComputeShader> m_csEmitTriangles;
         ComPtr<ID3D11ComputeShader> m_csHiZPair;
         ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csCoverageCull;
         ComPtr<ID3D11ComputeShader> m_csSwDepth, m_csSwPayload, m_csEmitCovered;
+        ComPtr<ID3D11ComputeShader> m_csHybridCullMasked, m_csSwDepthMasked, m_csSwPayloadMasked, m_csSwPackedMasked;
         struct Inspection {
             ComPtr<ID3D11RenderTargetView> rtv;
             ComPtr<ID3D11ShaderResourceView> srv, scene;
@@ -1591,14 +1688,49 @@ namespace snan::viewer
             bool ready{}, owned{};
         } m_inspection;
         ComPtr<ID3D11PixelShader> m_psInspect[2][2], m_psInspectResolve[2], m_psWipe;
+        ComPtr<ID3D11PixelShader> m_psInspectResolveMasked[2];
         ComPtr<ID3D11PixelShader> m_psVisResolve[3]; // standalone, forward MRT, native material
+        ComPtr<ID3D11PixelShader> m_psVisResolveMasked[3];
         GpuBuffer m_swSurvivors, m_visDepth, m_visPayload;
         ComPtr<ID3D11ComputeShader> m_csSwPacked;
         GpuBuffer m_visPacked;
         bool m_nvapiProbed = false;
+        bool m_swMaskedProbed = false;
+        bool m_swMaskedCompiled = false;
         bool m_packedRaster = false;
         bool m_indexedCoverage = false;
         bool m_softwareRaster = false;
+        bool m_softwareRasterMasked = false;
+        ComPtr<ID3D11Texture2D> m_unifiedVisIdTex;
+        ComPtr<ID3D11RenderTargetView> m_unifiedVisIdRtv;
+        ComPtr<ID3D11ShaderResourceView> m_unifiedVisIdSrv;
+        GpuBuffer m_visTileLists;
+        GpuBuffer m_visTileCounts;
+        GpuBuffer m_visTileDrawArgs;
+        ComPtr<ID3D11Buffer> m_visTileCountsStaging;
+        std::uint32_t m_visMaxTiles = 0;
+        bool m_unifiedVisShadersCompiled = false;
+        bool m_unifiedVisBuffer = false;
+        bool m_streamedMaterialsActive = false;
+        bool m_streamedMaterialsShadersCompiled = false;
+        bool m_materialStreamInitFailed = false;
+        UINT m_diffuseAtlasDim = 128u;
+        UINT m_normalAtlasDim = 128u;
+        std::unique_ptr<MaterialStreamCache> m_materialStream;
+        ComPtr<ID3D11PixelShader> m_psStreamLit[2];
+        ComPtr<ID3D11PixelShader> m_psStreamNativeMaterial;
+        ComPtr<ID3D11PixelShader> m_psStreamVisResolve[3];
+        ComPtr<ID3D11PixelShader> m_psStreamVisResolveMasked[3];
+        ComPtr<ID3D11PixelShader> m_psStreamVisBinResolve[4][3];
+        UnifiedVisStats m_unifiedVisStats{};
+        ComPtr<ID3D11VertexShader> m_vsVisWrite;
+        ComPtr<ID3D11PixelShader> m_psVisWrite;
+        ComPtr<ID3D11PixelShader> m_psVisMerge;
+        ComPtr<ID3D11ComputeShader> m_csVisTileClassify;
+        ComPtr<ID3D11ComputeShader> m_csVisTileBuildArgs;
+        ComPtr<ID3D11VertexShader> m_vsVisTile;
+        ComPtr<ID3D11PixelShader> m_psVisBinResolve[4][3];
+        ComPtr<ID3D11PixelShader> m_psVisBinInspect[4][2];
         ComPtr<ID3D11ComputeShader> m_csHiZReduce;
         ComPtr<ID3D11VertexShader> m_vsDraw[2];
         ComPtr<ID3D11VertexShader> m_vsLit[2];

@@ -13,6 +13,7 @@
 namespace snan::skse {
 struct SpinReplacement {
     std::uint32_t cooked{}, live{};
+    bool cityBuilding{};
 };
 
 // FullLOD proxies can attach or disappear without a cell crossing. Check only
@@ -24,8 +25,8 @@ class SpinHandoff {
     std::span<const std::uint32_t> Hidden(std::span<const std::uint32_t> native,
                                           std::span<const SpinReplacement> replacements, Visible visible) {
         live_.clear();
-        for (const auto& [cooked, proxy] : replacements)
-            if ((live_.empty() || live_.back() != cooked) && visible(proxy)) live_.push_back(cooked);
+        for (const auto& pair : replacements)
+            if ((live_.empty() || live_.back() != pair.cooked) && visible(pair)) live_.push_back(pair.cooked);
         if (live_.empty()) return native;
         merged_.clear();
         std::ranges::set_union(native, live_, std::back_inserter(merged_));

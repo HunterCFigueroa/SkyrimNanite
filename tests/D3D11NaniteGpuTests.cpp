@@ -1795,6 +1795,73 @@ TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog re
     CHECK(HalfAt(repaired, core, 0) == 0.f);
     CHECK(HalfAt(repaired, core, 2) == 0.f);
 
+    // sunColor.w != 0 disables the pre-fog IBL sky fill while keeping the neutral gain.
+    {
+        auto noIblFog = image.fog;
+        noIblFog.constants.sunColor.w = 1.f;
+        const auto s2 = draw();
+        image.Prepare(ctx.Get(), s2);
+        ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), normal);
+        REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+        ctx->ClearRenderTargetView(color.rtv.Get(), normal);
+        REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &noIblFog));
+        const auto noIblOut = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        CHECK(std::abs(HalfAt(noIblOut, core, 1) - source / 1.2f) < .0002f);
+    }
+
+    // Heavy/opaque ENB fog (f >= 0.96, including transition clamp=0.998 < 1.0) preserves
+    // ENB's native ISSAOCompositeFog output untouched, whereas non-ENB (sunViewAmount.w == 0)
+    // retains classic repair.
+    {
+        const float nativeEnb[4]{0.26f, 0.275f, 0.313f, 0.5f};
+        auto heavyFog = image.fog;
+        heavyFog.constants.nearColorDistance = {0.9f, 0.9f, 0.9f, 10.f};
+        heavyFog.constants.farColorDistance = {0.99f, 0.99f, 0.99f, 100.f};
+        heavyFog.constants.curve.x = 1.f;
+        heavyFog.constants.curve.y = 0.998f; // Simulates a weather transition with clamp < 1.
+        heavyFog.constants.sunViewAmount = {0, 0, 1, 1};
+        const auto s3 = draw();
+        image.Prepare(ctx.Get(), s3);
+        ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), normal);
+        REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+        ctx->ClearRenderTargetView(color.rtv.Get(), nativeEnb);
+        REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &heavyFog));
+        const auto enbOut = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        for (int ch = 0; ch < 4; ++ch)
+            CHECK(std::abs(HalfAt(enbOut, core, ch) - nativeEnb[ch]) < .001f);
+
+        // Mid-fade ENB fog (f = 0.855, midpoint of smoothstep(0.75, 0.96, f) => repair = 0.5)
+        // must actually alpha-blend 50/50 over nativeEnb even with default blendNearFog=false
+        // and ShadowRangeHandoff=false, while leaving destination alpha unchanged.
+        auto midFog = heavyFog;
+        midFog.constants.curve.y = 0.855f;
+        midFog.constants.sunColor.w = 1.f; // no IBL fill for exact analytical check
+        const auto sMid = draw();
+        image.Prepare(ctx.Get(), sMid);
+        ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), normal);
+        REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+        ctx->ClearRenderTargetView(color.rtv.Get(), nativeEnb);
+        REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &midFog));
+        const auto midOut = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        const float fogRgb = std::lerp(0.9f, 0.99f, 0.855f);
+        const float repairedR = std::lerp(0.f, fogRgb, 0.855f) * (5.f / 6.f);
+        const float expectedMidR = 0.5f * repairedR + 0.5f * nativeEnb[0];
+        CHECK(std::abs(HalfAt(midOut, core, 0) - expectedMidR) < .002f);
+        CHECK(std::abs(HalfAt(midOut, core, 3) - nativeEnb[3]) < .001f);
+
+        // Vanilla (sunViewAmount.w == 0) with clamp=0.998 still runs full repair.
+        auto vanillaFog = heavyFog;
+        vanillaFog.constants.sunViewAmount = {};
+        const auto s4 = draw();
+        image.Prepare(ctx.Get(), s4);
+        REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+        ctx->ClearRenderTargetView(color.rtv.Get(), nativeEnb);
+        REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &vanillaFog));
+        const auto vanOut = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        CHECK(HalfAt(vanOut, core, 0) > 0.75f);
+        CHECK(std::abs(HalfAt(vanOut, core, 3) - nativeEnb[3]) < .001f);
+    }
+
     // Identical green albedo at every mip. With the sun below the +Z cards and
     // no ambient, transmission must enrich green beyond the albedo's 3:1 ratio.
     for (UINT i = sliceBytes; i < atlas.pixels.size(); i += 4)
@@ -7739,7 +7806,9 @@ TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-s
 
     // 1. Piece 1: Opaque self-emissive material (kMaterialFlagOwnEmit) glows bright orange even with black vertex albedo.
     SnanAsset coalBox = makeQuadAsset(42.f, 42.f, 1.0f, 0.25f, 0.0f, kMaterialFlagOwnEmit, 0.85f, 0xFF000000u);
-    SnanAsset darkBox = makeQuadAsset(42.f, 42.f, 0.05f, 0.05f, 0.05f, 0u, 0.0f, 0xFF000000u);
+    // Same stale OwnEmit record in a pre-0.4.0 PBR cache, with no glow map.
+    SnanAsset darkBox = coalBox;
+    darkBox.materials.front().diffusePath = "textures\\pbr\\wrwoodlattice01.dds";
 
     r->ClearScene();
     const auto coalAsset = r->AddAsset(coalBox);
@@ -7783,7 +7852,7 @@ TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-s
         }
         return hits;
     };
-    // Left coal box glows warm orange even with black vertex color; right unlit box has zero orange.
+    // Left coal box glows warm orange even with black vertex color. Right PBR box stays dark.
     CHECK(countOrange(imgOwn, 10, 92) > 150u);
     CHECK(countOrange(imgOwn, 100, 182) == 0u);
 
@@ -10529,4 +10598,1359 @@ TEST_CASE("WorldMap high-altitude camera renders full world in Std-Z and CS Rev-
         }
     }
     CHECK(r.DrainDebugMessages().empty());
+}
+
+namespace
+{
+    std::uint32_t FloatOrderedUInt(float v) noexcept
+    {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+        return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    }
+
+    std::uint32_t MaxDepthUlp(const std::vector<float>& a, const std::vector<float>& b, std::size_t* outIdx = nullptr)
+    {
+        REQUIRE(a.size() == b.size());
+        std::uint32_t worst = 0u;
+        std::size_t worstIdx = 0u;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                if (outIdx) *outIdx = i;
+                return UINT32_MAX;
+            }
+            const std::uint32_t ua = FloatOrderedUInt(a[i]);
+            const std::uint32_t ub = FloatOrderedUInt(b[i]);
+            const std::uint32_t d = ua >= ub ? (ua - ub) : (ub - ua);
+            if (d > worst) {
+                worst = d;
+                worstIdx = i;
+            }
+        }
+        if (outIdx) *outIdx = worstIdx;
+        return worst;
+    }
+
+    std::string DescribePixelMismatches(UINT w, const std::vector<std::uint32_t>& hw, const std::vector<std::uint32_t>& sw,
+                                        const std::vector<float>& hwZ, const std::vector<float>& swZ, int tol = 2)
+    {
+        std::string out;
+        std::size_t shown = 0u;
+        std::size_t total = 0u;
+        auto diff = [&](std::uint32_t p, std::uint32_t q) {
+            for (int c = 0; c < 4; ++c) {
+                const int a = int((p >> (c * 8)) & 0xFFu);
+                const int b = int((q >> (c * 8)) & 0xFFu);
+                if (std::abs(a - b) > tol) return true;
+            }
+            return false;
+        };
+        for (std::size_t i = 0; i < hw.size(); ++i) {
+            if (!diff(hw[i], sw[i])) continue;
+            ++total;
+            if (shown < 16u) {
+                char line[160];
+                std::snprintf(line, sizeof(line), " (%zu,%zu) hw=%08X sw=%08X hwZ=%.8f swZ=%.8f",
+                              i % w, i / w, hw[i], sw[i], hwZ[i], swZ[i]);
+                out += line;
+                ++shown;
+            }
+        }
+        if (total == 0u) return "none";
+        return std::to_string(total) + " mismatches:" + out;
+    }
+}
+
+TEST_CASE("Masked SW raster matches HW cutout parity, coplanar depth bias, and rejects broken controls", "[stage1][gpu][sw-raster][sw-masked]")
+{
+    constexpr UINT w = 481, h = 271;
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    auto renderer = MakeRasterRenderer(w, h);
+
+    // 3-slice 64x64 RGBA8 atlas: slice 0 = white fallback, slice 1 = cutout card with crisp holes + gradient ring,
+    // slice 2 = uniform alpha 128/255 for exact-threshold H1 regression.
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 64;
+    desc.MipLevels = 1;
+    desc.ArraySize = 3;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> white(64 * 64, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> card(64 * 64, 0u);
+    std::vector<std::uint32_t> exactHalf(64 * 64, 40u | (220u << 8) | (80u << 16) | (128u << 24));
+    for (UINT y = 0; y < 64; ++y) {
+        for (UINT x = 0; x < 64; ++x) {
+            const float fx = (float(x) + 0.5f) / 64.f - 0.5f;
+            const float fy = (float(y) + 0.5f) / 64.f - 0.5f;
+            const float dist = std::sqrt(fx * fx + fy * fy);
+            const bool checkerHole = ((x / 8u) + (y / 8u)) % 3u == 0u;
+            std::uint32_t a = 0u;
+            if (dist < 0.24f) a = 255u;
+            else if (dist < 0.42f) a = static_cast<std::uint32_t>(std::clamp(255.f * (1.f - (dist - 0.24f) / 0.18f), 0.f, 255.f));
+            if (checkerHole && dist > 0.14f) a = 0u;
+            const std::uint32_t r = 40u + (x * 160u) / 64u;
+            const std::uint32_t g = 210u;
+            const std::uint32_t b = 55u + (y * 120u) / 64u;
+            card[y * 64 + x] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+    D3D11_SUBRESOURCE_DATA initial[3] = {
+        {white.data(), 64 * 4, 0},
+        {card.data(), 64 * 4, 0},
+        {exactHalf.data(), 64 * 4, 0}
+    };
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    REQUIRE(SUCCEEDED(renderer->Device()->CreateTexture2D(&desc, initial, &tex)));
+    REQUIRE(SUCCEEDED(renderer->Device()->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+    renderer->SetDiffuseAtlas(srv.Get());
+
+    auto makeScene = [](float threshold, unsigned maskedFlags) {
+        Scene scene;
+        // Asset 0: large opaque blue background quad (always HW).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagDoubleSided;
+            m.baseColor[0] = 0.08f; m.baseColor[1] = 0.14f; m.baseColor[2] = 0.85f; m.baseColor[3] = 1.f;
+            AddRefinementQuad(asset, 0, 0, 200.f, 280.f, -1, FLT_MAX);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 1: opaque red micro-grid (SW even with softwareRasterMasked=false).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = 0u;
+            m.baseColor[0] = 0.90f; m.baseColor[1] = 0.12f; m.baseColor[2] = 0.10f; m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 20.f);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 2: masked double-sided micro-grid (coplanar with Asset 1 + isolated copy over Asset 0).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = maskedFlags;
+            m.alphaThreshold = threshold;
+            m.baseColor[0] = 1.f; m.baseColor[1] = 1.f; m.baseColor[2] = 1.f; m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 18.f);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        scene.assetDiffuseSlices = {{0}, {0}, {1}};
+        scene.instances.push_back(PlaceInstance(0, 0.f, 300.f, 0.f, 0.f, 1.f));
+        scene.instances.push_back(PlaceInstance(1, -24.f, 0.f, 0.f, 0.f, 1.f));
+        scene.instances.push_back(PlaceInstance(2, -24.f, 0.f, 0.f, 0.f, 1.f));   // coplanar decal (DepthBias = 8)
+        scene.instances.push_back(PlaceInstance(2, 28.f, -20.f, 0.f, 0.f, 1.f));  // cutout over blue background
+        return scene;
+    };
+
+    std::string error;
+    const unsigned cutoutFlags = kMaterialFlagDoubleSided | kMaterialFlagAlphaTest;
+    REQUIRE(UploadScene(*renderer, makeScene(0.5f, cutoutFlags), &error));
+
+    RenderSettings hwSettings;
+    hwSettings.enableHiZ = false;
+    std::vector<std::uint32_t> hwRgb, swRgb, badThrRgb, opaqueBadRgb;
+    std::vector<float> hwZ, swZ, badThrZ;
+    const auto hwStats = RenderAndRead(*renderer, camera, hwSettings);
+    REQUIRE(hwStats.DrawnClusters() == 4u);
+    REQUIRE(hwStats.raw[kStatSoftwareClusters] == 0u);
+    REQUIRE(renderer->ReadbackColorRgba8(hwRgb));
+    REQUIRE(renderer->ReadbackDepth(hwZ));
+
+    // Default-OFF control: softwareRaster=true with softwareRasterMasked=false leaves masked clusters on HW.
+    RenderSettings offSettings = hwSettings;
+    offSettings.softwareRaster = true;
+    offSettings.softwareRasterMasked = false;
+    offSettings.forceSm5Raster = true;
+    const auto offStats = RenderAndRead(*renderer, camera, offSettings);
+    CHECK_FALSE(renderer->UsingMaskedSoftwareRaster());
+    CHECK(offStats.raw[kStatSoftwareClusters] == 1u);
+
+    // Opt-in masked SW raster (SM5 2-pass on WARP).
+    RenderSettings swSettings = offSettings;
+    swSettings.softwareRasterMasked = true;
+    const auto swStats = RenderAndRead(*renderer, camera, swSettings);
+    REQUIRE(renderer->UsingMaskedSoftwareRaster());
+    REQUIRE(swStats.raw[kStatSoftwareClusters] == 3u);
+    REQUIRE(swStats.OverflowFlags() == 0u);
+    REQUIRE(renderer->ReadbackColorRgba8(swRgb));
+    REQUIRE(renderer->ReadbackDepth(swZ));
+    CHECK(ImageMismatch(hwRgb, swRgb, 1) == 0.0);
+    CheckRasterDepth(hwZ, swZ);
+    std::size_t maskedHitCount = 0;
+    for (std::size_t i = 0; i < swZ.size(); ++i) {
+        if (swZ[i] > 0.0f && ((swRgb[i] >> 8) & 0xFFu) > (swRgb[i] & 0xFFu) &&
+            ((swRgb[i] >> 8) & 0xFFu) > ((swRgb[i] >> 16) & 0xFFu))
+            ++maskedHitCount;
+    }
+    CHECK(maskedHitCount > 20u);
+
+    // Negative control A: perturbing alphaThreshold by +0.30 must break parity decisively.
+    REQUIRE(UploadScene(*renderer, makeScene(0.8f, cutoutFlags), &error));
+    REQUIRE(RenderAndRead(*renderer, camera, swSettings).raw[kStatSoftwareClusters] == 3u);
+    REQUIRE(renderer->ReadbackColorRgba8(badThrRgb));
+    REQUIRE(renderer->ReadbackDepth(badThrZ));
+    std::size_t badDepthDiffs = 0;
+    for (std::size_t i = 0; i < badThrZ.size(); ++i)
+        if (std::abs(double(badThrZ[i]) - hwZ[i]) > 1e-6) ++badDepthDiffs;
+    CHECK(ImageMismatch(hwRgb, badThrRgb, 1) > 0.0);
+    CHECK(badDepthDiffs > 0u);
+
+    // Negative control B: disabling kMaterialFlagAlphaTest must break parity on transparent cutout pixels.
+    REQUIRE(UploadScene(*renderer, makeScene(0.5f, kMaterialFlagDoubleSided), &error));
+    REQUIRE(RenderAndRead(*renderer, camera, swSettings).raw[kStatSoftwareClusters] == 3u);
+    REQUIRE(renderer->ReadbackColorRgba8(opaqueBadRgb));
+    CHECK(ImageMismatch(hwRgb, opaqueBadRgb, 1) > 0.0);
+
+    // H1 exact-threshold regression: uniform texel alpha = 128/255 with alphaThreshold = 128/255
+    // and constant vertex alpha = 1.0 must keep every pixel identically (no 0.99999994 speckled holes).
+    {
+        Scene exactScene;
+        auto& asset = exactScene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = cutoutFlags;
+        m.alphaThreshold = 128.0f / 255.0f;
+        m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+        MakeRasterGrid(asset, 20.f);
+        for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        exactScene.assetDiffuseSlices = {{2}};
+        exactScene.instances.push_back(PlaceInstance(0, 0.f, 0.f, 0.f, 0.f, 1.f));
+        REQUIRE(UploadScene(*renderer, exactScene, &error));
+        std::vector<std::uint32_t> exactHw, exactSw;
+        std::vector<float> exactHwZ, exactSwZ;
+        REQUIRE(RenderAndRead(*renderer, camera, hwSettings).DrawnClusters() == 1u);
+        REQUIRE(renderer->ReadbackColorRgba8(exactHw));
+        REQUIRE(renderer->ReadbackDepth(exactHwZ));
+        REQUIRE(RenderAndRead(*renderer, camera, swSettings).raw[kStatSoftwareClusters] == 1u);
+        REQUIRE(renderer->ReadbackColorRgba8(exactSw));
+        REQUIRE(renderer->ReadbackDepth(exactSwZ));
+        std::size_t exactHits = 0u;
+        for (float z : exactHwZ) exactHits += z > 0.f;
+        REQUIRE(exactHits > 50u);
+        CHECK(ImageMismatch(exactHw, exactSw, 1) == 0.0);
+        CheckRasterDepth(exactHwZ, exactSwZ);
+    }
+}
+
+TEST_CASE("Masked SW raster preserves tree sway, double-sided leaf normals, and native leaf tag", "[stage1][gpu][sw-raster][sw-masked][external]")
+{
+    ComPtr<ID3D11Device> dev = RasterTestDevice();
+    ComPtr<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(&ctx);
+    ctx->ClearState();
+    constexpr UINT w = 640, h = 360;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    D3D11NaniteRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 64;
+    desc.MipLevels = 1;
+    desc.ArraySize = 2;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> white(64 * 64, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> leaf(64 * 64, 0u);
+    for (UINT y = 0; y < 64; ++y) {
+        for (UINT x = 0; x < 64; ++x) {
+            const float dx = std::abs((float(x) + 0.5f) / 64.f - 0.5f);
+            const float dy = std::abs((float(y) + 0.5f) / 64.f - 0.5f);
+            const std::uint32_t a = (dx + dy < 0.42f) ? 255u : 0u;
+            leaf[y * 64 + x] = 60u | (180u << 8) | (55u << 16) | (a << 24);
+        }
+    }
+    D3D11_SUBRESOURCE_DATA initial[2] = {
+        {white.data(), 64 * 4, 0},
+        {leaf.data(), 64 * 4, 0}
+    };
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, initial, &tex)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+    renderer.SetDiffuseAtlas(srv.Get());
+
+    auto makeTreeAsset = [](bool backFacing) {
+        SnanAsset asset;
+        auto& m = asset.materials.emplace_back();
+        m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+        m.alphaThreshold = 0.5f;
+        m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+        constexpr float half = 450.f;
+        MakeRasterGrid(asset, half, backFacing, 0.f, half);
+        auto& c = asset.clusters.back();
+        auto& g = asset.groups.back();
+        c.aabbMin[1] = -10.f; c.aabbMax[1] = 10.f;
+        c.aabbMin[2] = 0.f; c.aabbMax[2] = 2.f * half;
+        c.center[2] = c.coneApex[2] = g.center[2] = half;
+        asset.aabbMin[1] = -10.f; asset.aabbMax[1] = 10.f;
+        asset.aabbMin[2] = 0.f; asset.aabbMax[2] = 2.f * half;
+        asset.boundingSphere[2] = half;
+        const auto canopy = TreeCanopy::Measure(asset);
+        REQUIRE(canopy.density > 0.f);
+        for (auto& v : asset.vertices) {
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.3f);
+            v.aux = canopy.Encode(v.pos[0], v.pos[1], v.pos[2], v.aux);
+        }
+        return asset;
+    };
+
+    Scene scene;
+    scene.assets.push_back(makeTreeAsset(false));
+    scene.assets.push_back(makeTreeAsset(true));
+    scene.assetDiffuseSlices = {{1}, {1}};
+    auto placeTree = [&](unsigned assetIdx, float x, bool isTree) {
+        auto inst = PlaceInstance(assetIdx, x, 0.f, 0.f, 0.f, 1.f);
+        inst.treePlacement = isTree;
+        return inst;
+    };
+    scene.instances.push_back(placeTree(0, -600.f, true));
+    scene.instances.push_back(placeTree(1, 600.f, true));
+    REQUIRE(UploadScene(renderer, scene, &error));
+
+    TempDir host("snan_sw_masked_tree");
+    WriteTestHostShaders(host.path / "Common");
+    // Enable non-zero directional sunlight in the private test host so Control D isolates
+    // the 248/255 treeLeaf backlit wrap branch (0.22 * back > 0 vs solid = 0) at zero sway.
+    // WriteTestHostShaders places namespace ShadowSampling inside Common/SharedData.hlsli.
+    {
+        const auto sharedPath = host.path / "Common/SharedData.hlsli";
+        std::string sharedHlsl;
+        {
+            std::ifstream in(sharedPath);
+            REQUIRE(in.good());
+            sharedHlsl.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const std::string oldDir = "float3 GetDirectionalLighting() { return 0; }";
+        const auto pos = sharedHlsl.find(oldDir);
+        REQUIRE(pos != std::string::npos);
+        sharedHlsl.replace(pos, oldDir.size(), "float3 GetDirectionalLighting() { return float3(1, 1, 1); }");
+        std::ofstream out(sharedPath, std::ios::trunc);
+        out << sharedHlsl;
+        REQUIRE(out.good());
+    }
+    const bool nativeLoaded = renderer.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+    INFO(error);
+    REQUIRE(nativeLoaded);
+    NativeLightingInputs native;
+    std::array<SimTarget, 8> surfaces;
+    for (std::size_t i = 0; i < surfaces.size(); ++i) {
+        surfaces[i] = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i] = surfaces[i].rtv.Get();
+    }
+    float shared[37 * 4]{};
+    shared[0] = 0.f; shared[1] = 0.8f; shared[2] = 0.6f; // DirLightDirection (backlit vs n=(0,-1,0.3))
+    const D3D11_BUFFER_DESC cbDesc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA cbData{shared, 0, 0};
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&cbDesc, &cbData, &native.constants[5])));
+    const auto depth = MakeDepthTarget(dev.Get(), w, h);
+
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(XM_PI / 3.f, float(w) / h, 10.f, 200000.f);
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0.f, -40000.f, 450.f};
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 10.f;
+    p.zFar = 200000.f;
+    p.sunDir = {0.f, 0.8f, 0.6f}; // backlit relative to camera looking +Y
+    p.sunColor = {1.f, 0.95f, 0.85f};
+    p.mainRTV = surfaces[0].rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.nativeLighting = &native;
+    p.enableGrass = false;
+    p.enableHiZ = false;
+    p.treeWind = {1.f, 0.f, 200.f, 1.8f};
+
+    auto renderMode = [&](bool sw, bool swMasked, XMFLOAT4 wind, std::vector<float>& outZ,
+                          std::array<std::vector<std::uint32_t>, 8>& outMrt) {
+        const float clear[]{.125f, .25f, .5f, .5f};
+        for (const auto& t : surfaces) ctx->ClearRenderTargetView(t.rtv.Get(), clear);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        p.softwareRaster = sw;
+        p.softwareRasterMasked = swMasked;
+        p.forceSm5Raster = true;
+        p.treeWind = wind;
+        ++p.mainFrameNumber;
+        renderer.InvalidateHiZHistory();
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        REQUIRE(renderer.NativeLightingResolved());
+        const auto stats = renderer.ReadbackLastFrameStats();
+        REQUIRE(stats.valid);
+        REQUIRE(stats.OverflowFlags() == 0u);
+        REQUIRE(renderer.ReadbackDepth(outZ));
+        for (std::size_t i = 0; i < surfaces.size(); ++i)
+            outMrt[i] = ReadTexels32(dev.Get(), ctx.Get(), surfaces[i].tex.Get());
+        return stats;
+    };
+
+    std::vector<float> hwZ, swZ, stillZ;
+    std::array<std::vector<std::uint32_t>, 8> hwMrt, swMrt, stillMrt, statMrt;
+
+    // HW masked reference with wind sway.
+    const auto hwStats = renderMode(false, false, {1.f, 0.f, 200.f, 1.8f}, hwZ, hwMrt);
+    REQUIRE(hwStats.raw[kStatSoftwareClusters] == 0u);
+
+    // Default-OFF control: masked clusters stay on HW.
+    const auto offStats = renderMode(true, false, {1.f, 0.f, 200.f, 1.8f}, stillZ, stillMrt);
+    CHECK(offStats.raw[kStatSoftwareClusters] == 0u);
+
+    // Opt-in masked SW raster with matching wind sway.
+    const auto swStats = renderMode(true, true, {1.f, 0.f, 200.f, 1.8f}, swZ, swMrt);
+    REQUIRE(swStats.raw[kStatSoftwareClusters] == 2u);
+    std::size_t hitPixels = 0;
+    for (float z : hwZ) hitPixels += z > 0.f;
+    REQUIRE(hitPixels > 10u);
+    std::size_t worstIdx = 0u;
+    const std::uint32_t maxUlp = MaxDepthUlp(hwZ, swZ, &worstIdx);
+    CAPTURE(worstIdx % w, worstIdx / w, hwZ[worstIdx], swZ[worstIdx], maxUlp);
+    CHECK(maxUlp <= 2u);
+    for (std::size_t i = 0; i < surfaces.size(); ++i) {
+        std::size_t diffCount = 0u;
+        std::size_t firstDiff = 0u;
+        for (std::size_t j = 0; j < hwMrt[i].size(); ++j) {
+            if (swMrt[i][j] != hwMrt[i][j]) {
+                if (diffCount == 0u) firstDiff = j;
+                ++diffCount;
+            }
+        }
+        CAPTURE(i, diffCount, firstDiff, hwMrt[i][firstDiff], swMrt[i][firstDiff]);
+        CHECK(diffCount == 0u);
+    }
+
+    // Negative control C: zeroing TreeWind.z diverges sharply from swayed HW reference.
+    renderMode(true, true, {1.f, 0.f, 0.f, 1.8f}, stillZ, stillMrt);
+    std::size_t swayDiff = 0;
+    for (std::size_t i = 0; i < hwZ.size(); ++i)
+        swayDiff += (hwZ[i] > 0.f) != (stillZ[i] > 0.f) || std::abs(hwZ[i] - stillZ[i]) > 1e-6f;
+    CHECK(swayDiff > 0u);
+
+    // Negative control D: isolate the 248/255 leaf tag & canopy shading at zero sway (no sway confounding).
+    std::vector<float> treeStillZ, statStillZ;
+    std::array<std::vector<std::uint32_t>, 8> treeStillMrt;
+    renderMode(true, true, {0.f, 0.f, 0.f, 0.f}, treeStillZ, treeStillMrt);
+    scene.instances[0].treePlacement = false;
+    scene.instances[1].treePlacement = false;
+    REQUIRE(UploadScene(renderer, scene, &error));
+    renderMode(true, true, {0.f, 0.f, 0.f, 0.f}, statStillZ, statMrt);
+    CHECK(MaxDepthUlp(statStillZ, treeStillZ) == 0u);
+    std::size_t frontLeafTagPixels = 0u, backLeafTagPixels = 0u;
+    for (UINT y = 0; y < h; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+            const std::size_t px = std::size_t(y) * w + x;
+            const bool diff = statMrt[0][px * 2u] != treeStillMrt[0][px * 2u] ||
+                              statMrt[0][px * 2u + 1u] != treeStillMrt[0][px * 2u + 1u];
+            if (!diff) continue;
+            if (x < w / 2u) ++frontLeafTagPixels;
+            else ++backLeafTagPixels;
+        }
+    }
+    CHECK(frontLeafTagPixels > 10u);
+    CHECK(backLeafTagPixels > 10u);
+    ctx->ClearState();
+}
+
+TEST_CASE("Masked SW raster selects matching tilted mips under OpaqueDetail=2 and survives Hi-Z toggles", "[stage1][gpu][sw-raster][sw-masked]")
+{
+    auto r = MakeRasterRenderer(321, 189);
+    r->SetMaterialDetail(true, false, 2u);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    auto& m = asset.materials.emplace_back();
+    m.flags = kMaterialFlagDoubleSided | kMaterialFlagAlphaTest;
+    m.alphaThreshold = 0.5f;
+    m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+    for (float z : {-35.f, 35.f})
+        for (float x : {-35.f, 35.f})
+            MakeRasterGrid(asset, 35.f, false, x, z);
+    for (auto& v : asset.vertices)
+        v.uvHalf = PackHalf2((v.pos[0] + 70.f) / 140.f, (v.pos[2] + 70.f) / 140.f);
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0.62f, 1.f));
+    scene.assetDiffuseSlices = {{1}};
+    std::string error;
+    REQUIRE(UploadScene(*r, scene, &error));
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 64;
+    desc.MipLevels = 7;
+    desc.ArraySize = 2;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> data[7];
+    D3D11_SUBRESOURCE_DATA initial[14]{};
+    for (unsigned mip = 0; mip < 7; ++mip) {
+        const auto size = 64u >> mip;
+        data[mip].resize(size * size);
+        for (unsigned y = 0; y < size; ++y) {
+            for (unsigned x = 0; x < size; ++x) {
+                // Restore the exact 1x1 checkerboard across mips so H1 (constant-preserving
+                // vertex alpha interpolation at threshold 0.5) and raster UV gradients are strictly tested.
+                const bool keep = ((x ^ y) & 1u) != 0u || size <= 2u;
+                const std::uint32_t a = keep ? 255u : 0u;
+                data[mip][y * size + x] = (a << 24) | (mip * 40u) | ((6u - mip) * 40u << 8);
+            }
+        }
+        initial[mip] = initial[7 + mip] = {data[mip].data(), size * 4, 0};
+    }
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, initial, &tex)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+    r->SetDiffuseAtlas(srv.Get());
+
+    // Dual+ raster-gradient proof:
+    // Part A: stepped-mip uniform alpha (mips 1..2 solid, mips 0 and 3..6 transparent) proves
+    // 0-mismatch mip-band parity + mip-0 negative control, while Parts B & C prove sub-mip
+    // horizontal and vertical UV gradient accuracy.
+    std::vector<std::uint32_t> stepData[7];
+    D3D11_SUBRESOURCE_DATA stepInit[14]{};
+    for (unsigned mip = 0; mip < 7; ++mip) {
+        const auto size = 64u >> mip;
+        stepData[mip].resize(size * size);
+        const std::uint32_t a = (mip == 1u || mip == 2u) ? 255u : 0u;
+        const std::uint32_t px = (a << 24) | (mip * 40u) | ((6u - mip) * 40u << 8);
+        std::fill(stepData[mip].begin(), stepData[mip].end(), px);
+        stepInit[mip] = stepInit[7 + mip] = {stepData[mip].data(), size * 4, 0};
+    }
+    ComPtr<ID3D11Texture2D> stepTex;
+    ComPtr<ID3D11ShaderResourceView> stepSrv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, stepInit, &stepTex)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(stepTex.Get(), nullptr, &stepSrv)));
+    r->SetDiffuseAtlas(stepSrv.Get());
+
+    // Shift camera slightly off the z = 0 cluster-seam symmetry axis so row y = 94 doesn't land
+    // squarely on exact v = 0.5000000 checkerboard bilinear ties while keeping full mip/gradient sensitivity.
+    const auto camera = MakeCamera({0, -1000, 1.37f}, {0, 1, 0});
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    std::vector<float> hwStepZ, swStepZ;
+    std::vector<std::uint32_t> hwStep, swStep;
+    REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() == 392u);
+    REQUIRE(r->ReadbackColorRgba8(hwStep));
+    REQUIRE(r->ReadbackDepth(hwStepZ));
+
+    settings.softwareRaster = true;
+    settings.softwareRasterMasked = true;
+    settings.forceSm5Raster = true;
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 392u);
+    REQUIRE(r->ReadbackColorRgba8(swStep));
+    REQUIRE(r->ReadbackDepth(swStepZ));
+    {
+        const std::string stepMismatch = DescribePixelMismatches(321u, hwStep, swStep, hwStepZ, swStepZ, 2);
+        INFO(stepMismatch);
+        CHECK(ImageMismatch(hwStep, swStep, 2) == 0.0);
+        CHECK(MaxDepthUlp(hwStepZ, swStepZ) <= 2u);
+        std::size_t coveredPixels = 0u;
+        for (float z : hwStepZ) if (z > 0.f) ++coveredPixels;
+        CHECK(coveredPixels > 300u);
+    }
+
+    // Part A wrong-LOD negative control: force mip-0-only (alpha=0) and verify 0 surviving pixels.
+    D3D11_TEXTURE2D_DESC badStepDesc = desc;
+    badStepDesc.MipLevels = 1;
+    D3D11_SUBRESOURCE_DATA badStepInit[2] = { stepInit[0], stepInit[7] };
+    ComPtr<ID3D11Texture2D> badStepTex;
+    ComPtr<ID3D11ShaderResourceView> badStepSrv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&badStepDesc, badStepInit, &badStepTex)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(badStepTex.Get(), nullptr, &badStepSrv)));
+    r->SetDiffuseAtlas(badStepSrv.Get());
+    std::vector<float> badStepZ;
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 392u);
+    REQUIRE(r->ReadbackDepth(badStepZ));
+    {
+        std::size_t badStepSurviving = 0u, badStepDepthDiffs = 0u;
+        for (std::size_t i = 0; i < hwStepZ.size(); ++i) {
+            if (badStepZ[i] > 0.f) ++badStepSurviving;
+            if ((hwStepZ[i] > 0.f) != (badStepZ[i] > 0.f)) ++badStepDepthDiffs;
+        }
+        CHECK(badStepSurviving == 0u);
+        CHECK(badStepDepthDiffs > 300u);
+    }
+
+    // Part B: adversarial 1x1 {0, 255} checkerboard across mips 0..6 at alphaThreshold = 0.5f.
+    // All mutually-hit pixels must agree tightly in RGB and depth; at most a handful of exact
+    // 0.500000 bilinear contour ties may flip hit/miss between WARP HW and SW interpolation.
+    r->SetDiffuseAtlas(srv.Get());
+    auto checkChecker = [&](const std::vector<std::uint32_t>& refRgb, const std::vector<float>& refZ,
+                            const std::vector<std::uint32_t>& gotRgb, const std::vector<float>& gotZ,
+                            std::size_t& mutualRgbDiff, std::size_t& mutualZDiff, std::size_t& boundaryFlips) {
+        mutualRgbDiff = mutualZDiff = boundaryFlips = 0u;
+        for (std::size_t i = 0; i < refZ.size(); ++i) {
+            const bool aHit = refZ[i] > 0.f;
+            const bool bHit = gotZ[i] > 0.f;
+            if (aHit != bHit) {
+                ++boundaryFlips;
+                continue;
+            }
+            if (!aHit) continue;
+            for (int ch = 0; ch < 4; ++ch) {
+                const int ca = int((refRgb[i] >> (ch * 8)) & 0xFFu);
+                const int cb = int((gotRgb[i] >> (ch * 8)) & 0xFFu);
+                if (std::abs(ca - cb) > 2) { ++mutualRgbDiff; break; }
+            }
+            const std::uint32_t ua = FloatOrderedUInt(refZ[i]);
+            const std::uint32_t ub = FloatOrderedUInt(gotZ[i]);
+            if ((ua > ub ? ua - ub : ub - ua) > 2u) ++mutualZDiff;
+        }
+    };
+
+    settings.softwareRaster = false;
+    settings.softwareRasterMasked = false;
+    std::vector<float> hwZ, swZ;
+    std::vector<std::uint32_t> hw, sw;
+    REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() == 392u);
+    REQUIRE(r->ReadbackColorRgba8(hw));
+    REQUIRE(r->ReadbackDepth(hwZ));
+
+    settings.softwareRaster = true;
+    settings.softwareRasterMasked = true;
+    settings.forceSm5Raster = true;
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 392u);
+    REQUIRE(r->ReadbackColorRgba8(sw));
+    REQUIRE(r->ReadbackDepth(swZ));
+    {
+        const std::string mismatches = DescribePixelMismatches(321u, hw, sw, hwZ, swZ, 2);
+        std::size_t mutualRgbDiff = 0u, mutualZDiff = 0u, boundaryFlips = 0u;
+        checkChecker(hw, hwZ, sw, swZ, mutualRgbDiff, mutualZDiff, boundaryFlips);
+        INFO(mismatches);
+        CAPTURE(mutualRgbDiff, mutualZDiff, boundaryFlips);
+        CHECK(mutualRgbDiff == 0u);
+        CHECK(mutualZDiff == 0u);
+        CHECK(boundaryFlips <= 4u);
+    }
+
+    // Wrong-LOD negative control: force mip-0-only checkerboard (no mip chain) and verify
+    // Test 3 decisively catches raster mip/gradient errors.
+    D3D11_TEXTURE2D_DESC badDesc = desc;
+    badDesc.MipLevels = 1;
+    D3D11_SUBRESOURCE_DATA badInit[2] = { initial[0], initial[7] };
+    ComPtr<ID3D11Texture2D> badTex;
+    ComPtr<ID3D11ShaderResourceView> badSrv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&badDesc, badInit, &badTex)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(badTex.Get(), nullptr, &badSrv)));
+    r->SetDiffuseAtlas(badSrv.Get());
+    std::vector<std::uint32_t> badRgb;
+    std::vector<float> badZ;
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 392u);
+    REQUIRE(r->ReadbackColorRgba8(badRgb));
+    REQUIRE(r->ReadbackDepth(badZ));
+    std::size_t badDepthDiffs = 0u;
+    for (std::size_t i = 0; i < hwZ.size(); ++i)
+        if ((hwZ[i] > 0.f) != (badZ[i] > 0.f)) ++badDepthDiffs;
+    CHECK(ImageMismatch(hw, badRgb, 2) > 0.001);
+    CHECK(badDepthDiffs > 50u);
+    r->SetDiffuseAtlas(srv.Get());
+
+    settings.enableHiZ = true;
+    for (bool masked : {false, true, false, true}) {
+        settings.softwareRaster = masked;
+        settings.softwareRasterMasked = masked;
+        const auto st = RenderAndRead(*r, camera, settings, 2);
+        CHECK(st.OverflowFlags() == 0u);
+        CHECK(st.raw[kStatSoftwareTriangles] == (masked ? 392u : 0u));
+        REQUIRE(r->ReadbackColorRgba8(sw));
+        REQUIRE(r->ReadbackDepth(swZ));
+        std::size_t mutualRgbDiff = 0u, mutualZDiff = 0u, boundaryFlips = 0u;
+        checkChecker(hw, hwZ, sw, swZ, mutualRgbDiff, mutualZDiff, boundaryFlips);
+        CAPTURE(masked, mutualRgbDiff, mutualZDiff, boundaryFlips);
+        CHECK(mutualRgbDiff == 0u);
+        CHECK(mutualZDiff == 0u);
+        CHECK(boundaryFlips <= 4u);
+    }
+
+    // Part C: vertical-gradient-dominant pitched quad (|dy| ~ 2.46 * |dx|, LOD ~ 1.78)
+    // so breaking dU_dy fails decisively even when horizontal gradients are exact.
+    {
+        Scene pitchScene;
+        auto& pAsset = pitchScene.assets.emplace_back();
+        auto& pm = pAsset.materials.emplace_back();
+        pm.flags = kMaterialFlagDoubleSided | kMaterialFlagAlphaTest;
+        pm.alphaThreshold = 0.5f;
+        pm.baseColor[0] = pm.baseColor[1] = pm.baseColor[2] = pm.baseColor[3] = 1.f;
+        for (float z : {-35.f, 35.f})
+            for (float x : {-35.f, 35.f})
+                MakeRasterGrid(pAsset, 35.f, false, x, z);
+        constexpr float pitch = 0.62f;
+        const float cp = std::cos(pitch), sp = std::sin(pitch);
+        for (auto& v : pAsset.vertices) {
+            const float oldZ = v.pos[2];
+            v.uvHalf = PackHalf2((v.pos[0] + 70.f) / 280.f, (oldZ + 70.f) / 140.f);
+            v.pos[1] = -oldZ * sp;
+            v.pos[2] = oldZ * cp;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -cp, -sp);
+        }
+        for (int a = 0; a < 3; ++a) {
+            pAsset.aabbMin[a] = FLT_MAX;
+            pAsset.aabbMax[a] = -FLT_MAX;
+        }
+        for (std::size_t ci = 0; ci < pAsset.clusters.size(); ++ci) {
+            auto& c = pAsset.clusters[ci];
+            const std::uint32_t vc = UnpackClusterVertexCount(c.packedCounts);
+            float mn[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, mx[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            for (std::uint32_t k = 0; k < vc; ++k) {
+                const auto& v = pAsset.vertices[c.vertexOffset + k];
+                for (int a = 0; a < 3; ++a) {
+                    mn[a] = std::min(mn[a], v.pos[a]);
+                    mx[a] = std::max(mx[a], v.pos[a]);
+                }
+            }
+            float cx[3]{}, r2 = 0.f;
+            for (int a = 0; a < 3; ++a) {
+                c.aabbMin[a] = mn[a];
+                c.aabbMax[a] = mx[a];
+                cx[a] = 0.5f * (mn[a] + mx[a]);
+                c.center[a] = c.coneApex[a] = cx[a];
+                pAsset.aabbMin[a] = std::min(pAsset.aabbMin[a], mn[a]);
+                pAsset.aabbMax[a] = std::max(pAsset.aabbMax[a], mx[a]);
+            }
+            for (std::uint32_t k = 0; k < vc; ++k) {
+                const auto& v = pAsset.vertices[c.vertexOffset + k];
+                const float dx = v.pos[0] - cx[0], dy = v.pos[1] - cx[1], dz = v.pos[2] - cx[2];
+                r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+            }
+            c.radius = std::sqrt(r2);
+            if (ci < pAsset.groups.size()) {
+                for (int a = 0; a < 3; ++a) pAsset.groups[ci].center[a] = cx[a];
+                pAsset.groups[ci].radius = c.radius;
+            }
+        }
+        float sr2 = 0.f;
+        for (int a = 0; a < 3; ++a)
+            pAsset.boundingSphere[a] = 0.5f * (pAsset.aabbMin[a] + pAsset.aabbMax[a]);
+        for (const auto& v : pAsset.vertices) {
+            const float dx = v.pos[0] - pAsset.boundingSphere[0];
+            const float dy = v.pos[1] - pAsset.boundingSphere[1];
+            const float dz = v.pos[2] - pAsset.boundingSphere[2];
+            sr2 = std::max(sr2, dx * dx + dy * dy + dz * dz);
+        }
+        pAsset.boundingSphere[3] = std::sqrt(sr2);
+        pitchScene.instances.push_back(PlaceInstance(0, 0.f, 0.f, 0.f, 0.f, 1.f));
+        pitchScene.assetDiffuseSlices = {{1}};
+        REQUIRE(UploadScene(*r, pitchScene, &error));
+        r->SetDiffuseAtlas(srv.Get());
+
+        const auto pitchCam = MakeCamera({1.37f, -1000.f, 0.f}, {0, 1, 0});
+        RenderSettings ps;
+        ps.enableHiZ = false;
+        std::vector<std::uint32_t> hwPitch, swPitch, badPitchRgb;
+        std::vector<float> hwPitchZ, swPitchZ, badPitchZ;
+        REQUIRE(RenderAndRead(*r, pitchCam, ps).VisibleTriangles() == 392u);
+        REQUIRE(r->ReadbackColorRgba8(hwPitch));
+        REQUIRE(r->ReadbackDepth(hwPitchZ));
+        std::size_t coveredPitch = 0u;
+        for (float z : hwPitchZ) if (z > 0.f) ++coveredPitch;
+        CHECK(coveredPitch > 150u);
+
+        ps.softwareRaster = true;
+        ps.softwareRasterMasked = true;
+        ps.forceSm5Raster = true;
+        REQUIRE(RenderAndRead(*r, pitchCam, ps).raw[kStatSoftwareTriangles] == 392u);
+        REQUIRE(r->ReadbackColorRgba8(swPitch));
+        REQUIRE(r->ReadbackDepth(swPitchZ));
+        {
+            const std::string mismatches = DescribePixelMismatches(321u, hwPitch, swPitch, hwPitchZ, swPitchZ, 2);
+            std::size_t mutualRgbDiff = 0u, mutualZDiff = 0u, boundaryFlips = 0u;
+            checkChecker(hwPitch, hwPitchZ, swPitch, swPitchZ, mutualRgbDiff, mutualZDiff, boundaryFlips);
+            INFO(mismatches);
+            CAPTURE(mutualRgbDiff, mutualZDiff, boundaryFlips);
+            CHECK(mutualRgbDiff == 0u);
+            CHECK(mutualZDiff == 0u);
+            CHECK(boundaryFlips <= 4u);
+        }
+
+        r->SetDiffuseAtlas(badSrv.Get());
+        REQUIRE(RenderAndRead(*r, pitchCam, ps).raw[kStatSoftwareTriangles] == 392u);
+        REQUIRE(r->ReadbackColorRgba8(badPitchRgb));
+        REQUIRE(r->ReadbackDepth(badPitchZ));
+        std::size_t badPitchDepthDiffs = 0u;
+        for (std::size_t i = 0; i < hwPitchZ.size(); ++i)
+            if ((hwPitchZ[i] > 0.f) != (badPitchZ[i] > 0.f)) ++badPitchDepthDiffs;
+        CHECK(ImageMismatch(hwPitch, badPitchRgb, 2) > 0.001);
+        CHECK(badPitchDepthDiffs > 50u);
+        r->SetDiffuseAtlas(srv.Get());
+    }
+}
+
+TEST_CASE("Masked SW raster covers single-sided, overflow slice, varying alpha, near leaf detail, ties, and mode switches", "[stage1][gpu][sw-raster][sw-masked]")
+{
+    auto makeCutoutTex = [](ID3D11Device* dev, UINT rVal, UINT gVal, UINT bVal, bool transparentSlice0) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = 64;
+        desc.MipLevels = 1;
+        desc.ArraySize = 2;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<std::uint32_t> s0(64 * 64, transparentSlice0 ? 0x000000FFu : 0xFFFFFFFFu);
+        std::vector<std::uint32_t> s1(64 * 64, 0u);
+        for (UINT y = 0; y < 64; ++y) {
+            for (UINT x = 0; x < 64; ++x) {
+                const bool solid = (x >= 12u && x < 52u && y >= 12u && y < 52u) && !((x >= 28u && x < 36u && y >= 28u && y < 36u));
+                const std::uint32_t a = solid ? 255u : 0u;
+                s1[y * 64 + x] = rVal | (gVal << 8) | (bVal << 16) | (a << 24);
+            }
+        }
+        D3D11_SUBRESOURCE_DATA init[2] = { {s0.data(), 64 * 4, 0}, {s1.data(), 64 * 4, 0} };
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, init, &tex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+        return srv;
+    };
+
+    // Sub-checks A, B, D: single-sided s1/s3, overflow slice 2048, varying vertex alpha,
+    // coplanar masked-on-masked determinism, and {HW, SW-unmasked, SW-masked} buffer lifecycle.
+    {
+        constexpr UINT w = 481, h = 271;
+        auto r = MakeRasterRenderer(w, h);
+        r->SetMaterialDetail(true, false, 2u);
+        auto baseSrv = makeCutoutTex(r->Device(), 40u, 220u, 60u, false);
+        auto overflowSrv = makeCutoutTex(r->Device(), 220u, 110u, 30u, false);
+        // Put the crisp green cutout pattern in overflow slot 0 (logical slice 2048) too so
+        // accidentally reading DiffuseAtlas slice 0 (opaque white) immediately fails parity.
+        {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = desc.Height = 64;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<std::uint32_t> s0(64 * 64, 0u);
+            for (UINT y = 0; y < 64; ++y)
+                for (UINT x = 0; x < 64; ++x)
+                    if (x >= 10u && x < 54u && y >= 10u && y < 54u && ((x / 8u) + (y / 8u)) % 2u == 0u)
+                        s0[y * 64 + x] = 240u | (180u << 8) | (30u << 16) | (255u << 24);
+            D3D11_SUBRESOURCE_DATA init{ s0.data(), 64 * 4, 0 };
+            ComPtr<ID3D11Texture2D> ovTex;
+            REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, &init, &ovTex)));
+            REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(ovTex.Get(), nullptr, overflowSrv.ReleaseAndGetAddressOf())));
+        }
+        r->SetDiffuseAtlas(baseSrv.Get(), overflowSrv.Get());
+
+        Scene scene;
+        // Asset 0: opaque red micro-grid (routes to SW in both unmasked and masked modes).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = 0u;
+            m.baseColor[0] = 0.90f; m.baseColor[1] = 0.12f; m.baseColor[2] = 0.10f; m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 1: single-sided alpha-test (front-facing, uses s1/s3).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f, false);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 2: single-sided alpha-test (back-facing, must be culled).
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f, true);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 3: double-sided alpha-test using OverflowAtlas slice 2048.
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f, false);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        // Asset 4: non-tree cutout with varying vertex alpha 0.1..1.0 across X.
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagVertexColor;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f, false);
+            for (auto& v : asset.vertices) {
+                const float t = std::clamp((v.pos[0] + 14.f) / 28.f, 0.f, 1.f);
+                const std::uint32_t a = static_cast<std::uint32_t>(std::round((0.1f + 0.9f * t) * 255.f));
+                v.colorRgba8 = 0x00FFFFFFu | (a << 24);
+                v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            }
+        }
+        // Asset 5: second coplanar masked cluster (distinct magenta color) for masked-on-masked Precedes() winner check.
+        {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = 1.0f; m.baseColor[1] = 0.05f; m.baseColor[2] = 1.0f; m.baseColor[3] = 1.f;
+            MakeRasterGrid(asset, 14.f, false);
+            for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        }
+        scene.assetDiffuseSlices = { {0}, {1}, {1}, {2048}, {1}, {1} };
+        scene.instances.push_back(PlaceInstance(0, -64.f, 0.f, 0.f, 0.f, 1.f));
+        scene.instances.push_back(PlaceInstance(1, -28.f, 0.f, 0.f, 0.f, 1.f));
+        scene.instances.push_back(PlaceInstance(2, -28.f, -15.f, 0.f, 0.f, 1.f)); // back-facing, must cull in SW raster
+        scene.instances.push_back(PlaceInstance(3, 8.f, 0.f, 0.f, 0.f, 1.f));     // overflow slice 2048
+        scene.instances.push_back(PlaceInstance(4, 44.f, 0.f, 0.f, 0.f, 1.f));    // varying vertex alpha
+        // Two coplanar masked clusters stacked at x=80 (verify lower instance [green] wins deterministically).
+        scene.instances.push_back(PlaceInstance(1, 80.f, 0.f, 0.f, 0.f, 1.f));
+        scene.instances.push_back(PlaceInstance(5, 80.f, 0.f, 0.f, 0.f, 1.f));
+        std::string error;
+        REQUIRE(UploadScene(*r, scene, &error));
+
+        const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+        RenderSettings s;
+        s.enableHiZ = false;
+        s.enableBackfaceCone = false; // ensure back-facing Asset 2 enters SwRasterCS's own backface check
+        std::vector<std::uint32_t> hwRgb, swRgb, swTieA, swTieB;
+        std::vector<float> hwZ, swZ, swTieZA, swTieZB;
+        REQUIRE(RenderAndRead(*r, camera, s).DrawnClusters() >= 7u);
+        REQUIRE(r->ReadbackColorRgba8(hwRgb));
+        REQUIRE(r->ReadbackDepth(hwZ));
+
+        s.softwareRaster = true;
+        s.softwareRasterMasked = true;
+        s.forceSm5Raster = true;
+        const auto stA = RenderAndRead(*r, camera, s);
+        REQUIRE(r->UsingMaskedSoftwareRaster());
+        REQUIRE(stA.raw[kStatSoftwareClusters] == 7u);
+        REQUIRE(r->ReadbackColorRgba8(swTieA));
+        REQUIRE(r->ReadbackDepth(swTieZA));
+        const auto stB = RenderAndRead(*r, camera, s);
+        REQUIRE(r->ReadbackColorRgba8(swTieB));
+        REQUIRE(r->ReadbackDepth(swTieZB));
+        // Deterministic masked-on-masked tie order across repeated SW masked frames.
+        CHECK(swTieA == swTieB);
+        CHECK(swTieZA == swTieZB);
+
+        // Verify lower instance (green Asset 1) beats higher instance (magenta Asset 5) on Precedes() ties.
+        std::size_t tieGreenHits = 0u, tieOtherHits = 0u;
+        for (UINT y = 0; y < h; ++y) {
+            for (UINT x = 254u; x < w; ++x) {
+                const std::size_t idx = std::size_t(y) * w + x;
+                if (swTieZA[idx] <= 0.f) continue;
+                const int g = int((swTieA[idx] >> 8) & 0xFFu);
+                const int b = int((swTieA[idx] >> 16) & 0xFFu);
+                if (g > b + 20) ++tieGreenHits;
+                else ++tieOtherHits;
+            }
+        }
+        CHECK(tieGreenHits > 10u);
+        CHECK(tieOtherHits == 0u);
+
+        // Compare non-tie regions (x < 64 in image? check exact pixel coords where x=80 projects past center).
+        // Image center x=240; at d=1000, x=+64 projects to ~(240 + 64 * 0.234) = 255. Compare full image
+        // excluding the stacked coplanar tie box [x>=254] to verify exact 0-ULP parity on A & B.
+        std::size_t nonTieRgbGt1 = 0u, nonTieZDiff = 0u, overflowHits = 0u;
+        std::string nonTieInfo;
+        for (UINT y = 0; y < h; ++y) {
+            for (UINT x = 0; x < 254u; ++x) {
+                const std::size_t idx = std::size_t(y) * w + x;
+                if (hwZ[idx] != swTieZA[idx]) ++nonTieZDiff;
+                bool gt1 = false;
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int da = int((hwRgb[idx] >> (ch * 8)) & 0xFFu);
+                    const int db = int((swTieA[idx] >> (ch * 8)) & 0xFFu);
+                    if (std::abs(da - db) > 1) gt1 = true;
+                }
+                if (gt1) {
+                    if (nonTieRgbGt1 < 8u) {
+                        char buf[96];
+                        std::snprintf(buf, sizeof(buf), " (%u,%u) hw=%08X sw=%08X", x, y, hwRgb[idx], swTieA[idx]);
+                        nonTieInfo += buf;
+                    }
+                    ++nonTieRgbGt1;
+                }
+                if (swTieZA[idx] > 0.f && x >= 238u && x < 248u) ++overflowHits;
+            }
+        }
+        INFO(nonTieInfo);
+        CHECK(nonTieZDiff == 0u);
+        CHECK(nonTieRgbGt1 == 0u);
+        CHECK(overflowHits > 10u);
+
+        // Buffer lifecycle switches on one renderer with Hi-Z enabled: {HW, SW-unmasked, SW-masked, SW-unmasked, SW-masked, HW}.
+        s.enableHiZ = true;
+        struct ModeStep { bool sw; bool masked; };
+        for (ModeStep step : { ModeStep{false, false}, ModeStep{true, false}, ModeStep{true, true},
+                               ModeStep{true, false}, ModeStep{true, true}, ModeStep{false, false} }) {
+            s.softwareRaster = step.sw;
+            s.softwareRasterMasked = step.masked;
+            const auto st = RenderAndRead(*r, camera, s, 2);
+            CHECK(st.OverflowFlags() == 0u);
+            CHECK(r->UsingMaskedSoftwareRaster() == (step.sw && step.masked));
+            if (step.sw && !step.masked) CHECK(st.raw[kStatSoftwareClusters] == 1u);
+            if (step.sw && step.masked) CHECK(st.raw[kStatSoftwareClusters] == 7u);
+            if (!step.sw) CHECK(st.raw[kStatSoftwareClusters] == 0u);
+            REQUIRE(r->ReadbackColorRgba8(swRgb));
+            REQUIRE(r->ReadbackDepth(swZ));
+            if (step.sw && step.masked) {
+                CHECK(swRgb == swTieA);
+                CHECK(swZ == swTieZA);
+            } else {
+                CHECK(ImageMismatch(hwRgb, swRgb, 1) == 0.0);
+                CheckRasterDepth(hwZ, swZ);
+            }
+        }
+    }
+
+    // Sub-check C: mipped normal atlas sampler parity (H-A), near LeafAnisotropic + finerNeedles (H-B),
+    // forward NANITE_GBUFFER [1] (M-C), native NANITE_MATERIAL [2], and tilted single-sided s3 vs s1.
+    {
+        ComPtr<ID3D11Device> dev = RasterTestDevice();
+        ComPtr<ID3D11DeviceContext> ctx;
+        dev->GetImmediateContext(&ctx);
+        ctx->ClearState();
+        constexpr UINT w = 480, h = 270;
+        RendererConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        D3D11NaniteRenderer renderer;
+        std::string error;
+        REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        renderer.SetMaterialDetail(true, false, 2u);
+
+        // 7-mip diffuse atlas (slice 0: white, slice 1: mips 0..1 solid, slice 2: mips 0..2 solid).
+        D3D11_TEXTURE2D_DESC diffDesc{};
+        diffDesc.Width = diffDesc.Height = 64;
+        diffDesc.MipLevels = 7;
+        diffDesc.ArraySize = 3;
+        diffDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        diffDesc.SampleDesc.Count = 1;
+        diffDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<std::uint32_t> diffData[3][7];
+        D3D11_SUBRESOURCE_DATA diffInit[21]{};
+        for (unsigned mip = 0; mip < 7; ++mip) {
+            const auto size = 64u >> mip;
+            const std::uint32_t rgb = (mip * 40u) | ((6u - mip) * 40u << 8) | (90u << 16);
+            diffData[0][mip].assign(size * size, 0xFFFFFFFFu);
+            diffData[1][mip].assign(size * size, rgb | ((mip <= 1u ? 255u : 0u) << 24));
+            diffData[2][mip].assign(size * size, rgb | ((mip <= 2u ? 255u : 0u) << 24));
+            for (unsigned sl = 0; sl < 3; ++sl)
+                diffInit[sl * 7 + mip] = {diffData[sl][mip].data(), size * 4, 0};
+        }
+        ComPtr<ID3D11Texture2D> diffTex;
+        ComPtr<ID3D11ShaderResourceView> diffSrv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&diffDesc, diffInit, &diffTex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(diffTex.Get(), nullptr, &diffSrv)));
+
+        // 7-mip normal atlas (slice 0: neutral, slice 1: distinct tangent-space XY per mip).
+        D3D11_TEXTURE2D_DESC normDesc = diffDesc;
+        normDesc.ArraySize = 2;
+        std::vector<std::uint32_t> normData[2][7];
+        D3D11_SUBRESOURCE_DATA normInit[14]{};
+        constexpr std::uint32_t normXY[7][2] = {
+            {220u, 128u}, {128u, 220u}, {36u, 128u}, {128u, 36u}, {210u, 210u}, {46u, 210u}, {210u, 46u}
+        };
+        for (unsigned mip = 0; mip < 7; ++mip) {
+            const auto size = 64u >> mip;
+            normData[0][mip].assign(size * size, 128u | (128u << 8) | (255u << 16) | (255u << 24));
+            normData[1][mip].assign(size * size, normXY[mip][0] | (normXY[mip][1] << 8) | (255u << 16) | (255u << 24));
+            for (unsigned sl = 0; sl < 2; ++sl)
+                normInit[sl * 7 + mip] = {normData[sl][mip].data(), size * 4, 0};
+        }
+        ComPtr<ID3D11Texture2D> normTex;
+        ComPtr<ID3D11ShaderResourceView> normSrv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&normDesc, normInit, &normTex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(normTex.Get(), nullptr, &normSrv)));
+
+        renderer.SetDiffuseAtlas(diffSrv.Get());
+        renderer.SetNormalAtlas(normSrv.Get());
+
+        Scene scene;
+        auto makeTiledAsset = [&](std::uint32_t flags, bool checkCanopy) {
+            auto& asset = scene.assets.emplace_back();
+            auto& m = asset.materials.emplace_back();
+            m.flags = flags;
+            m.alphaThreshold = 0.5f;
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = m.baseColor[3] = 1.f;
+            for (float z : {-240.f, 240.f})
+                for (float x : {-240.f, 240.f})
+                    MakeRasterGrid(asset, 240.f, false, x, z);
+            for (auto& c : asset.clusters) {
+                c.aabbMin[1] = -10.f;
+                c.aabbMax[1] = 10.f;
+            }
+            asset.aabbMin[0] = -480.f; asset.aabbMin[1] = -10.f; asset.aabbMin[2] = -480.f;
+            asset.aabbMax[0] =  480.f; asset.aabbMax[1] =  10.f; asset.aabbMax[2] =  480.f;
+            asset.boundingSphere[0] = asset.boundingSphere[1] = asset.boundingSphere[2] = 0.f;
+            asset.boundingSphere[3] = 700.f;
+            for (auto& v : asset.vertices) {
+                v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.25f);
+                v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            }
+            if (checkCanopy) {
+                const auto canopy = TreeCanopy::Measure(asset);
+                REQUIRE(canopy.density > 0.f);
+                for (auto& v : asset.vertices)
+                    v.aux = canopy.Encode(v.pos[0], v.pos[1], v.pos[2], v.aux);
+            }
+        };
+        constexpr auto kLeafFlags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+        makeTiledAsset(kLeafFlags, true);             // Asset 0: grazing near tree leaf (slice 1)
+        makeTiledAsset(kMaterialFlagAlphaTest, false); // Asset 1: grazing single-sided cutout (slice 2, s3)
+        makeTiledAsset(kLeafFlags, true);             // Asset 2: face-on near tree leaf (slice 2)
+        scene.assetDiffuseSlices = { {1}, {2}, {2} };
+        scene.assetNormalSlices = { {1}, {1}, {1} };
+
+        auto inst0 = PlaceInstance(0, -3200.f, 0.f, 0.f, -0.70f, 1.f);
+        inst0.treePlacement = true;
+        auto inst1 = PlaceInstance(1, 3200.f, 0.f, 0.f, 0.70f, 1.f);
+        auto inst2 = PlaceInstance(2, 0.f, 0.f, 0.f, 0.f, 1.f);
+        inst2.treePlacement = true;
+        scene.instances.push_back(inst0);
+        scene.instances.push_back(inst1);
+        scene.instances.push_back(inst2);
+        REQUIRE(UploadScene(renderer, scene, &error));
+
+        std::array<SimTarget, 8> surfaces;
+        for (std::size_t i = 0; i < surfaces.size(); ++i)
+            surfaces[i] = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const auto depth = MakeDepthTarget(dev.Get(), w, h);
+
+        ExternalRenderParams p;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0, 0, float(w), float(h), 0, 1};
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(XM_PI / 3.f, float(w) / h, 10.f, 50000.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0.f, -6600.f, 0.f};
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.zNear = 10.f;
+        p.zFar = 50000.f;
+        p.sunDir = {0.f, 0.8f, 0.6f};
+        p.sunColor = {1.f, 0.95f, 0.85f};
+        p.skyAmbient = {0.3f, 0.35f, 0.45f};
+        p.groundAmbient = {0.15f, 0.12f, 0.10f};
+        p.mainRTV = surfaces[0].rtv.Get();
+        p.normalRTV = surfaces[1].rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.nativeLighting = nullptr;
+        p.nativeDetail = true;
+        p.finerNeedles = true;
+        p.smoothCellHandoff = true;
+        p.enableGrass = false;
+        p.enableHiZ = false;
+
+        auto renderPass = [&](bool sw, std::size_t mrtCount, std::vector<float>& outZ,
+                              std::array<std::vector<std::uint32_t>, 8>& outMrt) {
+            const float clear[]{.125f, .25f, .5f, .5f};
+            for (std::size_t i = 0; i < mrtCount; ++i) ctx->ClearRenderTargetView(surfaces[i].rtv.Get(), clear);
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+            p.softwareRaster = sw;
+            p.softwareRasterMasked = sw;
+            p.forceSm5Raster = true;
+            ++p.mainFrameNumber;
+            renderer.InvalidateHiZHistory();
+            REQUIRE(renderer.RenderIntoExternalTargets(p));
+            const auto st = renderer.ReadbackLastFrameStats();
+            REQUIRE(st.valid);
+            REQUIRE(st.OverflowFlags() == 0u);
+            REQUIRE(renderer.ReadbackDepth(outZ));
+            for (std::size_t i = 0; i < mrtCount; ++i)
+                outMrt[i] = ReadTexels32(dev.Get(), ctx.Get(), surfaces[i].tex.Get());
+            return st;
+        };
+
+        auto measureFp16 = [&](const std::vector<float>& refZ, const std::vector<std::uint32_t>& refTex,
+                               const std::vector<std::uint32_t>& gotTex) {
+            float maxDiff = 0.f;
+            double sumDiff = 0.0;
+            std::size_t count = 0u;
+            for (std::size_t px = 0; px < refZ.size(); ++px) {
+                if (refZ[px] <= 0.f) continue;
+                for (int ch = 0; ch < 4; ++ch) {
+                    const float d = std::abs(HalfAt(refTex, px, ch) - HalfAt(gotTex, px, ch));
+                    maxDiff = std::max(maxDiff, d);
+                    sumDiff += d;
+                    ++count;
+                }
+            }
+            return std::pair{maxDiff, count ? static_cast<float>(sumDiff / count) : 0.f};
+        };
+
+        // Pass 1: Forward NANITE_GBUFFER (m_psVisResolveMasked[1], covers M-C + H-A + H-B + s3).
+        std::vector<float> hwZ, swZ, fnOffZ, detOffZ;
+        std::array<std::vector<std::uint32_t>, 8> hwMrt, swMrt, fnOffMrt, detOffMrt;
+        REQUIRE(renderPass(false, 2u, hwZ, hwMrt).raw[kStatSoftwareClusters] == 0u);
+        REQUIRE(renderPass(true, 2u, swZ, swMrt).raw[kStatSoftwareClusters] == 12u);
+        std::size_t leftHits = 0u, centerHits = 0u, rightHits = 0u, hitMissDiffs = 0u;
+        for (UINT y = 0; y < h; ++y) {
+            for (UINT x = 0; x < w; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                if ((hwZ[px] > 0.f) != (swZ[px] > 0.f)) ++hitMissDiffs;
+                if (hwZ[px] <= 0.f) continue;
+                if (x < w / 3u) ++leftHits;
+                else if (x < 2u * w / 3u) ++centerHits;
+                else ++rightHits;
+            }
+        }
+        CAPTURE(leftHits, centerHits, rightHits, hitMissDiffs);
+        CHECK(leftHits > 50u);
+        CHECK(centerHits > 50u);
+        CHECK(rightHits > 50u);
+        CHECK(hitMissDiffs == 0u);
+        {
+            std::size_t worstIdx = 0u;
+            std::uint32_t centerMaxUlp = 0u, tiltedMaxUlp = 0u;
+            for (UINT y = 0; y < h; ++y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    if (hwZ[px] <= 0.f && swZ[px] <= 0.f) continue;
+                    const std::uint32_t ua = FloatOrderedUInt(hwZ[px]);
+                    const std::uint32_t ub = FloatOrderedUInt(swZ[px]);
+                    const std::uint32_t ulp = ua > ub ? ua - ub : ub - ua;
+                    if (x >= w / 3u && x < 2u * w / 3u) {
+                        centerMaxUlp = std::max(centerMaxUlp, ulp);
+                    } else if (ulp > tiltedMaxUlp) {
+                        tiltedMaxUlp = ulp;
+                        worstIdx = px;
+                    }
+                }
+            }
+            CAPTURE(centerMaxUlp, tiltedMaxUlp, worstIdx % w, worstIdx / w, hwZ[worstIdx], swZ[worstIdx]);
+            CHECK(centerMaxUlp <= 1u);
+            CHECK(tiltedMaxUlp <= 4u);
+        }
+        for (std::size_t i = 0; i < 2u; ++i) {
+            const auto [maxDiff, meanDiff] = measureFp16(hwZ, hwMrt[i], swMrt[i]);
+            CAPTURE(i, maxDiff, meanDiff);
+            CHECK(maxDiff < 0.025f);
+            CHECK(meanDiff < 0.003f);
+        }
+
+        // Negative control 1: finerNeedles = false drops Asset 0 (left) to 0 hits and shifts Asset 2 (center) color.
+        p.finerNeedles = false;
+        p.nativeDetail = true;
+        REQUIRE(renderPass(true, 2u, fnOffZ, fnOffMrt).raw[kStatSoftwareClusters] == 12u);
+        {
+            std::size_t fnLeftHits = 0u;
+            float centerColorDiff = 0.f;
+            for (UINT y = 0; y < h; ++y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    if (x < w / 3u && fnOffZ[px] > 0.f) ++fnLeftHits;
+                    if (x >= w / 3u && x < 2u * w / 3u && hwZ[px] > 0.f) {
+                        for (int ch = 0; ch < 3; ++ch)
+                            centerColorDiff = std::max(centerColorDiff, std::abs(HalfAt(swMrt[0], px, ch) - HalfAt(fnOffMrt[0], px, ch)));
+                    }
+                }
+            }
+            CAPTURE(fnLeftHits, centerColorDiff);
+            CHECK(fnLeftHits == 0u);
+            CHECK(centerColorDiff > 0.015f);
+        }
+
+        // Negative control 2: nativeDetail = false drops Asset 0 (left) to 0 hits and disables Asset 2 (center) normal map.
+        p.nativeDetail = false;
+        p.finerNeedles = true;
+        REQUIRE(renderPass(true, 2u, detOffZ, detOffMrt).raw[kStatSoftwareClusters] == 12u);
+        {
+            std::size_t detLeftHits = 0u;
+            float centerNormDiff = 0.f;
+            for (UINT y = 0; y < h; ++y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    if (x < w / 3u && detOffZ[px] > 0.f) ++detLeftHits;
+                    if (x >= w / 3u && x < 2u * w / 3u && hwZ[px] > 0.f) {
+                        for (int ch = 0; ch < 3; ++ch)
+                            centerNormDiff = std::max(centerNormDiff, std::abs(HalfAt(swMrt[1], px, ch) - HalfAt(detOffMrt[1], px, ch)));
+                    }
+                }
+            }
+            CAPTURE(detLeftHits, centerNormDiff);
+            CHECK(detLeftHits == 0u);
+            CHECK(centerNormDiff > 0.05f);
+        }
+        p.nativeDetail = true;
+        p.finerNeedles = true;
+
+        // Pass 2: Native lighting NANITE_MATERIAL (m_psVisResolveMasked[2], covers H-A + H-B).
+        TempDir host("snan_sw_masked_leaf_detail");
+        WriteTestHostShaders(host.path / "Common");
+        {
+            const auto sharedPath = host.path / "Common/SharedData.hlsli";
+            std::string sharedHlsl;
+            {
+                std::ifstream in(sharedPath);
+                REQUIRE(in.good());
+                sharedHlsl.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            const std::string oldDir = "float3 GetDirectionalLighting() { return 0; }";
+            const auto pos = sharedHlsl.find(oldDir);
+            REQUIRE(pos != std::string::npos);
+            sharedHlsl.replace(pos, oldDir.size(), "float3 GetDirectionalLighting() { return float3(1, 1, 1); }");
+            std::ofstream out(sharedPath, std::ios::trunc);
+            out << sharedHlsl;
+            REQUIRE(out.good());
+        }
+        const bool nativeLoaded = renderer.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+        INFO(error);
+        REQUIRE(nativeLoaded);
+        NativeLightingInputs native;
+        for (std::size_t i = 0; i < surfaces.size(); ++i)
+            native.targets[i] = surfaces[i].rtv.Get();
+        float shared[37 * 4]{};
+        shared[0] = 0.f; shared[1] = 0.8f; shared[2] = 0.6f;
+        const D3D11_BUFFER_DESC cbDesc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA cbData{shared, 0, 0};
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&cbDesc, &cbData, &native.constants[5])));
+        p.nativeLighting = &native;
+        p.normalRTV = nullptr;
+
+        REQUIRE(renderPass(false, 8u, hwZ, hwMrt).raw[kStatSoftwareClusters] == 0u);
+        REQUIRE(renderPass(true, 8u, swZ, swMrt).raw[kStatSoftwareClusters] == 12u);
+        std::size_t matHitMissDiffs = 0u;
+        for (std::size_t px = 0; px < hwZ.size(); ++px)
+            if ((hwZ[px] > 0.f) != (swZ[px] > 0.f)) ++matHitMissDiffs;
+        CHECK(matHitMissDiffs == 0u);
+        {
+            std::size_t worstIdx = 0u;
+            std::uint32_t centerMaxUlp = 0u, tiltedMaxUlp = 0u;
+            for (UINT y = 0; y < h; ++y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    if (hwZ[px] <= 0.f && swZ[px] <= 0.f) continue;
+                    const std::uint32_t ua = FloatOrderedUInt(hwZ[px]);
+                    const std::uint32_t ub = FloatOrderedUInt(swZ[px]);
+                    const std::uint32_t ulp = ua > ub ? ua - ub : ub - ua;
+                    if (x >= w / 3u && x < 2u * w / 3u) {
+                        centerMaxUlp = std::max(centerMaxUlp, ulp);
+                    } else if (ulp > tiltedMaxUlp) {
+                        tiltedMaxUlp = ulp;
+                        worstIdx = px;
+                    }
+                }
+            }
+            CAPTURE(centerMaxUlp, tiltedMaxUlp, worstIdx % w, worstIdx / w, hwZ[worstIdx], swZ[worstIdx]);
+            CHECK(centerMaxUlp <= 1u);
+            CHECK(tiltedMaxUlp <= 4u);
+        }
+        for (std::size_t i = 0; i < surfaces.size(); ++i) {
+            const auto [maxDiff, meanDiff] = measureFp16(hwZ, hwMrt[i], swMrt[i]);
+            CAPTURE(i, maxDiff, meanDiff);
+            CHECK(maxDiff < 0.025f);
+            CHECK(meanDiff < 0.003f);
+        }
+        ctx->ClearState();
+    }
 }

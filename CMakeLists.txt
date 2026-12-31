@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.3.5
+    VERSION 0.4.0
     LANGUAGES C CXX
 )
 
@@ -322,6 +322,9 @@ if(SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         src/viewer/PersistentRefCandidate.h
         src/viewer/PhotoTextures.h
         src/viewer/PhotoTextures.cpp
+        src/viewer/CompactPoolAllocator.h
+        src/viewer/MaterialStreamCache.h
+        src/viewer/MaterialStreamCache.cpp
         src/viewer/TerrainLighting.h
         src/viewer/TerrainLighting.cpp
         src/viewer/LandPass.cpp
@@ -373,6 +376,14 @@ if(SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         target_link_libraries(snan_replay PRIVATE SkyrimNaniteViewerLib SkyrimNaniteWorldCodecs)
         if(MSVC)
             target_compile_options(snan_replay PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
+        endif()
+        option(SNAN_BUILD_FOLIAGE_BENCH "Build opt-in read-only LoreRim foliage WARP benchmark" OFF)
+        if(SNAN_BUILD_FOLIAGE_BENCH)
+            add_executable(snan_foliage_bench src/tools/snan_foliage_bench.cpp)
+            target_link_libraries(snan_foliage_bench PRIVATE SkyrimNaniteViewerLib SkyrimNaniteWorldCodecs Microsoft::DirectXTK)
+            if(MSVC)
+                target_compile_options(snan_foliage_bench PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
+            endif()
         endif()
         find_package(imgui CONFIG REQUIRED)
         add_executable(SkyrimNaniteViewer
@@ -547,7 +558,7 @@ if(SNAN_BUILD_TESTS)
     endif()
 
     if(SNAN_BUILD_STAGE1)
-        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/VirtualTerrainLightingTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
+        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/VirtualTerrainLightingTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp tests/UnifiedVisBufferTests.cpp tests/StreamedMaterialsTests.cpp tests/BvhAndCompactPoolTests.cpp)
         target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteStage1Tests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)

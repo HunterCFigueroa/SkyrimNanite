@@ -154,6 +154,7 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     }
     const auto settings = autocook::Settings::Load(s.ini, s.own);
     const auto plan = autocook::MakePlan(game, settings);
+    s.chosenDetail = settings.detail;
     if (plan.worlds.empty() && !plan.discover) {
         s.status = plan.excludeWorlds.empty()
             ? "None of the selected DLC worlds are installed"
@@ -190,7 +191,7 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
         spdlog::info("[Cache] {}", s.status);
         return;
     }
-    const auto log = autocook::UserFolder() / L"Logs/build.log";
+    const auto log = autocook::LogFolder(settings) / L"build.log";
     const auto before = ReadLogStamp(log);
     const auto result = RunBuilder(gameFolder, s.ini, s.gameProfile.store, verdict.reason, log);
     if (result.state == BuilderResult::Exited)

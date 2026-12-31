@@ -34,6 +34,8 @@ struct BakeResult {
 };
 // report is called from this thread. A stop request ends the running tool and removes everything unfinished.
 BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop);
+// Keep the previous cache if its driver reset record cannot be transferred.
+bool RetirePreviousCache(const fs::path& previous, const fs::path& folder);
 // Publish only completed additions. Foreground builds retire failed optional worlds so broken mods
 // do not prompt every launch; in-game background cooks (keepFailed=true) retain failed candidates
 // so a transient RAM/disk failure is retried at the next foreground launch.

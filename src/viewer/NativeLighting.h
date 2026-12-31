@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -58,6 +59,31 @@ namespace snan::viewer
             const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasRow, std::string* error,
             bool* usesPages = nullptr);
     }
+
+    // The resolve is compiled once, at startup, for the layout of the host's shared (b5), feature (b6) and
+    // per-frame (b12) buffers. They keep their size while the game runs. A new size means a new layout, for
+    // example after a live change in the host's menu, and the installed lighting could then read light counts
+    // from the wrong place and run long enough for a driver reset. Such frames keep the built-in lighting.
+    class HostBufferSizes
+    {
+    public:
+        static constexpr std::array<std::size_t, 3> slots{5, 6, 12};
+        // Sizes in bytes of b5, b6 and b12, zero for an unbound slot. Returns the slot whose size differs
+        // from the first one seen, or -1. Unbound slots are left for the caller to judge.
+        int Check(const std::array<std::uint32_t, 3>& now) noexcept
+        {
+            for (std::size_t i = 0; i < now.size(); ++i) {
+                if (!now[i]) continue;
+                if (!first_[i]) first_[i] = now[i];
+                else if (first_[i] != now[i]) return int(slots[i]);
+            }
+            return -1;
+        }
+        std::uint32_t First(std::size_t index) const noexcept { return first_[index]; }
+
+    private:
+        std::array<std::uint32_t, 3> first_{};
+    };
 
     // Captured in the middle of the host's opaque pass, before any state guard replaces its bindings.
     struct NativeLightingInputs

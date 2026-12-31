@@ -17,6 +17,28 @@ std::atomic<const char*> lockName{"none"};
 std::atomic<bool> paused{true}, loading{}, stopped{};
 std::atomic<HWND> gameWindow{};
 PTP_TIMER timer{};
+std::atomic<ID3D11Device*> device{};
+std::atomic<DeviceLost> deviceLost{};
+std::atomic<bool> deviceReported{};
+
+// GetDeviceRemovedReason is free-threaded. After a driver reset the game may still call into its device for
+// a while, or close at once, so this must not wait for one of its frames.
+void PollDevice(spdlog::logger* logger) noexcept {
+    auto* d = device.load(std::memory_order_acquire);
+    if (!d || deviceReported.load(std::memory_order_relaxed)) return;
+    const HRESULT reason = d->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason) || deviceReported.exchange(true)) return;
+    try {
+        const auto sample = heartbeat.load();
+        if (logger) {
+            logger->error("[Device] the graphics device was lost (0x{:08X}) phase={} world={:08X}",
+                          static_cast<std::uint32_t>(reason), phases[sample & 255], world.load());
+            logger->flush();
+        }
+        if (auto lost = deviceLost.load()) lost(static_cast<std::uint32_t>(reason));
+        if (logger) logger->flush();
+    } catch (...) {}
+}
 
 // A pool timer has no joinable thread in a DLL static destructor. Its callback
 // retains the log sink, never a game pointer, context, or runtime object.
@@ -36,6 +58,7 @@ void CALLBACK Check(PTP_CALLBACK_INSTANCE, void* context, PTP_TIMER) noexcept {
         const auto* lock = lockName.load();
         const auto window = gameWindow.load();
         const bool foreground = window && GetForegroundWindow() == window && !IsIconic(window);
+        PollDevice(watch.logger.get());
         if (watch.detector.Poll(now, sample, stopped || paused || loading || heartbeat.load() != sample, foreground)) {
             watch.logger->warn("[Stall] no hook progress for {} ms phase={} world={:08X} cell=({},{}) lock={} (waiting or held)",
                                now - watch.detector.Since(sample), phases[sample & 255], grid, static_cast<int>(cell >> 32),
@@ -85,7 +108,8 @@ void CALLBACK Write(PTP_CALLBACK_INSTANCE, void* context) noexcept {
         s.lighting = "Linear Lighting=off ACEScg=off";
         if (auto cs = GetModuleHandleW(L"CommunityShaders.dll")) {
             s.host = "CS " + FileVersion(cs);
-            s.lighting = HostLighting(Read(L"Data/SKSE/Plugins/CommunityShaders/SettingsUser.json"));
+            const std::filesystem::path directory = L"Data/SKSE/Plugins/CommunityShaders";
+            s.lighting = HostLighting(Read(directory / "SettingsUser.json"), directory);
         } else {
             std::array<HMODULE, 2048> modules{};
             DWORD bytes{};
@@ -154,6 +178,14 @@ LockScope::LockScope(const char* name) noexcept : previous(lockName.load(std::me
     lockName.store(name, std::memory_order_relaxed);
 }
 LockScope::~LockScope() { lockName.store(previous, std::memory_order_relaxed); }
+
+void WatchDevice(void* d3d11Device, DeviceLost lost) noexcept {
+    auto* d = static_cast<ID3D11Device*>(d3d11Device);
+    if (d) d->AddRef(); // Kept for the process. A pool callback may still read the previous one.
+    deviceLost.store(lost);
+    device.store(d, std::memory_order_release);
+}
+void CheckDevice() noexcept { PollDevice(spdlog::default_logger_raw()); }
 
 void Summary(Session session) {
     auto job = std::make_unique<SummaryJob>(std::move(session), SKSE::log::log_directory().value_or(std::filesystem::path{}),

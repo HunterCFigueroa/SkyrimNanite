@@ -4190,6 +4190,39 @@ TEST_CASE("Authored alpha metadata survives cold, local and verified MO2 geometr
     CHECK(manifest.meshes[0].diffuseTests == expected);
 }
 
+TEST_CASE("WorldCooker fails closed on non-default FoliageLodMode or trim option", "[synthetic][foliage-lod]")
+{
+    Scratch scratch;
+    writeTestGrassNif(scratch.path / "mixed.nif", true, .75f);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(scratch.path);
+    SwldWorldData scene;
+    scene.meshes = {{"mixed.nif", world::FormType::Static}};
+
+    {
+        CookWorldOptions opts;
+        opts.dagConfig.foliageLodMode = FoliageLodMode::PreserveAreaCards;
+        WorldCookManifest manifest;
+        const auto stats = CookWorld(scene, vfs, scratch.path / "mode_guard", opts, manifest);
+        CHECK(stats.cooked == 0);
+        CHECK(stats.failed == 1);
+        REQUIRE(manifest.meshes.size() == 1);
+        CHECK(manifest.meshes[0].status == CookStatus::Failed);
+        CHECK(manifest.meshes[0].error.find("FoliageLodMode") != std::string::npos);
+    }
+    {
+        CookWorldOptions opts;
+        opts.dagConfig.foliageTrimEmptyCards = true;
+        WorldCookManifest manifest;
+        const auto stats = CookWorld(scene, vfs, scratch.path / "trim_guard", opts, manifest);
+        CHECK(stats.cooked == 0);
+        CHECK(stats.failed == 1);
+        REQUIRE(manifest.meshes.size() == 1);
+        CHECK(manifest.meshes[0].status == CookStatus::Failed);
+        CHECK(manifest.meshes[0].error.find("FoliageLodMode") != std::string::npos);
+    }
+}
+
 TEST_CASE("Opaque consumers survive local and imported SNAN hits without absorbing cutouts",
           "[synthetic][cutout][landscape]")
 {
@@ -4521,6 +4554,46 @@ TEST_CASE("Grass cooking uses winning cells, deterministic transforms and local 
     CHECK(cache.cells.size() == 1);
     CHECK(cache.instances.size() == 30);
     REQUIRE_THROWS(BuildDistantGrassCache({}, "Tamriel", vfs, {.thinningStride=17}, cache, stats));
+}
+
+TEST_CASE("Seasonal grass shares only identical cell selections and can detach for different UVs", "[synthetic][grass][seasons]")
+{
+    Scratch scratch;
+    const auto base = scratch.path, season = base / "sum", dir = base / "grass";
+    fs::create_directories(season);
+    fs::create_directories(dir);
+    fs::create_directories(base / "meshes/grass");
+    writeTestGrassNif(base / "meshes/grass/test.nif", false);
+    writeTestCell(dir / "Tamrielx12y0.sum.cgid", 30);
+    writeTestCell(dir / "Tamrielx13y0.cgid", 6);
+    world::VirtualFileSystem vfs;
+    vfs.MountIndexedLooseRoots(std::array{base}, std::array<std::string_view, 2>{"grass", "meshes"});
+    const GrassCookOptions summer{.season = "sum"}, winter{.season = "win"};
+    CHECK(SameGrassCells({}, "Tamriel", vfs, summer, "sum"));
+    CHECK(SameGrassCells({}, "Tamriel", vfs, winter, "sum"));
+    writeTestCell(dir / "Tamrielx13y0.win.cgid", 6);
+    CHECK_FALSE(SameGrassCells(dir, "Tamriel", vfs, winter, "sum"));
+    SgrsGrassCache grass, loaded;
+    GrassCookStats stats;
+    BuildDistantGrassCache({}, "Tamriel", vfs, summer, grass, stats);
+    REQUIRE(SaveSgrsFile(base / "grass.sgrs", grass));
+    CHECK(WinterGrassNotice(stats).contains("2 cells"));
+    CHECK(WinterGrassNotice({.seasons = {{"win", 2}}}).empty());
+    CHECK(WinterGrassNotice({}).empty());
+    REQUIRE(LinkBaseGrass(base, season, loaded, false));
+    CHECK(loaded.instances.empty());
+    CHECK(loaded.cells.size() == grass.cells.size());
+    REQUIRE(fs::equivalent(base / "grass.sgrs", season / "grass.sgrs"));
+    REQUIRE(LoadSgrsFile(season / "grass.sgrs", loaded));
+    CHECK(loaded.instances.size() == grass.instances.size());
+    const auto original = read(base / "grass.sgrs");
+    REQUIRE_FALSE(loaded.meshes.empty());
+    loaded.meshes[0].flags |= kSgrsMeshComplex | kSgrsMeshUncroppedComplex;
+    io::PendingFile replacement(season / "grass.sgrs");
+    REQUIRE(SaveSgrsFile(replacement.temporary, loaded));
+    replacement.publish();
+    CHECK_FALSE(fs::equivalent(base / "grass.sgrs", season / "grass.sgrs"));
+    CHECK(read(base / "grass.sgrs") == original);
 }
 
 TEST_CASE("Distant grass is taken from an earlier build until one of its inputs changes", "[synthetic][grass]")

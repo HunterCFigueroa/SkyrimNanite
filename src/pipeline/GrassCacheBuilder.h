@@ -29,6 +29,9 @@ struct GrassCookStats
     bool unread{}; // A file is there but could not be read, which may be over by the next time.
 };
 
+// Count cells that had to use a different cache, including unseasoned files.
+std::string WinterGrassNotice(const GrassCookStats &stats);
+
 // Candidate paths for stacked diffuse/normal grass textures. All consumers in the
 // diffuse atlas must be grass meshes using the full vertical texture range.
 std::vector<std::string> FullHeightGrassTextures(const SgrsGrassCache &grass,
@@ -47,6 +50,13 @@ size_t MarkUncroppedComplexGrass(SgrsGrassCache &grass, std::span<const std::str
 void BuildDistantGrassCache(const std::filesystem::path &grassDir, std::string_view worldspaceName,
                             const world::VirtualFileSystem &vfs, const GrassCookOptions &opts,
                             SgrsGrassCache &outCache, GrassCookStats &outStats);
+
+// Within one shared mount and recipe, only the season selector differs.
+bool SameGrassCells(const std::filesystem::path &grassDir, std::string_view worldspaceName,
+                    const world::VirtualFileSystem &vfs, const GrassCookOptions &opts, std::string_view baseSeason);
+// Link the finalized base file. The seasonal atlas can still replace the link with a private file.
+bool LinkBaseGrass(const std::filesystem::path &base, const std::filesystem::path &folder,
+                   SgrsGrassCache &cache, bool withInstances);
 
 // Cooker-only record beside grass.sgrs (grass.sidx) of every file it was made from. Written only if each
 // one can be told from a changed one and has not changed since `started` (FILETIME clock).

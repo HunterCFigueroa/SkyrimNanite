@@ -40,11 +40,22 @@ class SeasonTracker {
         constexpr std::array<std::string_view, 12> months{"Morning Star", "Sun's Dawn", "First Seed", "Rain's Hand",
             "Second Seed", "Mid Year", "Sun's Height", "Last Seed", "Hearthfire", "Frost Fall", "Sun's Dusk", "Evening Star"};
         constexpr std::array<unsigned, 12> usual{1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 1};
-        mode_ = Number(Value(ini, "Settings", "Season Type")).value_or(5);
+        const auto setting = [&](std::string_view key) {
+            const auto text = Value(ini, "Settings", key);
+            return Number(Trim(text.substr(0, text.find_first_of(";#"))));
+        };
+        mode_ = setting("Season Type").value_or(5);
         for (size_t i = 0; i < months.size(); ++i) {
-            const auto season = Number(Value(ini, "Settings", months[i])).value_or(usual[i]);
+            const auto season = setting(months[i]).value_or(usual[i]);
             months_[i] = season > Autumn ? unsigned(None) : season;
         }
+    }
+
+    // Planning uses the same calendar as the runtime, before save and script overrides.
+    [[nodiscard]] bool Uses(Season season) const {
+        for (unsigned month = 0; month < months_.size(); ++month)
+            if (FromCalendar(month) == season) return true;
+        return false;
     }
 
     // `entry` is this save's line in Seasons\Serialization.ini: "season" or "season|forced season".
