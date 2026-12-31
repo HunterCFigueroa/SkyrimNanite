@@ -43,6 +43,46 @@ Game makeGame(const fs::path& root) {
 }
 } // namespace
 
+TEST_CASE("Skyrim VR has its own lists and an order of its own", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto local = temp.path / "local", saves = temp.path / "My Games";
+    write(temp.path / "Flat/SkyrimSE.exe", "");
+    write(temp.path / "VR/SkyrimVR.exe", "");
+    write(local / "Skyrim Special Edition/plugins.txt", "*Flat.esp");
+    write(saves / "Skyrim Special Edition/SkyrimPrefs.ini", "[Display]");
+    CHECK_FALSE(FindGame(temp.path / "Flat", local, saves, Store::Steam).vrOrder);
+    const auto fresh = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(fresh.pluginLists.empty());
+    CHECK(fresh.prefs.empty());
+    write(local / "Skyrim VR/plugins.txt", "*VR.esp");
+    write(saves / "Skyrim VR/SkyrimPrefs.ini", "[Display]");
+    const auto vr = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(vr.pluginLists == local / "Skyrim VR");
+    CHECK(vr.prefs == saves / "Skyrim VR/SkyrimPrefs.ini");
+    REQUIRE(vr.vrOrder);
+    CHECK(*vr.vrOrder == saves / "Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt");
+
+    auto game = makeGame(temp.path);
+    const Plan plan;
+    const auto flat = InputKey(game, plan);
+    game.vrOrder = temp.path / "loaded.txt";
+    const auto first = InputKey(game, plan);
+    CHECK(first != flat);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndawnguard.esm\nhearthfires.esm\ndragonborn.esm\nskyrimvr.esm\nmod.esp\n");
+    CHECK(InputKey(game, plan) == first);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndragonborn.esm\nhearthfires.esm\ndawnguard.esm\nskyrimvr.esm\n");
+    CHECK(InputKey(game, plan) != first);
+
+    BakeRequest request;
+    request.game = game;
+    const auto given = CookArguments(request, "Tamriel", {}, "out");
+    const auto at = std::ranges::find(given, L"--vr-order");
+    REQUIRE(at != given.end());
+    CHECK(*std::next(at) == game.vrOrder->wstring());
+    request.game.vrOrder.reset();
+    CHECK_FALSE(std::ranges::contains(CookArguments(request, "Tamriel", {}, "out"), L"--vr-order"));
+}
+
 // SKSE for Skyrim VR loads its plugins from its own DllMain, where no new thread can start.
 TEST_CASE("A finished build is checked while Windows loads a library", "[synthetic][autocook][vr]") {
     Folder temp;

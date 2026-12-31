@@ -6,6 +6,7 @@
 #include "world/SeasonSwaps.h"
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
+#include "world/Mo2Profile.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -249,7 +250,10 @@ Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myG
         if (g.pluginLists.empty() && isFile(local / name / L"plugins.txt")) g.pluginLists = local / name;
         if (g.prefs.empty() && isFile(myGames / name / L"SkyrimPrefs.ini")) g.prefs = myGames / name / L"SkyrimPrefs.ini";
     };
-    if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
+    if (isFile(folder / L"SkyrimVR.exe")) {
+        readProfile(L"Skyrim VR");
+        g.vrOrder = myGames / L"Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt";
+    } else if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
         // Before a GOG profile has been initialized, the unsuffixed files can belong to a separate Steam install.
         readProfile(L"Skyrim Special Edition GOG");
     } else {
@@ -606,6 +610,9 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
         eachLine(ReadText(file), [&](std::string_view line) {
             if (line.front() != '#' && line.front() != ';') key.Text(lower(line));
         });
+    }
+    if (game.vrOrder) {
+        for (const auto& name : world::VrMasters(*game.vrOrder)) key.Text(name);
     }
     // Directory order differs between file systems.
     std::set<std::string> names;
