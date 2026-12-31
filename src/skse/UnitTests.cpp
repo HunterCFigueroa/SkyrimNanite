@@ -53,6 +53,7 @@
 #include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "TerrainOwnership.h"
+#include "VrStereo.h"
 #include "WaterReflection.h"
 #include "WorldMapPolicy.h"
 #include "viewer/NativeLighting.h"
@@ -7406,6 +7407,88 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(stormFallback->fogAmount == 1.f);
 }
 
+TEST_CASE("Each eye gets its half of the viewport that the game chose", "[vr]") {
+    const D3D11_VIEWPORT whole{0.f, 0.f, 1635.f, 857.f, 0.f, 1.f};
+    const auto left = vr::HalfOf(whole, 0), right = vr::HalfOf(whole, 1);
+    CHECK((left.TopLeftX == 0.f && left.Width == 817.f && left.Height == 857.f));
+    CHECK((right.TopLeftX == 817.f && right.Width == 818.f && right.MaxDepth == 1.f));
+}
+
+TEST_CASE("Stereo finish draws surfaces once and respects host lighting fallback", "[vr][stereo][fallback]") {
+    using vr::Stage;
+    struct Lighting {
+        bool host{};
+        bool UsesHost() const { return host; }
+    } lighting;
+    unsigned finished{};
+    const auto unexpected = [&] { ++finished; return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, false, true, unexpected) == Stage::Skip);
+    lighting.host = true;
+    CHECK(vr::LateStage(lighting, false, true, true, unexpected) == Stage::Complete);
+    const auto drawn = [] { return true; };
+    CHECK(vr::LateStage(lighting, true, true, true, drawn) == Stage::Overlays);
+    CHECK(vr::LateStage(lighting, true, true, false, drawn) == Stage::Skip);
+    CHECK(vr::LateStage(lighting, true, true, true, [] { return false; }) == Stage::Skip);
+    const auto fallback = [&] { lighting.host = false; return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, fallback) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+    CHECK(finished == 0);
+}
+
+TEST_CASE("Skyrim VR turns off everything that knows only one camera", "[vr][config]") {
+    Config c;
+    CHECK_FALSE(c.stereo);
+    c.predictiveStreaming = c.groundShadows = c.distantSunShadows = c.landSurface = c.nativeLighting = true;
+    c.activeCellWhitelist = c.activeCellWhitelistCensus = c.softwareRasterMasked = c.unifiedVisBuffer = true;
+    c.streamedMaterials = c.gpuBvhCull = c.naniteShadowLod = c.naniteShadowSwRaster = c.naniteVsmPageCache = true;
+    c.distantRenderScale = .67f;
+    c.RestrictToStereoSurfaces();
+    CHECK(c.stereo);
+    CHECK(c.MenuKeys().empty());
+    CHECK(c.distantRenderScale == 1.f);
+    CHECK_FALSE((c.predictiveStreaming || c.UsesPrewarm() || c.worldMap || c.virtualTerrain || c.enableWaterReflections));
+    CHECK_FALSE((c.groundShadows || c.distantSunShadows || c.landSurface || c.matchImageFog || c.reuseDistantGrass));
+    CHECK_FALSE((c.activeCellWhitelist || c.activeCellWhitelistCensus || c.softwareRasterMasked || c.unifiedVisBuffer));
+    CHECK_FALSE((c.streamedMaterials || c.gpuBvhCull || c.naniteShadowLod || c.naniteShadowSwRaster || c.naniteVsmPageCache));
+    CHECK((c.enabled && c.nativeLighting && c.objectHandoff && c.enableDistantGrass && c.enableDistantFx));
+}
+
+TEST_CASE("The null object block branch of Skyrim VR is patched past both arms", "[vr][guards]") {
+    using namespace snan::skse::guards;
+    // SkyrimVR.exe 1.4.15 at 0x4C4658.
+    constexpr std::array<std::uint8_t, 38> code{
+        0x48, 0x8B, 0x40, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x12, 0x45, 0x84, 0xED, 0x74, 0x0D, 0x48, 0x8B, 0x40, 0x08, 0x83,
+        0xA0, 0x0C, 0x01, 0x00, 0x00, 0xFE, 0xEB, 0x0B, 0x48, 0x8B, 0x40, 0x08, 0x83, 0x88, 0x0C, 0x01, 0x00, 0x00, 0x01};
+    CHECK(kVrUpdateObjectsNullBranch == code);
+    CHECK_FALSE(PlanUniqueBytePatch(code, kAeUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp));
+    const auto plan = PlanUniqueBytePatch(code, kVrUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp);
+    REQUIRE(plan);
+    CHECK(plan->expectedByte == 0x12u);
+    CHECK(plan->offset + 1u + plan->replacementByte == code.size());
+}
+
+TEST_CASE("VR stereo cameras are checked before anything uses them", "[vr]") {
+    const auto camera = [](float x) {
+        vr::EyeCamera eye;
+        // Looks along +Y: camera right is +X, up is +Z.
+        eye.view = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, -x, 0, 0, 1};
+        eye.proj = {1.1f, 0, 0, 0, 0, 1.f, 0, 0, .2f, 0, 1.0001f, 1, 0, 0, -15.f, 0};
+        eye.posAdjust = {1000.f, 2000.f, 300.f};
+        return eye;
+    };
+    const DirectX::XMFLOAT3 world{1000.f, 2000.f, 300.f};
+    const auto left = camera(-2.25f), right = camera(2.25f);
+    CHECK_FALSE(vr::Problem(left, right, world));
+    CHECK(vr::Problem(left, left, world));
+    CHECK(vr::Problem(left, camera(200.f), world));
+    CHECK(vr::Problem(left, right, {0.f, 0.f, 0.f}));
+    CHECK(vr::Problem(left, vr::EyeCamera{}, world));
+    auto broken = right;
+    broken.view._41 = std::numeric_limits<float>::quiet_NaN();
+    CHECK(vr::Problem(left, broken, world));
+}
+
 TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {
     using namespace snan::skse::profiles;
     // What SKSE reports, as decoded by CommonLib's QueryInterface::RuntimeVersion(): GOG sets the fourth field.
@@ -7447,6 +7530,19 @@ TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][run
         CHECK_FALSE(FindSkse(v));
         CHECK_FALSE(FindFile(v));
     }
+}
+
+TEST_CASE("Only a build for Skyrim VR admits Skyrim VR", "[guards][runtime][vr]") {
+    using namespace snan::skse::profiles;
+    constexpr Version vr{1, 4, 15, 1}, file{1, 4, 15, 0}, flat{1, 5, 97, 0};
+    CHECK_FALSE(Admit(vr, file));
+    CHECK(Admit(vr, file, true) == &kVrProfile);
+    CHECK_FALSE(Admit(file, file, true));
+    CHECK(kVrProfile.IsExperimental());
+    CHECK_FALSE(Admit(vr, flat, true));
+    CHECK_FALSE(Admit(flat, file, true));
+    CHECK_FALSE(FindSkse({1, 4, 14, 1}, true));
+    CHECK(Admit(flat, flat, true) == Admit(flat, flat));
 }
 
 TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected callee", "[guards][runtime]") {

@@ -216,7 +216,7 @@ class PrologueTest(unittest.TestCase):
                     self.assertRegex(sources, rf"\b{ident}u?\b", site.name)
         for se, ae in ((99938, 106583), (75461, 77246)):
             self.assertIn(f"{se}, {ae}", sources)
-        offsets = re.findall(r"Relocate\((0x[0-9A-F]+), (0x[0-9A-F]+)\)", sources)
+        offsets = re.findall(r"Relocate\((0x[0-9A-F]+), (0x[0-9A-F]+)(?:, 0x[0-9A-F]+)?\)", sources)  # A third one is for VR.
         self.assertIn(("0x319", "0x308"), offsets)
         self.assertIn(("0x8E", "0x84"), offsets)
         self.assertIn("end.address() + 9", sources)
