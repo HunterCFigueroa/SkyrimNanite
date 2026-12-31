@@ -66,7 +66,7 @@ cbuffer FxCullCB : register(b2)
     float3 FxOrigin;
     uint FxReversed;
     float2 FxSize;
-    float2 FxPadding;
+    float2 FxCorner;
     FxBatch Batches[64];
 };
 Texture2D<float> MainDepth : register(t0);
@@ -100,7 +100,8 @@ bool CanSeeFx(FxBatch batch, FxDrawInstance inst)
     [loop] for (int y = start.y; y < end.y; ++y)
         [loop] for (int x = start.x; x < end.x; ++x)
         {
-            const float a = MainDepth.Load(int3(x,y,0)), b = CopyDepth.Load(int3(x,y,0));
+            const int3 at = int3(int2(x, y) + int2(FxCorner), 0);
+            const float a = MainDepth.Load(at), b = CopyDepth.Load(at);
             if (FxReversed ? min(a,b) <= nearest + 2e-6f : max(a,b) >= nearest - 2e-6f)
                 return true;
         }

@@ -228,12 +228,12 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
     WriteOpenShadersHost(host);
     std::string error, warnings;
-    UINT mipBiasRow = 36;
+    UINT mipBiasIndex = 0;
     // The macros of the real build, checked in front of the real shader.
     const auto compile = [&](std::string_view contract) {
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
         error = warnings = {};
-        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value();
+        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value();
     };
     constexpr auto dynamic = R"(
 #if !defined(SNAN_DYNAMIC_LL) || !defined(SNAN_COLOR_MANAGEMENT) || !defined(SNAN_TONEMAP_OWNER) || !defined(GRASS_LIGHTING) || !defined(IBL)
@@ -251,7 +251,7 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
         REQUIRE(compiled);
         CHECK(warnings == "");
         CHECK(error == "");
-        CHECK(mipBiasRow == 0);
+        CHECK(mipBiasIndex == 3);
     }
     // Before 2.27 there was no adapter.
     fs::rename(host / "Common/ColorManagement.hlsli", host / "adapter");
@@ -276,6 +276,17 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     const bool community = compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected Community Shaders\n#endif");
     INFO(error);
     CHECK(community);
+    CHECK(mipBiasIndex == 3);
+    // CSX for Skyrim VR has it in the middle of a row.
+    std::string shared{std::istreambuf_iterator<char>(std::ifstream(host / "Common/SharedData.hlsli").rdbuf()), {}};
+    const std::string_view usual = "float3 DirLightDirection; float MipBias;";
+    REQUIRE(shared.find(usual) != shared.npos);
+    std::ofstream(host / "Common/SharedData.hlsli")
+        << shared.replace(shared.find(usual), usual.size(), "float3 DirLightDirection; uint InMapMenu; bool HideSky; uint pad1; float MipBias; float pad2;");
+    const bool expanded = compile("");
+    INFO(error);
+    CHECK(expanded);
+    CHECK(mipBiasIndex == 6);
 }
 
 TEST_CASE("Community Shaders 1.0.0 headers compile cleanly without MipBias or newer Color helpers", "[community-lighting]") {
@@ -418,13 +429,13 @@ namespace GBuffer {
         << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
 
     std::string error, warnings;
-    UINT mipBiasRow = 36;
-    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    UINT mipBiasIndex = 36;
+    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(compiled.has_value());
     CHECK(error.empty());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == UINT_MAX);
+    CHECK(mipBiasIndex == UINT_MAX);
 
     // Disabling ScreenSpaceGI at boot must turn off SNAN_LEGACY_SSGI.
     std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":true}})";
@@ -433,7 +444,7 @@ namespace GBuffer {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(noSsgi.has_value());
     CHECK(warnings.empty());
@@ -451,7 +462,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs12.has_value());
     CHECK(warnings.empty());
@@ -494,12 +505,12 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs13Ibl.has_value());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == 5);
+    CHECK(mipBiasIndex == 5 * 4 + 3);
 
     std::ofstream(host / "IBL/IBL.hlsli") << R"(
 #ifndef __IBL_HLSLI__
@@ -516,7 +527,7 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value());
+    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value());
     CHECK(error.contains("LinearToGamma"));
 
     std::ofstream(common / "Color.hlsli") << R"(
@@ -529,7 +540,7 @@ namespace Color {
 )";
     error.clear();
     warnings.clear();
-    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs140Ibl.has_value());
     CHECK(warnings.empty());
@@ -548,7 +559,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs147Ibl.has_value());
     CHECK(warnings.empty());
@@ -562,7 +573,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs136Ssgi.has_value());
     CHECK(warnings.empty());
@@ -575,7 +586,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs14Stale.has_value());
     CHECK(warnings.empty());
@@ -624,7 +635,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs2Stale.has_value());
     CHECK(warnings.empty());
@@ -672,7 +683,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(openShadersStale.has_value());
     CHECK(warnings.empty());
@@ -703,8 +714,8 @@ namespace SharedData {
     }
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     CHECK_FALSE(rejected.has_value());
     CHECK(error.contains("unrecognized SharedData layout for grass"));
