@@ -45,4 +45,5 @@ official masters by file date, so the plugin writes the order it saw to
 `SkyrimNanite-LoadedOrder.txt` in the same folder for the next build.
 
 The log says "tested in game" for this version. That stands for the port of 0.2.7,
-which was played in a headset. Versions 0.3.5, 0.4.1, 0.4.2 and 0.4.3 have only been tested headless here.
+which was played in a headset. Versions 0.3.5, 0.4.1, 0.4.2 and 0.4.3 have only been tested headless here. 0.4.5 has
+not run in the game yet.
