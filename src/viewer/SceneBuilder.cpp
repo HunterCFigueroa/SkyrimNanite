@@ -2491,8 +2491,96 @@ namespace snan::viewer
         return true;
     }
 
-    pipeline::AtlasUpload PrepareNormalUpload(pipeline::SnanTextureAtlas&& source, Scene& scene, bool halfOpaque)
+    namespace {
+        bool PathContainsCI(std::string_view path, std::string_view needle) noexcept {
+            if (needle.empty() || needle.size() > path.size()) return false;
+            for (std::size_t i = 0; i + needle.size() <= path.size(); ++i) {
+                bool match = true;
+                for (std::size_t j = 0; j < needle.size(); ++j) {
+                    char c = path[i + j];
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                    if (c == '/') c = '\\';
+                    if (c != needle[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        // Selectively promotes near-field rock/cliff/mountain/glacier opaque slices into full-size Bank 0
+        // on <=8 GB cards when ActiveCellWhitelist=true and HalfSizeTextures=SmallCards (~35-60 slices on
+        // Tamriel -> ~17-22 MiB diffuse+normal total, avoiding arbitrary mid-city architecture cutoffs or
+        // large VRAM spikes). Caps total promoted keepFull slots at 1536 (<= 2048) and always leaves at
+        // least one non-zero slice eligible for Bank 1 so selective splitting stays active.
+        void PromoteWhitelistSlicesToFull(const pipeline::SnanTextureAtlas& source, std::vector<std::uint8_t>& keepFull,
+                                          WhitelistAtlasKeepStats* outStats) noexcept {
+            constexpr std::uint32_t kMaxBank0Slots = 1536u;
+            constexpr std::uint32_t kMaxExtraRockCliff = 256u;
+            static_assert(kMaxBank0Slots <= pipeline::kAtlasBankSize);
+
+            WhitelistAtlasKeepStats stats{};
+            const auto& paths = source.paths;
+            const auto count = static_cast<std::uint32_t>(paths.size());
+            if (count <= 2u || keepFull.size() != paths.size()) {
+                if (outStats) *outStats = stats;
+                return;
+            }
+            std::uint32_t usedSlots = 1u; // Slice 0 fallback always stays in Bank 0.
+            for (std::uint32_t i = 1u; i < count; ++i) {
+                if (keepFull[i]) {
+                    ++usedSlots;
+                    ++stats.existingFull;
+                }
+            }
+            // Leave at least one non-zero slice eligible for Bank 1 so AtlasUpload's selective split stays active.
+            const auto canAdd = [&]() noexcept {
+                return usedSlots < kMaxBank0Slots && (usedSlots + 1u) < count;
+            };
+            for (std::uint32_t i = 1u; i < count && canAdd() && stats.rockCliffKept < kMaxExtraRockCliff; ++i) {
+                if (keepFull[i]) continue;
+                if (IsNearFieldCliffOrRockTexturePath(paths[i])) {
+                    keepFull[i] = 1u;
+                    ++usedSlots;
+                    ++stats.rockCliffKept;
+                }
+            }
+            if (stats.rockCliffKept > 0u && source.sliceSize > 0u) {
+                const std::uint64_t fullSliceBytes = source.pixels.size() / count;
+                const std::uint64_t blocksPerSide = (static_cast<std::uint64_t>(source.sliceSize) + 3ull) / 4ull;
+                const std::uint64_t mip0Bc3 = blocksPerSide * blocksPerSide * 16ull;
+                const std::uint64_t halfBc1 = fullSliceBytes > mip0Bc3 ? (fullSliceBytes - mip0Bc3) / 2ull : 0ull;
+                const std::uint64_t perSliceDelta = (source.kind == pipeline::AtlasKind::Normal)
+                    ? (mip0Bc3 / 2ull)
+                    : (fullSliceBytes > halfBc1 ? fullSliceBytes - halfBc1 : fullSliceBytes);
+                stats.addedBytes = perSliceDelta * stats.rockCliffKept;
+            }
+            if (outStats) *outStats = stats;
+        }
+    } // namespace
+
+    bool IsNearFieldCliffOrRockTexturePath(std::string_view path) noexcept
     {
+        if (path.empty()) return false;
+        if (PathContainsCI(path, "\\plants\\") || PathContainsCI(path, "\\flora\\") ||
+            PathContainsCI(path, "\\clutter\\") || PathContainsCI(path, "\\actors\\") ||
+            PathContainsCI(path, "\\armor\\") || PathContainsCI(path, "\\weapons\\") ||
+            PathContainsCI(path, "\\effects\\") || PathContainsCI(path, "\\lod\\") ||
+            PathContainsCI(path, "_lod")) {
+            return false;
+        }
+        return PathContainsCI(path, "\\mountains\\") || PathContainsCI(path, "\\rocks\\") ||
+               PathContainsCI(path, "\\cliffs\\") || PathContainsCI(path, "\\glacier") ||
+               PathContainsCI(path, "mountain") || PathContainsCI(path, "cliff") ||
+               PathContainsCI(path, "rock") || PathContainsCI(path, "boulder");
+    }
+
+    pipeline::AtlasUpload PrepareNormalUpload(pipeline::SnanTextureAtlas&& source, Scene& scene, bool halfOpaque,
+        bool keepWhitelistFull, WhitelistAtlasKeepStats* outKeepStats)
+    {
+        if (outKeepStats) *outKeepStats = {};
         if (!halfOpaque || source.paths.empty()) return pipeline::AtlasUpload(std::move(source));
         std::vector<std::uint8_t> keepFull(source.paths.size());
         for (std::size_t ai = 0; ai < scene.assetNormalSlices.size(); ++ai) {
@@ -2502,6 +2590,9 @@ namespace snan::viewer
                     (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend | kMaterialFlagFoliage)))
                     keepFull.at(slices[mi]) = 1;
         }
+        if (keepWhitelistFull) {
+            PromoteWhitelistSlicesToFull(source, keepFull, outKeepStats);
+        }
         pipeline::AtlasUpload upload(std::move(source), {}, keepFull);
         if (upload.Remapped())
             for (auto& table : scene.assetNormalSlices)
@@ -2510,8 +2601,10 @@ namespace snan::viewer
     }
 
     pipeline::AtlasUpload PrepareDiffuseUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
-        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque)
+        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque,
+        bool keepWhitelistFull, WhitelistAtlasKeepStats* outKeepStats)
     {
+        if (outKeepStats) *outKeepStats = {};
         if (source.kind != pipeline::AtlasKind::Diffuse) throw std::invalid_argument("Expected a diffuse SATL");
         // A diffuse DDS can contain a nontrivial alpha channel even on a solid
         // wall. The opaque NaniteDraw permutation reads only RGB. A single
@@ -2536,6 +2629,9 @@ namespace snan::viewer
         if (halfOpaque) {
             keepFull.resize(usage.size());
             for (std::size_t i = 1; i < usage.size(); ++i) keepFull[i] = (usage[i] & rgba) != 0;
+            if (keepWhitelistFull) {
+                PromoteWhitelistSlicesToFull(source, keepFull, outKeepStats);
+            }
         }
         for (auto& entry : usage) entry = entry == rgb;
         pipeline::AtlasUpload upload(std::move(source), usage, keepFull);
@@ -3142,14 +3238,11 @@ namespace snan::viewer
         }
         const auto skipPlacement = [&](const world::WorldInstance& wi) {
             if (!rules || !((wi.meshIndex < meshCount && excludedNifs[wi.meshIndex]) ||
-                            (rules->ExcludeTrees() &&
-                             (wi.type == world::FormType::Tree ||
-                              (wi.meshIndex < meshCount && swld.meshes[wi.meshIndex].type == world::FormType::Tree))) ||
+                            (rules->ExcludeTrees() && wi.type == world::FormType::Tree) ||
                             rules->MatchesBase(wi.baseFormId) || rules->MatchesRef(wi.formId)))
                 return false;
             ++skippedPlacements;
-            if (wi.type == world::FormType::Tree ||
-                (wi.meshIndex < meshCount && swld.meshes[wi.meshIndex].type == world::FormType::Tree)) ++skippedTrees;
+            if (wi.type == world::FormType::Tree) ++skippedTrees;
             if (auto it = skipFx.find(wi.formId); it != skipFx.end()) it->second = true;
             return true;
         };

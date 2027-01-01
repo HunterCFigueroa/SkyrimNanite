@@ -485,15 +485,17 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         toggle("Active-cell static whitelist", s.activeCellWhitelist, "ActiveCellWhitelist",
                "Replace eligible rocks, cliffs and buildings in nearby cells. The player cell is excluded by default.");
         toggle("Nanite Shadow LOD", s.naniteShadowLod, "NaniteShadowLod",
-               "Choose shadow detail for distant sunlight and batched shadows based on projected size.");
+               "Choose shadow detail for distant sunlight and batched shadows based on projected size (requires Community Shaders DistantSunShadows for distant sunlight).");
         toggle("Batch directional shadows", s.enableShadowCascadeBatching, "EnableShadowCascadeBatching",
-               "Batch static sun shadows. The two options below only apply to batched sun shadows.");
+               "Batch static sun shadows. The options below only apply to batched directional sun shadows.");
         ImGui::Indent();
         ImGui::BeginDisabled(!s.enableShadowCascadeBatching);
+        toggle("Multi-view single-pass shadow cull", s.multiViewCull, "MultiViewCull",
+               "Cull non-ENB directional shadow cascades in one GPU compute pass (atlas sub-quadrants or Texture2DArray slices; ENB stays on per-cascade DAG).");
         toggle("VSM-Lite shadow page cache", s.naniteVsmPageCache, "NaniteVsmPageCache",
-               "Reuse unchanged regions of the static shadow map.");
+               "Reuse unchanged regions of the static shadow map (requires <= 1024 px cascade quadrants; 2048 px maps fall back to Cluster-DAG).");
         toggle("Software raster for tiny shadow triangles", s.naniteShadowSwRaster, "NaniteShadowSwRaster",
-               "Use a GPU compute shader to draw small opaque shadow triangles.");
+               "Use a GPU compute shader to draw small opaque shadow triangles (requires <= 1024 px cascade quadrants).");
         ImGui::EndDisabled();
         ImGui::Unindent();
     }

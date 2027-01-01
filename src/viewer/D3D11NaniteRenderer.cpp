@@ -2844,9 +2844,15 @@ namespace snan::viewer
             cookedMeta.pos = { pi.world._41, pi.world._42, pi.world._43 };
             cookedMeta.rot = pi.rotation;
             cookedMeta.scale = pi.scale > 0.0f ? pi.scale : 1.0f;
+            std::uint32_t matOr = 0u;
+            std::uint32_t matAnd = gi.materialCount > 0u ? 0xFFFFu : 0u;
             for (std::uint32_t mIdx = 0; mIdx < gi.materialCount; ++mIdx) {
-                cookedMeta.materialFlagsOr |= materials[gi.materialBase + mIdx].flags;
+                const std::uint32_t mFlags = materials[gi.materialBase + mIdx].flags & 0xFFFFu;
+                matOr |= mFlags;
+                matAnd &= mFlags;
             }
+            cookedMeta.materialFlagsOr = static_cast<std::uint16_t>(matOr);
+            cookedMeta.materialFlagsAnd = static_cast<std::uint16_t>(matAnd);
             if (pi.snow.x != 0.0f || pi.snow.y != 0.0f) cookedMeta.flags |= InstanceCookedMeta::kHasSnow;
             if (pi.spin.Active()) cookedMeta.flags |= InstanceCookedMeta::kAnimated;
             if (pi.questTree) cookedMeta.flags |= InstanceCookedMeta::kQuestTree;
@@ -3370,6 +3376,7 @@ namespace snan::viewer
             return std::abs(diff) <= kRotTol;
         };
         bool allObjPlacement = true;
+        std::uint32_t matAnd = 0xFFFFu;
         for (; it != m_formInstances.end() && it->form == formId; ++it) {
             // Strict fail-closed: any cooked enable-parent condition (even if currently enabled) is quest/state-toggled
             // and must stay on vanilla Creation Engine draws.
@@ -3402,10 +3409,12 @@ namespace snan::viewer
             }
             ++out.instanceCount;
             out.materialFlagsOr |= meta.materialFlagsOr;
+            matAnd &= meta.materialFlagsAnd;
             out.worldFlags |= meta.worldFlags;
             out.hasSnow = out.hasSnow || ((meta.flags & InstanceCookedMeta::kHasSnow) != 0u);
             allObjPlacement = allObjPlacement && ((meta.flags & InstanceCookedMeta::kObjectPlacement) != 0u);
         }
+        out.materialFlagsAnd = out.instanceCount > 0u ? matAnd : 0u;
         out.inObjectPlacements = allObjPlacement && out.instanceCount > 0u;
         out.status = out.instanceCount > 0u ? CookedMatchStatus::Matched : CookedMatchStatus::Missing;
         return out;

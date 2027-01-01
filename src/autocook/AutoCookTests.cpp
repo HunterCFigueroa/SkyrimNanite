@@ -6,6 +6,7 @@
 #include "world/TerrainShadow.h"
 #include "world/EsmWorldScanner.h"
 #include <Windows.h>
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
@@ -666,6 +667,67 @@ TEST_CASE("Only opted-in Tamriel and published seasons require complete terrain 
     plan.worlds = {"OtherWorld"};
     select(true);
     CHECK(inspect().Current());
+}
+
+TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synthetic][autocook][startup-cache]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    Settings settings;
+    settings.discover = false;
+    const auto plan = MakePlan(game, settings);
+    const auto folder = temp.path / "cache";
+    const auto world = folder / "build-1/0000003C";
+    const auto caller = std::this_thread::get_id();
+    std::vector<std::string> phases;
+    const auto inspect = [&] {
+        phases.clear();
+        return Inspect(game, plan, folder, InspectionMode::SerialStartup, [&](std::string_view line) {
+            CHECK(std::this_thread::get_id() == caller);
+            phases.emplace_back(line.substr(0, line.find(" (+")));
+        });
+    };
+    const std::vector<std::string> early{"InputKey", "ReadRecords"};
+    Record record;
+    record.build = "build-1";
+    record.key = 0x3249e22270364347ull; // Published key for makeGame(), Tamriel only.
+    REQUIRE(InputKey(game, plan) == record.key);
+    SaveFailure(folder, {record.key, "No space"});
+    CHECK(inspect().failed == "No space");
+    CHECK(phases == early);
+    write(folder / "failed.ini", std::format("[Failed]\r\nVersion=0.2.2\r\nKey={:016x}\r\nMessage=old\r\n", record.key));
+    CHECK(inspect().failed.empty());
+
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    for (const auto& dir : {world, world / "win"}) {
+        write(dir / "world.swld", "placements");
+        write(dir / "world.sman", "geometry");
+        pipeline::SaveProfileSources(dir / "world.ssrc", sources);
+    }
+    SaveRecord(folder, record);
+    REQUIRE(inspect().Current());
+    CHECK_FALSE(ReadText(folder / "cache.ini").contains("IdentityWarning="));
+    REQUIRE(phases.size() >= 5);
+    CHECK(phases[2] == "WorldFolders");
+    CHECK(phases[3] == "LoadManifests 1/2 (at or after 0000003C)");
+    CHECK(std::ranges::contains(phases, "CheckLiveFiles 1/1 (at or after skyrim.esm)"));
+
+    record.identityWarning = std::string(pipeline::fallbackPrefix) + "skyrim.esm: fileIndex==0";
+    SaveRecord(folder, record);
+    const auto loaded = LoadRecord(folder);
+    REQUIRE(loaded);
+    CHECK(loaded->identityWarning == record.identityWarning);
+    CHECK(inspect().Current());
+
+    write(game.pluginLists / "plugins.txt", "*Changed.esp");
+    write(world / "world.ssrc", "corrupt");
+    CHECK(inspect().reason == "Your mods, load order or settings changed");
+    CHECK(phases == early);
+    RequestRebuild(folder, "Manual rebuild");
+    CHECK(inspect().reason == "Manual rebuild");
+    CHECK(phases == early);
 }
 
 TEST_CASE("A build is current until something it used changes", "[synthetic][autocook]") {

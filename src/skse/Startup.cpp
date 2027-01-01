@@ -169,13 +169,18 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     s.profile = location(settings);
     spdlog::info("[Cache] Checking the installed build");
     FlushLog();
-    const auto verdict = autocook::Inspect(game, plan, s.profile);
+    const auto verdict = autocook::Inspect(game, plan, s.profile, autocook::InspectionMode::SerialStartup,
+        [](std::string_view line) {
+            spdlog::info("[Cache] Inspect phase: {}", line);
+            FlushLog();
+        });
     spdlog::info("[Cache] {} mod list: {} (checked in {:.0f} ms)", mo2 ? "Mod Organizer" : "Data folder",
                  verdict.Current() ? "up to date" : verdict.reason, ms());
     FlushLog();
     const auto use = [&] {
         s.build = autocook::LoadRecord(s.profile);
         if (!s.build) return;
+        if (!s.build->identityWarning.empty()) spdlog::warn("{}", s.build->identityWarning);
         s.cache = s.profile / autocook::FromUtf8(s.build->build);
         s.winterRestartNotice = autocook::WinterRestartNotice(plan, s.cache / L"0000003C");
         s.environment.balanced = s.build->detail == autocook::Detail::Balanced;
@@ -235,6 +240,7 @@ Startup PrepareDistance(const fs::path& gameFolder, const fs::path& ini, const p
     } catch (const std::exception& e) {
         s.status = std::string("The distance could not be checked: ") + e.what();
         spdlog::error("[Cache] {}", s.status);
+        FlushLog();
         s.cache.clear();
     }
     return s;

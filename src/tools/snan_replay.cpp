@@ -57,7 +57,7 @@ struct Options {
     float snowStrength{1.f}, canopyFadeDistance{};
     bool shadowOverlap{}, staticLights{}, surfaceMasks{}, compactWorkBuffers{}, doubleTriangleCapacity{};
     bool softwareRaster{}, forceSm5{}, swMasked{}, gpuBvh{}, compactPool{}, unifiedVis{}, streamedMaterials{}, dumpPng{};
-    bool shadowBench{}, naniteShadowLod{}, naniteShadowSwRaster{}, naniteVsmPageCache{};
+    bool shadowBench{}, naniteShadowLod{}, naniteShadowSwRaster{}, naniteVsmPageCache{}, multiViewCull{};
     float shadowErrorTexels{1.f}, swShadowMaxPx{12.f};
     UINT matPoolMB{256}, matBudgetMB{4};
     bool warp{};
@@ -189,6 +189,7 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a == L"--nanite-shadow-lod") o.naniteShadowLod = true;
         else if (a == L"--nanite-shadow-sw-raster") o.naniteShadowSwRaster = true;
         else if (a == L"--nanite-vsm-page-cache") o.naniteVsmPageCache = true;
+        else if (a == L"--multi-view-cull") o.multiViewCull = true;
         else if (a == L"--sw-shadow-max-px") {
             const auto text = value();
             std::size_t n{};
@@ -949,7 +950,7 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
     batcher.SetDiffuseAtlas(benchInfo.diffuseAtlas[0].Get(), benchInfo.diffuseAtlas[1].Get());
 
     std::uint64_t totalLod0Tris = 0;
-    const bool useShadowDag = opt.naniteShadowLod || opt.naniteShadowSwRaster || opt.naniteVsmPageCache;
+    const bool useShadowDag = opt.naniteShadowLod || opt.naniteShadowSwRaster || opt.naniteVsmPageCache || opt.multiViewCull;
     if (useShadowDag) {
         std::unordered_map<std::uint32_t, std::uint32_t> dagAssetRemap;
         std::vector<SnanAsset> dagAssets;
@@ -1212,17 +1213,26 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
             const XMFLOAT3 cam = panCam ? XMFLOAT3{baseCam.x + float(i) * 32.0f, baseCam.y, baseCam.z} : baseCam;
             const XMFLOAT3 sun = rotateSun ? rotateSunAzimuth(baseSun, float(i) * 0.006f) : baseSun;
             ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            std::array<ShadowCascadeStats, 4> mvSt{};
             ShadowCascadeStats st3{};
-            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
-                const auto desc = makeCascadeDesc(ci, cam, sun);
-                // Submit cascades 0..3 back-to-back without inter-cascade GPU stalls; sync once on cascade 3.
-                Require(batcher.RenderCascade(desc, ci == 3u ? &st3 : nullptr), "ShadowCascadeBatcher::RenderCascade failed");
+            if (opt.multiViewCull) {
+                std::array<ShadowCascadeDesc, 4> descs{};
+                for (std::uint32_t ci = 0; ci < 4u; ++ci)
+                    descs[ci] = makeCascadeDesc(ci, cam, sun);
+                Require(batcher.RenderCascadesMultiView(descs, mvSt),
+                        "ShadowCascadeBatcher::RenderCascadesMultiView failed");
+            } else {
+                for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                    const auto desc = makeCascadeDesc(ci, cam, sun);
+                    // Submit cascades 0..3 back-to-back without inter-cascade GPU stalls; sync once on cascade 3.
+                    Require(batcher.RenderCascade(desc, ci == 3u ? &st3 : nullptr), "ShadowCascadeBatcher::RenderCascade failed");
+                }
             }
             if (i >= warmup) {
                 double frameT = 0.0, frameC = 0.0, frameD = 0.0;
                 bool allValid = true;
                 for (std::uint32_t ci = 0; ci < 4u; ++ci) {
-                    const auto st = (ci == 3u) ? st3 : batcher.ReadbackLatestStats(ci);
+                    const auto st = opt.multiViewCull ? mvSt[ci] : ((ci == 3u) ? st3 : batcher.ReadbackLatestStats(ci));
                     if (!st.valid) { allValid = false; continue; }
                     cTotal[ci].push_back(st.gpuMs);
                     cCull[ci].push_back(st.cullMs);
@@ -1245,9 +1255,16 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
         const XMFLOAT3 pipeSun = rotateSun ? rotateSunAzimuth(baseSun, float(pipeStep) * 0.006f) : baseSun;
         ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         ctx->Begin(pipeQ.Get());
-        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
-            const auto desc = makeCascadeDesc(ci, pipeCam, pipeSun);
-            Require(batcher.RenderCascade(desc, nullptr), "ShadowCascadeBatcher pipe pass failed");
+        if (opt.multiViewCull) {
+            std::array<ShadowCascadeDesc, 4> descs{};
+            for (std::uint32_t ci = 0; ci < 4u; ++ci)
+                descs[ci] = makeCascadeDesc(ci, pipeCam, pipeSun);
+            Require(batcher.RenderCascadesMultiView(descs), "ShadowCascadeBatcher MV pipe pass failed");
+        } else {
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                const auto desc = makeCascadeDesc(ci, pipeCam, pipeSun);
+                Require(batcher.RenderCascade(desc, nullptr), "ShadowCascadeBatcher pipe pass failed");
+            }
         }
         ctx->End(pipeQ.Get());
         const auto pipe = readPipe();

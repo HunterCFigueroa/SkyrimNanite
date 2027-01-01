@@ -41,6 +41,7 @@
 #include "pipeline/LandscapeMaterials.h"
 #include "pipeline/WorldCooker.h"
 #include "viewer/ExclusionRules.h"
+#include "viewer/SceneBuilder.h"
 #include "world/EnableParents.h"
 #include "world/FxCatalog.h"
 #include "world/WorldCacheFormat.h"
@@ -401,6 +402,7 @@ namespace GBuffer {
 }
 )";
     std::ofstream(host / "AmbientCompositeCS.hlsl") << "// CS 1.0.0 SSGI ambient composite\n";
+    std::ofstream(host / "Lighting.hlsl") << "#if !(defined(DEFERRED) && defined(SSGI))\n// CS 1.0.0-1.3.6 ambient path\n#endif\n";
     std::ofstream(host / "Features/ScreenSpaceGI.ini") << "[Info]\nVersion = 1-0-0\n";
 
     constexpr auto contract = R"(
@@ -550,21 +552,127 @@ namespace Color {
     CHECK(warnings.empty());
     fs::remove_all(host / "IBL");
 
-    // CS 2.x / Bottled: Color::Ambient lives only in Common/ColorManagement.hlsli (not Color.hlsli or SharedData.hlsli).
-    std::ofstream(common / "Color.hlsli") << "namespace Color { float3 Albedo(float3 v) { return v; } float3 RGBToYCoCg(float3 v) { return v; } static const float BRDFScale = 1.0; }\n";
+    // CS 1.3.6: Lighting.hlsl still strips ambient under defined(SSGI), so AmbientCompositeCS.hlsl enables SNAN_LEGACY_SSGI.
+    std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":false}})";
+    std::ofstream(host / "Lighting.hlsl") << "#if defined(DEFERRED) && defined(SSGI)\n#else\n// CS 1.3.6 ambient\n#endif\n";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(SNAN_LEGACY_SSGI)\n#error Expected CS 1.3.6 legacy SSGI active when Lighting.hlsl has defined(SSGI)\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs136Ssgi.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.4.x with a stale leftover AmbientCompositeCS.hlsl: Lighting.hlsl no longer checks defined(SSGI),
+    // so SNAN_LEGACY_SSGI must NOT be set.
+    std::ofstream(host / "Lighting.hlsl") << "// CS 1.4+ Lighting.hlsl handles ambient unconditionally\n";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_SSGI\n#error Stale AmbientCompositeCS.hlsl must not trigger SNAN_LEGACY_SSGI on CS 1.4+\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs14Stale.has_value());
+    CHECK(warnings.empty());
+
+    // CS 2.x (TonemapOwnerPostProcessingFallback, no SSGISettings in SharedData) with a stale leftover
+    // AmbientCompositeCS.hlsl (and even a stale Lighting.hlsl) must never enable SNAN_LEGACY_SSGI.
+    std::ofstream(host / "Lighting.hlsl") << "#if defined(DEFERRED) && defined(SSGI)\n#endif\n";
+    std::ofstream(common / "Color.hlsli") << "namespace Color { float3 Albedo(float3 v) { return v; } float3 Diffuse(float3 v) { return v; } float VanillaNormalization() { return 1.0; } float3 RGBToYCoCg(float3 v) { return v; } static const float BRDFScale = 1.0; }\n";
     std::ofstream(common / "ColorManagement.hlsli") << R"(
 #include "Common/Color.hlsli"
 namespace Color { float3 Ambient(float3 v) { return v; } }
-namespace ColorManagement { float3 DiffuseToWorking(float3 v) { return v; } float3 SRGBToWorking(float3 v) { return v; } }
+namespace ColorManagement {
+    float3 DiffuseToWorking(float3 v) { return v; }
+    float3 SRGBToWorking(float3 v) { return v; }
+    float SRGBToWorking(float v) { return v; }
+}
+)";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    static const uint TonemapOwnerPostProcessing = 1;
+    static const uint TonemapOwnerPostProcessingFallback = 2;
+    cbuffer SharedData : register(b5) {
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float3 padMip;
+        float MipBias;
+        uint TonemapOwner;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+    };
+    float3 GetAmbient(float3 n) { return max(0, mul(DirectionalAmbient, float4(n, 1.0))); }
+}
+#endif
 )";
     std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_SSGI\n#error Stale AmbientCompositeCS.hlsl must not trigger SNAN_LEGACY_SSGI on CS 2.x\n#endif\n"
         << "#ifdef SNAN_LEGACY_CS_AMBIENT_COLOR\n#error Expected Color::Ambient detected in ColorManagement.hlsli\n#endif\n"
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto bottled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
     INFO(error);
-    REQUIRE(bottled.has_value());
+    REQUIRE(cs2Stale.has_value());
+    CHECK(warnings.empty());
+
+    // Open Shaders (dynamic Linear Lighting via Color::DiffuseToWorking) with stale AmbientCompositeCS.hlsl
+    // must likewise never enable SNAN_LEGACY_SSGI.
+    fs::remove(common / "ColorManagement.hlsli");
+    std::ofstream(common / "Color.hlsli") << R"(
+#define EPSILON_DIVISION 1e-6f
+namespace Color {
+    float3 DiffuseToWorking(float3 v) { return v; }
+    float3 AuthoredColor(float3 v) { return v; }
+    float3 Diffuse(float3 v) { return v; }
+    float3 Ambient(float3 v) { return v; }
+    float VanillaNormalization() { return 1.0; }
+    float3 RGBToYCoCg(float3 v) { return v; }
+    static const float BRDFScale = 1.0;
+}
+)";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float3 padMip;
+        float MipBias;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+    };
+    float3 GetAmbient(float3 n) { return max(0, mul(DirectionalAmbient, float4(n, 1.0))); }
+}
+#endif
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_SSGI\n#error Stale AmbientCompositeCS.hlsl must not trigger SNAN_LEGACY_SSGI on Open Shaders\n#endif\n"
+        << "#ifndef SNAN_DYNAMIC_LL\n#error Expected SNAN_DYNAMIC_LL for Open Shaders\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(openShadersStale.has_value());
     CHECK(warnings.empty());
 
     // An unrelated b5 layout with neither MipBias nor DirectionalAmbient must still be rejected.
@@ -3992,7 +4100,8 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         const auto shSwOnHash = read("NaniteShadowSwRaster=true").BenchmarkPreset();
         const auto shSwErrHash = read("NaniteShadowSwRaster=true\nNaniteShadowErrorTexels=2.5").BenchmarkPreset();
         const auto shVsmOnHash = read("NaniteVsmPageCache=true").BenchmarkPreset();
-        const auto shMvReservedHash = read("MultiViewCull=true").BenchmarkPreset();
+        const auto shMvOnHash = read("MultiViewCull=true").BenchmarkPreset();
+        const auto shMvErrHash = read("MultiViewCull=true\nNaniteShadowErrorTexels=2.0").BenchmarkPreset();
         CHECK(offHash == baseHash);
         CHECK(onHash != baseHash);
         CHECK(smOffHash == baseHash);
@@ -4011,8 +4120,8 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         CHECK(shSwErrHash != shSwOnHash);
         CHECK(shVsmOnHash != baseHash);
         CHECK(shSwOnHash != shVsmOnHash);
-        // Reserved M3 flag is still a no-op in M2 and must not perturb BenchmarkPreset yet.
-        CHECK(shMvReservedHash == baseHash);
+        CHECK(shMvOnHash != baseHash);
+        CHECK(shMvErrHash != shMvOnHash);
     }
     for (const auto& cfg : {read(""), read("NativeGrassLimit=aUtO ; live"), read("NativeGrassLimit=0", "AUTO"),
                             read("NativeGrassLimit=14500", "auto")}) {
@@ -4686,9 +4795,11 @@ TEST_CASE("ExcludeTrees skips FormType::Tree placements while keeping statics", 
     scan.worldspaceFormId = 60;
     scan.meshes = {{"meshes\\landscape\\trees\\pine01.nif", world::FormType::Tree},
                    {"meshes\\landscape\\rocks\\rock01.nif", world::FormType::Static}};
-    scan.instances = {{0x901, 0x820, 0, 60}, {0x902, 0x821, 1, 60}};
+    scan.instances = {{0x901, 0x820, 0, 60}, {0x902, 0x821, 1, 60}, {0x903, 0x822, 0, 60}};
     scan.instances[0].type = world::FormType::Tree;
     scan.instances[1].type = world::FormType::Static;
+    // A static reuses the first mesh. Its own placement type still wins.
+    scan.instances[2].type = world::FormType::Static;
     auto asset = viewer::GenerateProceduralAsset(viewer::ProceduralShape::Tower, 2u, 12u);
     for (auto& mat : asset.materials) mat.diffusePath = "textures\\valid.dds";
     folder.Save(scan, {asset, asset});
@@ -4700,8 +4811,10 @@ TEST_CASE("ExcludeTrees skips FormType::Tree placements while keeping statics", 
     viewer::Scene scene;
     std::string error;
     REQUIRE(folder.Load(scene, options, error));
-    REQUIRE(scene.instances.size() == 1);
+    REQUIRE(scene.instances.size() == 2);
     CHECK(scene.instances.front().formId == 0x902);
+    CHECK(scene.instances.back().formId == 0x903);
+    CHECK_FALSE(scene.instances.back().treePlacement);
 }
 
 TEST_CASE("Even overlapping NIF, base and REFR exclusions preserve all six SPAR quest trees", "[exclusions][quest-tree]") {
@@ -7844,6 +7957,21 @@ TEST_CASE("Config loads TreeSway, TreeSwayStrength, and CSSnowCover with bounds 
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("NGIO-NG checks the GrassConfig section using its SimpleIni settings", "[config][grass][ngio]") {
+    const std::string prefix = "[GrassConfig]\nExtend-grass-distance=true\nDynDOLOD-Grass-Mode=";
+    CHECK_FALSE(DetectNgioNgOverlap(prefix + "0").empty());
+    CHECK(DetectNgioNgOverlap(prefix + "1").empty());
+    CHECK(DetectNgioNgOverlap(prefix + "0x01").empty());
+    CHECK_FALSE(DetectNgioNgOverlap("[GrassConfig]\nDynDOLOD-Grass-Mode=2\n").empty());
+    CHECK_FALSE(DetectNgioNgOverlap(prefix + "1 ; comment").empty());
+    CHECK_FALSE(DetectNgioNgOverlap(prefix + "0\n[Debug]\nDynDOLOD-Grass-Mode=1").empty());
+    CHECK(DetectNgioNgOverlap("[Debug]\nDynDOLOD-Grass-Mode=2\n").empty());
+    CHECK_FALSE(DetectNgioNgOverlap(prefix + "0\nDynDOLODGrassMode=1").empty());
+    CHECK(DetectNgioNgOverlap("[GrassConfig]\nExtend-grass-distance=false\n").empty());
+    CHECK(DetectNgioNgOverlap(prefix + "0" + '\0').empty());
+    CHECK(DetectNgioNgOverlap("").empty());
+}
+
 TEST_CASE("DetectNgioExtendedGrassOverlap flags overlapping NGIO AE and SE configs only",
           "[config][grass][ngio]") {
     // NGIO AE (GrassControl.ini): mode 1 is safe (no extended native grass).
@@ -8182,6 +8310,39 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     nonRigid.rigid = false;
     CHECK_FALSE(ShapeEligible(nonRigid, true));
 
+    // Opt-in twoSided: allowed ONLY when allowTwoSided=true, still fail-closed on alpha/decal/parallax/pbr,
+    // and restricted strictly to Mountain / RockCliff categories.
+    ShapeEligibilityFlags twoSided = clean;
+    twoSided.twoSided = true;
+    CHECK_FALSE(ShapeEligible(twoSided, true, false));
+    CHECK(ShapeEligible(twoSided, true, true));
+    CHECK(ShapeEligible(twoSided, false, true));
+    for (auto unsafe : {&ShapeEligibilityFlags::alphaTest, &ShapeEligibilityFlags::alphaBlend,
+                        &ShapeEligibilityFlags::decal, &ShapeEligibilityFlags::parallax,
+                        &ShapeEligibilityFlags::truePbr, &ShapeEligibilityFlags::vertexAlpha,
+                        &ShapeEligibilityFlags::skinned, &ShapeEligibilityFlags::glowOrActiveEmit}) {
+        ShapeEligibilityFlags bad2s = twoSided;
+        bad2s.*unsafe = true;
+        CHECK_FALSE(ShapeEligible(bad2s, true, true));
+    }
+    using Cat = snan::skse::whitelist_census::StaticCategory;
+    CHECK(CategoryAllowsTwoSided(Cat::Mountain));
+    CHECK(CategoryAllowsTwoSided(Cat::RockCliff));
+    CHECK_FALSE(CategoryAllowsTwoSided(Cat::Architecture));
+    CHECK_FALSE(CategoryAllowsTwoSided(Cat::DungeonExt));
+    CHECK_FALSE(CategoryAllowsTwoSided(Cat::Other));
+
+    // Small-card 8 GB rock/cliff/mountain/glacier texture-path promotion classifier
+    CHECK(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\landscape\\mountains\\mountainslab01.dds"));
+    CHECK(snan::viewer::IsNearFieldCliffOrRockTexturePath("Textures/Landscape/Rocks/RockCliff02_n.dds"));
+    CHECK(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\dlc02\\landscape\\ashcliff01.dds"));
+    CHECK(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\landscape\\glaciers\\glacierice01.dds"));
+    CHECK_FALSE(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\architecture\\whiterun\\wrstonewall01.dds"));
+    CHECK_FALSE(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\landscape\\trees\\treepinebark01.dds"));
+    CHECK_FALSE(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\landscape\\mountains\\mtn_lod_0.dds"));
+    CHECK_FALSE(snan::viewer::IsNearFieldCliffOrRockTexturePath("textures\\effects\\rockdecal01.dds"));
+    CHECK_FALSE(snan::viewer::IsNearFieldCliffOrRockTexturePath(""));
+
     // Cooked parity: requires Matched + instanceCount > 0 + zero disallowed material flags
     snan::viewer::CookedPlacementQuery q{};
     q.status = S::Matched;
@@ -8203,7 +8364,13 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     CHECK(def.activeCellWhitelistScope == 1u);
     CHECK(def.activeCellWhitelistAllowEnvMap);
     CHECK(def.activeCellWhitelistMinRing == 1u);
+    CHECK_FALSE(def.activeCellWhitelistAllowTwoSided);
     const auto baseHash = def.BenchmarkPreset();
+
+    // Toggling ActiveCellWhitelistAllowTwoSided while ActiveCellWhitelist is OFF must not change BenchmarkPreset.
+    Config off2s = def;
+    off2s.activeCellWhitelistAllowTwoSided = true;
+    CHECK(off2s.BenchmarkPreset() == baseHash);
 
     Config on = def;
     on.activeCellWhitelist = true;
@@ -8214,6 +8381,9 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     Config onRing0 = on;
     onRing0.activeCellWhitelistMinRing = 0u;
     CHECK(onRing0.BenchmarkPreset() != on.BenchmarkPreset());
+    Config on2s = on;
+    on2s.activeCellWhitelistAllowTwoSided = true;
+    CHECK(on2s.BenchmarkPreset() != on.BenchmarkPreset());
 
     // Passive reference benchmark forces ActiveCellWhitelist and ActiveCellWhitelistCensus off
     on.activeCellWhitelistCensus = true;
@@ -8294,7 +8464,281 @@ TEST_CASE("NaniteRuntimeBackend M1 async shadow DAG build publishes flat immedia
     REQUIRE(backend.WaitForPendingShadowDagForTests());
     CHECK(backend.IsShadowDagMode());
 
+    // 4. Live rapid-fire toggles of SW / VSM / MultiView / DistantSun prepare & install ALL shaders off-thread!
+    CHECK_FALSE(backend.HasShadowSwShadersForTests());
+    CHECK_FALSE(backend.HasShadowVsmShadersForTests());
+    CHECK_FALSE(backend.HasShadowMultiViewShadersForTests());
+    CHECK_FALSE(backend.HasSunDagShadersForTests());
+    backend.OnShadowModeChanged(true, false, true, false);
+    backend.OnShadowModeChanged(true, true, true, false);
+    backend.OnShadowModeChanged(true, true, true, true);
+    REQUIRE(backend.WaitForPendingShadowDagForTests());
+    CHECK(backend.HasShadowSwShadersForTests());
+    CHECK(backend.HasShadowVsmShadersForTests());
+    CHECK(backend.HasShadowMultiViewShadersForTests());
+    CHECK(backend.HasSunDagShadersForTests());
+
     backend.OnActiveShadowSceneCleared();
     CHECK_FALSE(backend.IsShadowBatcherReady());
     backend.OnShutdown();
+}
+
+TEST_CASE("ShadowRebuildDebounce coalesces cell-crossing bursts and flushes immediate transitions without delay",
+          "[shadow-debounce]") {
+    using snan::skse::shadow::ShadowRebuildDebounce;
+
+    // 1. Initial dirty state is immediate (startup / first enable).
+    ShadowRebuildDebounce db;
+    CHECK(db.IsPending());
+    CHECK(db.IsImmediatePending());
+    std::uint32_t coalesced = 99u;
+    CHECK(db.ConsumeReady(18u, 90u, &coalesced));
+    CHECK(coalesced == 0u);
+    CHECK_FALSE(db.IsPending());
+    CHECK_FALSE(db.IsImmediatePending());
+
+    // 2. Simulate 7 consecutive TESCellAttachDetach / TESCellFullyLoaded events across a cell crossing
+    //    spaced 4 frames apart (like Nolvus 16->17->18->20->21->24->25): must coalesce into ONE rebuild!
+    int rebuilds = 0;
+    std::uint32_t lastCoalesced = 0u;
+    for (int frame = 0; frame < 60; ++frame) {
+        if (frame <= 24 && frame % 4 == 0) {
+            db.MarkCellEvent();
+            CHECK_FALSE(db.IsImmediatePending()); // debounced cell events must NOT disable live batching!
+        }
+        std::uint32_t c = 0u;
+        if (db.ConsumeReady(18u, 90u, &c)) {
+            ++rebuilds;
+            lastCoalesced = c;
+            CHECK(frame == 24 + 18); // fires exactly 18 quiet frames after the 7th event!
+        }
+    }
+    CHECK(rebuilds == 1);
+    CHECK(lastCoalesced == 6u); // 7 events -> 1 rebuild (6 coalesced)
+
+    // 3. Explicit worldspace / interior / config scene change flushes immediately on the very next frame!
+    db.MarkCellEvent();
+    CHECK_FALSE(db.ConsumeReady(18u, 90u));
+    db.MarkImmediate();
+    CHECK(db.IsImmediatePending());
+    CHECK(db.ConsumeReady(18u, 90u));
+    CHECK_FALSE(db.IsPending());
+
+    // 4. Max wait cap prevents starvation under continuous high-speed cell events.
+    int cappedRebuilds = 0;
+    for (int frame = 0; frame < 100; ++frame) {
+        if (frame % 5 == 0) {
+            db.MarkCellEvent();
+        }
+        if (db.ConsumeReady(18u, 45u)) {
+            ++cappedRebuilds;
+        }
+    }
+    CHECK(cappedRebuilds == 2); // flushes at frame 45 and frame 91 instead of starving!
+}
+
+TEST_CASE("BoundedGeoCache reuses geometry, drops detached pins immediately on prune, and enforces byte/entry caps",
+          "[shadow-geo-cache]") {
+    using snan::skse::shadow::BoundedGeoCache;
+    using snan::skse::shadow::DecodedShadowGeometry;
+
+    struct Key {
+        std::uint64_t vb{}, ib{};
+        bool needUV{};
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            return static_cast<std::size_t>(k.vb * 1315423911ull ^ (k.ib << 7u) ^ static_cast<std::uint64_t>(k.needUV));
+        }
+    };
+    auto makeGeo = [](std::size_t verts, std::size_t tris) {
+        DecodedShadowGeometry g;
+        g.vertices.resize(verts);
+        g.indices.resize(tris * 3u);
+        g.localSphere = {0.f, 0.f, 0.f, 10.f};
+        return g;
+    };
+
+    BoundedGeoCache<Key, std::shared_ptr<int>, KeyHash> cache(/*maxEntries=*/4u, /*maxBytes=*/2048u);
+
+    auto pinA = std::make_shared<int>(1);
+    auto pinB = std::make_shared<int>(2);
+    auto pinC = std::make_shared<int>(3);
+
+    // Gen 1: populate A and B (both strongly pinned -> use_count == 2).
+    cache.BeginGeneration();
+    REQUIRE(cache.Find({1u, 10u, false}) == nullptr);
+    REQUIRE(cache.Insert({1u, 10u, false}, pinA, makeGeo(10u, 8u)) != nullptr);
+    REQUIRE(cache.Insert({2u, 20u, false}, pinB, makeGeo(10u, 8u)) != nullptr);
+    CHECK(cache.Size() == 2u);
+    CHECK(pinA.use_count() == 2);
+    CHECK(pinB.use_count() == 2);
+    // Distinct needUV key must NOT collide with UV-less entry!
+    CHECK(cache.Find({1u, 10u, true}) == nullptr);
+    CHECK(cache.PruneUnseen() == 0u);
+
+    // Gen 2: A stays in active grid (cache hit!), B detached (unseen), C attaches -> PruneUnseen drops B immediately!
+    cache.BeginGeneration();
+    const auto* hitA = cache.Find({1u, 10u, false});
+    REQUIRE(hitA != nullptr);
+    CHECK(hitA->vertices.size() == 10u);
+    REQUIRE(cache.Insert({3u, 30u, false}, pinC, makeGeo(12u, 10u)) != nullptr);
+    CHECK(cache.PruneUnseen() == 1u);
+    CHECK(cache.Size() == 2u);
+    CHECK(pinA.use_count() == 2);
+    CHECK(pinB.use_count() == 1); // detached cell GPU buffer pin released immediately!
+    CHECK(pinC.use_count() == 2);
+
+    // Cap enforcement & non-thrashing over-cap behavior (Opus M4 regression):
+    // Even at 1.25x and 2.0x capacity, repeated rebuilds MUST keep >= cap/scene hit rate (never 0%!).
+    cache.Clear();
+    CHECK(pinA.use_count() == 1);
+    CHECK(pinC.use_count() == 1);
+    {
+        // Cap = 4 entries / 2048 bytes; each mesh is ~592 bytes (3 fit under 2048 bytes).
+        // Simulate a 6-mesh scene (2.0x cap) rebuilt 3 times in the same scan order.
+        std::vector<std::shared_ptr<int>> pins;
+        for (int i = 0; i < 6; ++i) pins.push_back(std::make_shared<int>(100 + i));
+        for (int gen = 0; gen < 3; ++gen) {
+            cache.BeginGeneration();
+            int hits = 0;
+            for (std::uint64_t i = 0; i < 6; ++i) {
+                const Key k{100u + i, 200u + i, false};
+                if (cache.Find(k) != nullptr) {
+                    ++hits;
+                } else {
+                    (void)cache.Insert(k, pins[i], makeGeo(20u, 16u));
+                }
+                CHECK(cache.Bytes() <= 2048u);
+                CHECK(cache.Size() <= 4u);
+            }
+            (void)cache.PruneUnseen();
+            if (gen >= 1) {
+                CHECK(hits == 3); // 3/6 = 50% hit rate preserved every rebuild (never drops to 0%!)
+            }
+        }
+        // Detach mesh 0, attach mesh 6 -> PruneUnseen immediately frees slot 0 for mesh 6 on next rebuild!
+        cache.BeginGeneration();
+        for (std::uint64_t i = 1; i < 7; ++i) {
+            const Key k{100u + i, 200u + i, false};
+            if (!cache.Find(k))
+                (void)cache.Insert(k, std::make_shared<int>(200 + static_cast<int>(i)), makeGeo(20u, 16u));
+        }
+        CHECK(cache.PruneUnseen() == 1u);
+        CHECK(pins[0].use_count() == 1); // detached pin released immediately!
+    }
+
+    // Clear releases every remaining pin immediately (worldspace change / shutdown).
+    cache.Clear();
+    CHECK(cache.Size() == 0u);
+    CHECK(cache.Bytes() == 0u);
+}
+
+TEST_CASE("Config LockBenchmarkMode clears all 4 Track A shadow flags and MultiViewCull participates in BenchmarkPreset",
+          "[config][shadow-m3]") {
+    Config def;
+    CHECK_FALSE(def.naniteShadowLod);
+    CHECK_FALSE(def.naniteShadowSwRaster);
+    CHECK_FALSE(def.naniteVsmPageCache);
+    CHECK_FALSE(def.multiViewCull);
+    const auto baseHash = def.BenchmarkPreset();
+
+    Config mv = def;
+    mv.multiViewCull = true;
+    CHECK(mv.BenchmarkPreset() != baseHash);
+    Config mvErr = mv;
+    mvErr.naniteShadowErrorTexels = 2.0f;
+    CHECK(mvErr.BenchmarkPreset() != mv.BenchmarkPreset());
+
+    Config all = def;
+    all.naniteShadowLod = true;
+    all.naniteShadowSwRaster = true;
+    all.naniteVsmPageCache = true;
+    all.multiViewCull = true;
+    all.LockBenchmarkMode(true);
+    CHECK_FALSE(all.naniteShadowLod);
+    CHECK_FALSE(all.naniteShadowSwRaster);
+    CHECK_FALSE(all.naniteVsmPageCache);
+    CHECK_FALSE(all.multiViewCull);
+    CHECK(all.BenchmarkPreset() == baseHash);
+}
+
+TEST_CASE("ResolveShadowDepthTargetIndex and CanDeferMultiViewCascade handle kSHADOWMAPS_ESRAM, array slices, sub-quadrants, and ENB guard",
+          "[shadow-m3][shadow-m3-defer]") {
+    using snan::skse::shadow::CanDeferMultiViewCascade;
+    using snan::skse::shadow::MultiViewDeferCheck;
+    using snan::skse::shadow::MultiViewDeferredSlot;
+    using snan::skse::shadow::ResolveShadowDepthTargetIndex;
+
+    constexpr std::int32_t kEsram = 2;      // RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS_ESRAM
+    constexpr std::int32_t kShadowMaps = 4; // RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS
+    constexpr std::int32_t kTotalSse = 12;
+
+    // 1. Target index resolution: directional descriptor uses kSHADOWMAPS_ESRAM (2), local uses kSHADOWMAPS (4).
+    CHECK(ResolveShadowDepthTargetIndex(true, kEsram, true, kEsram, kShadowMaps, kTotalSse) == kEsram);
+    CHECK(ResolveShadowDepthTargetIndex(true, kShadowMaps, false, kEsram, kShadowMaps, kTotalSse) == kShadowMaps);
+    CHECK(ResolveShadowDepthTargetIndex(false, -1, true, kEsram, kShadowMaps, kTotalSse) == kEsram);
+    CHECK(ResolveShadowDepthTargetIndex(false, -1, false, kEsram, kShadowMaps, kTotalSse) == kShadowMaps);
+    // Out-of-bounds matched descriptor target must fail safely (-1 -> matchesDescriptorTarget=false).
+    CHECK(ResolveShadowDepthTargetIndex(true, -1, true, kEsram, kShadowMaps, kTotalSse) == -1);
+    CHECK(ResolveShadowDepthTargetIndex(true, kTotalSse, true, kEsram, kShadowMaps, kTotalSse) == -1);
+    CHECK(ResolveShadowDepthTargetIndex(true, 99, true, kEsram, kShadowMaps, kTotalSse) == -1);
+
+    const int dummyTexA = 1;
+    const int dummyTexB = 2;
+
+    // 2. Non-ENB 4-slice Texture2DArray on kSHADOWMAPS_ESRAM (e.g. 2048x2048 slices 0..3): all 4 defer!
+    std::vector<MultiViewDeferredSlot> slots;
+    for (std::uint32_t slice = 0; slice < 4u; ++slice) {
+        MultiViewDeferCheck c{};
+        c.isDirectional = true;
+        c.multiViewEnabled = true;
+        c.matchesDescriptorTarget = true;
+        c.isSingleArraySliceTarget = true;
+        c.resource = &dummyTexA;
+        c.firstSlice = slice;
+        c.rect = {0, 0, 2048, 2048};
+        REQUIRE(CanDeferMultiViewCascade(c, slots));
+        slots.push_back({c.resource, c.firstSlice, c.rect});
+    }
+    // 5th cascade exceeds maxDeferred (4), and duplicate slice overlaps.
+    {
+        MultiViewDeferCheck c5{true, true, false, false, true, false, true, &dummyTexA, 4u, {0, 0, 2048, 2048}};
+        CHECK_FALSE(CanDeferMultiViewCascade(c5, slots));
+        std::span<const MultiViewDeferredSlot> firstTwo{slots.data(), 2u};
+        MultiViewDeferCheck dupSlice{true, true, false, false, true, false, true, &dummyTexA, 1u, {0, 0, 2048, 2048}};
+        CHECK_FALSE(CanDeferMultiViewCascade(dupSlice, firstTwo));
+    }
+
+    // 3. Non-ENB 2x2 2D atlas proper sub-quadrants on slice 0: all 4 defer, overlapping rect rejected.
+    slots.clear();
+    const std::array<snan::skse::shadow::MultiViewRect, 4> quads{{
+        {0, 0, 1024, 1024},
+        {1024, 0, 2048, 1024},
+        {0, 1024, 1024, 2048},
+        {1024, 1024, 2048, 2048},
+    }};
+    for (const auto& q : quads) {
+        MultiViewDeferCheck c{true, true, false, false, true, true, false, &dummyTexB, 0u, q};
+        REQUIRE(CanDeferMultiViewCascade(c, slots));
+        slots.push_back({c.resource, c.firstSlice, c.rect});
+    }
+    {
+        std::span<const MultiViewDeferredSlot> firstOne{slots.data(), 1u};
+        MultiViewDeferCheck overlap{true, true, false, false, true, true, false, &dummyTexB, 0u, {512, 512, 1536, 1536}};
+        CHECK_FALSE(CanDeferMultiViewCascade(overlap, firstOne));
+    }
+
+    // 4. ENB guard, single-slice full-DSV target, mismatched target, non-directional, nested, disabled, null resource.
+    MultiViewDeferCheck base{true, true, false, false, true, false, true, &dummyTexA, 0u, {0, 0, 2048, 2048}};
+    CHECK(CanDeferMultiViewCascade(base, {}));
+    { auto c = base; c.isEnb = true; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.isSingleArraySliceTarget = false; c.isProperSubRect = false; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.matchesDescriptorTarget = false; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.isDirectional = false; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.multiViewEnabled = false; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.isNestedCascade = true; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.resource = nullptr; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+    { auto c = base; c.rect = {0, 0, 0, 2048}; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
 }

@@ -278,6 +278,9 @@ class IRuntimeNaniteBackend {
     // True when the next poll has something to do. Activation draws the window glow atlas,
     // so the caller must keep the game's pipeline state safe around that poll.
     virtual bool HasPendingDataset() const { return false; }
+    // True when an active <=8 GB exterior needs an atlas reload after a live setting/fallback change
+    // (e.g. toggling ActiveCellWhitelist or StreamedMaterials fallback on SmallCards). Always false on >8 GB GPUs.
+    virtual bool NeedsAtlasReload(const Config&) const { return false; }
     // True after resuming a verified exterior dataset until the first exterior
     // main pass runs, authorizing frame-1 suppression across post-load fades.
     virtual bool IsResumedReady() const { return false; }
@@ -306,7 +309,13 @@ class IRuntimeNaniteBackend {
                                             bool /*useDag*/ = false) {}
     virtual void OnActiveShadowSceneCleared() {}
     virtual void OnShadowInstanceEvicted(std::uint32_t) {}
+    virtual void OnShadowModeChanged(bool /*wantDag*/, bool /*wantSw*/, bool /*wantVsm*/, bool /*wantMv*/) {}
     virtual void OnRenderShadowCascade(const ShadowCascadeSnapshot&) {}
+    virtual void OnRenderShadowCascadesMultiView(std::span<const ShadowCascadeSnapshot> cascades) {
+        for (const auto& c : cascades) {
+            OnRenderShadowCascade(c);
+        }
+    }
     // Return a slice in the currently bound diffuse atlas. Zero keeps that cutout in vanilla.
     virtual std::uint32_t ResolveShadowDiffuseAtlasSlice(std::string_view) const { return 0; }
     virtual bool IsShadowBatcherReady() const { return false; }

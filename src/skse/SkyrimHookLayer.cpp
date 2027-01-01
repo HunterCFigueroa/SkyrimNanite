@@ -393,12 +393,50 @@ struct EnbLighting {
     EnbFrame::GetState state{};
     EnbFrame frame;
     std::optional<ExteriorPreset> preset;
+    bool probed{};
+    bool presetLoadAttempted{};
     bool reported{};
     std::uint32_t lastLoggedWeather{};
 
-    void Configure(const Config& config, bool preserveActive = false) {
+    void LoadPresetOnDemand() {
+        presetLoadAttempted = true;
+        if (!owner) return;
+        state = reinterpret_cast<EnbFrame::GetState>(::GetProcAddress(owner.get(), "ENBGetState"));
+        std::array<wchar_t, 32768> exe{};
+        const auto len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (state && len && len < exe.size())
+            preset = ExteriorPreset::Load(std::filesystem::path(exe.data()).parent_path() / L"enbseries.ini");
+    }
+
+    void Configure(const Config& config, bool preserveActive = false, bool reloadExternalPresets = true) {
         const bool prevActive = preserveActive && frame.active;
+        if (probed && !reloadExternalPresets && owner && parameter) {
+            // Avoid re-enumerating modules and re-parsing 100+ ENB weather .ini files on unrelated
+            // Shift+Home panel toggles (170-185 ms render-thread stall). Explicit F8 reload passes
+            // reloadExternalPresets=true to pick up edited ENB preset files from disk.
+            frame = {};
+            frame.active = prevActive;
+            if (!preserveActive) {
+                reported = false;
+                lastLoggedWeather = 0;
+            }
+            if (!config.enbLighting) {
+                state = {};
+                preset.reset();
+                presetLoadAttempted = false;
+                reported = false;
+                lastLoggedWeather = 0;
+                return;
+            }
+            if (!presetLoadAttempted) {
+                LoadPresetOnDemand();
+                spdlog::info("[Exterior] Loaded ENB lighting preset on demand. Saved lighting={} weather presets={}",
+                             bool(preset), preset ? preset->WeatherPresetCount() : 0);
+            }
+            return;
+        }
         *this = {};
+        probed = true;
         frame.active = prevActive;
         // Always probe ENB's UseEffect state when ENB is loaded so deferred fog
         // repair knows whether ENB owns ISSAOCompositeFog, even if ENBLighting is off.
@@ -419,13 +457,8 @@ struct EnbLighting {
                 if (sdk < 1002 || sdk >= 2000) continue;
                 parameter = reinterpret_cast<EnbFrame::GetParameter>(::GetProcAddress(module, "ENBGetParameter"));
                 if (!parameter) continue;
-                if (config.enbLighting) {
-                    state = reinterpret_cast<EnbFrame::GetState>(::GetProcAddress(module, "ENBGetState"));
-                    std::array<wchar_t, 32768> exe{};
-                    const auto len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-                    if (state && len && len < exe.size())
-                        preset = ExteriorPreset::Load(std::filesystem::path(exe.data()).parent_path() / L"enbseries.ini");
-                }
+                if (config.enbLighting)
+                    LoadPresetOnDemand();
                 spdlog::info("[Exterior] Found ENB SDK {}. Saved lighting={} weather presets={}", sdk,
                              bool(preset), preset ? preset->WeatherPresetCount() : 0);
                 return;
@@ -596,20 +629,50 @@ struct HandoffGeometry {
     }
 };
 
-// SetupAndDrawPass may run on workers. Swap the complete set and its pins
-// together, releasing the old pins outside the lock on the frame thread.
+// SetupAndDrawPass may run on workers, while Replace() runs exclusively on the
+// render thread. Store a sorted flat address array so render-thread Draw()
+// lookups run lock-free with O(log N) cache-local search (and a fast pointer
+// range reject), while off-thread draw workers take the shared_lock. Old pins
+// are released outside the lock on the render thread.
 struct HandoffSuppression {
     mutable std::shared_mutex gate;
-    HandoffGeometry current;
-    bool Contains(const RE::BSGeometry* shape) const {
+    std::vector<std::uintptr_t> sortedPtrs;
+    std::vector<RE::NiPointer<RE::BSGeometry>> pins;
+    std::uintptr_t minPtr{UINTPTR_MAX};
+    std::uintptr_t maxPtr{0};
+    std::atomic<DWORD> writerThread{};
+
+    bool Contains(const RE::BSGeometry* shape, bool onRenderThread) const noexcept {
+        if (!shape) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(shape);
+        auto lookup = [&]() noexcept -> bool {
+            if (sortedPtrs.empty() || addr < minPtr || addr > maxPtr) return false;
+            return std::binary_search(sortedPtrs.begin(), sortedPtrs.end(), addr);
+        };
+        if (onRenderThread && writerThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
+            return lookup();
         const std::shared_lock lock(gate);
-        return current.shapes.contains(shape);
+        return lookup();
     }
     void Replace(HandoffGeometry next) {
-        const LockScope breadcrumb("handoff");
-        const std::unique_lock lock(gate);
-        current.shapes.swap(next.shapes);
-        current.pins.swap(next.pins);
+        std::vector<std::uintptr_t> nextPtrs;
+        nextPtrs.reserve(next.shapes.size());
+        for (const RE::BSGeometry* s : next.shapes)
+            if (s) nextPtrs.push_back(reinterpret_cast<std::uintptr_t>(s));
+        std::sort(nextPtrs.begin(), nextPtrs.end());
+        nextPtrs.erase(std::unique(nextPtrs.begin(), nextPtrs.end()), nextPtrs.end());
+        const std::uintptr_t nextMin = nextPtrs.empty() ? UINTPTR_MAX : nextPtrs.front();
+        const std::uintptr_t nextMax = nextPtrs.empty() ? 0u : nextPtrs.back();
+        const DWORD tid = ::GetCurrentThreadId();
+        {
+            const LockScope breadcrumb("handoff");
+            const std::unique_lock lock(gate);
+            writerThread.store(tid, std::memory_order_relaxed);
+            sortedPtrs.swap(nextPtrs);
+            pins.swap(next.pins);
+            minPtr = nextMin;
+            maxPtr = nextMax;
+        }
     }
 };
 
@@ -750,8 +813,12 @@ struct Runtime {
     HandoffSuppression whitelistSuppressed;
     std::atomic<bool> whitelistSuppressActive{};
     std::vector<std::uint32_t> whitelistFormIds;
-    std::unordered_set<std::uint32_t> whitelistFormSet;
     std::vector<std::uint32_t> whitelistLiveNativeFormIds;
+    std::uint64_t liveNativeVersion{};
+    std::uint64_t whitelistVersion{};
+    std::uint64_t whitelistFilteredLiveVer{UINT64_MAX};
+    std::uint64_t whitelistFilteredWlVer{UINT64_MAX};
+    bool whitelistOverlapsLiveNative{};
     whitelist::Options whitelistBuiltOpts{};
     whitelist::BuildStats whitelistStats{};
     std::uint32_t whitelistWorldId{};
@@ -765,6 +832,8 @@ struct Runtime {
     std::uint64_t whitelistLogStartNormal{};
     std::uint64_t whitelistLogStartDepth{};
     ActiveStaticShadowRegistry shadowRegistry;
+    shadow::ShadowRebuildDebounce shadowDebounce{};
+    std::uint64_t lastShadowCellSeq{};
     PerfWindow perf;
     bool shadowHooksInstalled{}, frustumHookInstalled{}, parabolicHookInstalled{};
     bool shadowScenePublished{}, exteriorFrame{}, shadowFrame{}, inInterior{}, lastDatasetReady{};
@@ -824,7 +893,8 @@ std::atomic<bool> freezeHandoffOnLoad{};
 // The renderer can consume resetPending while the old save is still visible.
 // Block parent reads until SKSE completes the load, including failed loads.
 std::atomic<bool> parentLoadPending{};
-std::atomic<bool> shadowRegistryDirty{true};
+std::atomic<bool> shadowImmediateDirty{true};
+std::atomic<std::uint64_t> shadowCellEventSeq{0};
 std::atomic<DWORD> renderThread{};
 DWORD startupThread{};
 std::atomic<bool> loadingMenuOpen{};
@@ -905,7 +975,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
                 cellsDirty.store(true);
                 liveNativeRefsDirty.store(true);
                 whitelistDirty.store(true, std::memory_order_relaxed);
-                shadowRegistryDirty.store(true);
+                shadowImmediateDirty.store(true, std::memory_order_release);
             }
         }
         // The next owner frame confirms the current pause state before rearming.
@@ -930,7 +1000,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         whitelistDirty.store(true, std::memory_order_relaxed);
-        shadowRegistryDirty.store(true);
+        shadowCellEventSeq.fetch_add(1u, std::memory_order_release);
         return RE::BSEventNotifyControl::kContinue;
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent* ev,
@@ -941,7 +1011,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         whitelistDirty.store(true, std::memory_order_relaxed);
-        shadowRegistryDirty.store(true);
+        shadowCellEventSeq.fetch_add(1u, std::memory_order_release);
         return RE::BSEventNotifyControl::kContinue;
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* ev,
@@ -955,7 +1025,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
     }
 } events;
 
-void ReadConfig() {
+void ReadConfig(bool reloadExternalPresets = false) {
     if (auto config = Config::Load(runtime.startup.ini, runtime.startup.own, runtime.startup.environment)) {
         if (!runtime.passive.has_value()) {
             runtime.passive = config->benchmarkReferenceOnly;
@@ -996,17 +1066,36 @@ void ReadConfig() {
             spdlog::warn("[Milestone3] CompactStreamingPool is fixed at device creation. Restart to change it.");
             config->compactStreamingPool = runtime.compactPoolAtStart;
         }
-        const bool shadowChanged = config->enableShadowCascadeBatching != runtime.settings.enableShadowCascadeBatching ||
-                                   config->enablePointSpotShadowBatching != runtime.settings.enablePointSpotShadowBatching ||
-                                   config->shadowBatchIncludeTrees != runtime.settings.shadowBatchIncludeTrees ||
-                                   config->shadowBatchIncludeAlphaTest != runtime.settings.shadowBatchIncludeAlphaTest ||
-                                   config->naniteShadowLod != runtime.settings.naniteShadowLod ||
-                                   config->naniteShadowSwRaster != runtime.settings.naniteShadowSwRaster ||
-                                   config->naniteVsmPageCache != runtime.settings.naniteVsmPageCache;
-        if (shadowChanged) {
-            shadowRegistryDirty.store(true);
+        const bool oldUsesDag = runtime.settings.naniteShadowLod ||
+                                runtime.settings.naniteShadowSwRaster ||
+                                runtime.settings.naniteVsmPageCache ||
+                                runtime.settings.multiViewCull;
+        const bool newUsesDag = config->naniteShadowLod ||
+                                config->naniteShadowSwRaster ||
+                                config->naniteVsmPageCache ||
+                                config->multiViewCull;
+        const bool shadowSceneChanged =
+            config->enableShadowCascadeBatching != runtime.settings.enableShadowCascadeBatching ||
+            config->enablePointSpotShadowBatching != runtime.settings.enablePointSpotShadowBatching ||
+            config->shadowBatchIncludeTrees != runtime.settings.shadowBatchIncludeTrees ||
+            config->shadowBatchIncludeAlphaTest != runtime.settings.shadowBatchIncludeAlphaTest ||
+            (oldUsesDag != newUsesDag);
+        const bool shadowModeChanged =
+            config->naniteShadowLod != runtime.settings.naniteShadowLod ||
+            config->naniteShadowSwRaster != runtime.settings.naniteShadowSwRaster ||
+            config->naniteVsmPageCache != runtime.settings.naniteVsmPageCache ||
+            config->multiViewCull != runtime.settings.multiViewCull;
+        if (shadowSceneChanged) {
+            shadowImmediateDirty.store(true, std::memory_order_release);
             runtime.perf.Reset(filteredShadowDraws.load(std::memory_order_relaxed),
                                filteredLocalShadowDraws.load(std::memory_order_relaxed));
+        } else if (shadowModeChanged) {
+            runtime.perf.Reset(filteredShadowDraws.load(std::memory_order_relaxed),
+                               filteredLocalShadowDraws.load(std::memory_order_relaxed));
+        }
+        if ((shadowSceneChanged || shadowModeChanged) && runtime.haveDevice && runtime.backend) {
+            runtime.backend->OnShadowModeChanged(newUsesDag, config->naniteShadowSwRaster,
+                                                 config->naniteVsmPageCache, config->multiViewCull);
         }
         const bool wasEnabled = runtime.settings.enabled;
         if (lateReady.load() && config->virtualTerrain && !terrain::Installed()) {
@@ -1030,7 +1119,7 @@ void ReadConfig() {
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
         if (!config->enabled || config->benchmarkReferenceOnly || !wasEnabled)
             runtime.photoMode.Reset();
-        runtime.enb.Configure(*config, !fogPolicyChanged);
+        runtime.enb.Configure(*config, !fogPolicyChanged, reloadExternalPresets);
         runtime.lighting.Retry();
         if (fogPolicyChanged) verifiedFog = {};
         shadowMaskFrame = UINT64_MAX;
@@ -1059,7 +1148,7 @@ void SaveChoices(const SettingsPanel::Result& result) {
     for (const auto& change : result.changes) spdlog::info("[Panel] {} = {}", change.key, change.value);
     const bool enabled = runtime.settings.enabled;
     const auto debugMode = runtime.settings.debugMode;
-    ReadConfig();
+    ReadConfig(false);
     // Preserve the session switches when saving unrelated choices.
     runtime.settings.enabled = enabled;
     if (!result.reset) runtime.settings.debugMode = debugMode;
@@ -1202,14 +1291,14 @@ bool PollHotkeys() {
                     std::format("SkyrimNanite debug mode {}", runtime.settings.debugMode).c_str());
             } else if (i == 2) {
                 spdlog::info("[Hotkey] frame {} F8 -> reload INI", runtime.frameNumber);
-                ReadConfig();
+                ReadConfig(true);
                 auto* hotkeyUi = RE::UI::GetSingleton();
                 const bool consoleOpen = hotkeyUi && hotkeyUi->IsMenuOpen(RE::Console::MENU_NAME);
                 const bool msgboxOpen = hotkeyUi && hotkeyUi->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME);
                 spdlog::info("[Hotkey] active settings enabled={} distantFX={} waterRepair={} terrainShadows={} "
                              "syncMainCopies={} preserveNativeDepthTies={} wideDetail={} predictiveStreaming={} "
                              "sw={} swMasked={} unifiedVis={} streamMat={} gpuBvh={} compactPool={} wl={} wlScope={} "
-                             "wlEnv={} wlRing={} wlCensus={} console={} msgbox={}",
+                             "wlEnv={} wlRing={} wl2Sided={} wlCensus={} console={} msgbox={}",
                              runtime.settings.enabled, runtime.settings.enableDistantFx,
                              runtime.settings.repairWaterHorizon, runtime.settings.terrainShadows,
                              runtime.settings.syncMainCopies, runtime.settings.preserveNativeDepthTies,
@@ -1219,6 +1308,7 @@ bool PollHotkeys() {
                              runtime.settings.gpuBvhCull, runtime.settings.compactStreamingPool,
                              runtime.settings.activeCellWhitelist, runtime.settings.activeCellWhitelistScope,
                              runtime.settings.activeCellWhitelistAllowEnvMap, runtime.settings.activeCellWhitelistMinRing,
+                             runtime.settings.activeCellWhitelistAllowTwoSided,
                              runtime.settings.activeCellWhitelistCensus, consoleOpen, msgboxOpen);
                 if (runtime.settings.debugMode)
                     spdlog::info("[Hotkey] view={} split={} featherPx={} sweep={} softwareRaster={}", runtime.settings.debugMode,
@@ -1532,8 +1622,11 @@ void ClearActiveCellWhitelist() {
         if (auto logger = spdlog::default_logger()) logger->flush();
     }
     runtime.whitelistFormIds.clear();
-    runtime.whitelistFormSet.clear();
     runtime.whitelistLiveNativeFormIds.clear();
+    ++runtime.whitelistVersion;
+    runtime.whitelistFilteredLiveVer = UINT64_MAX;
+    runtime.whitelistFilteredWlVer = UINT64_MAX;
+    runtime.whitelistOverlapsLiveNative = false;
     runtime.whitelistStats = {};
     runtime.whitelistWorldId = 0;
     runtime.whitelistSceneGen = 0;
@@ -1630,6 +1723,7 @@ void ClearLiveNativeRefs() {
     runtime.lastEarly = runtime.lastHeld = 0;
     runtime.liveNativeFormIds.clear();
     runtime.handoffLiveNativeFormIds.clear();
+    ++runtime.liveNativeVersion;
     runtime.liveNativeWorldId = 0;
     runtime.liveNativeCenter.reset();
     runtime.liveNativeHandoffMode = 0;
@@ -1785,6 +1879,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
 
     runtime.liveNativeFormIds.swap(allLive);
     runtime.handoffLiveNativeFormIds.swap(handoffLive);
+    ++runtime.liveNativeVersion;
     runtime.liveNativeWorldId = worldId;
     runtime.liveNativeCenter = curCenter;
     runtime.liveNativeHandoffMode = effectiveHandoff;
@@ -2118,6 +2213,7 @@ void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid
         runtime.settings.activeCellWhitelistScope,
         runtime.settings.activeCellWhitelistAllowEnvMap,
         runtime.settings.activeCellWhitelistMinRing,
+        runtime.settings.activeCellWhitelistAllowTwoSided,
     };
     const auto curCenter = GridCenter(*grid);
     const std::uint32_t worldId = world->GetFormID();
@@ -2164,8 +2260,11 @@ void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid
             const bool wasActive = runtime.whitelistSuppressActive.exchange(false, std::memory_order_release);
             if (wasActive) runtime.whitelistSuppressed.Replace({});
             runtime.whitelistFormIds.clear();
-            runtime.whitelistFormSet.clear();
             runtime.whitelistLiveNativeFormIds.clear();
+            ++runtime.whitelistVersion;
+            runtime.whitelistFilteredLiveVer = UINT64_MAX;
+            runtime.whitelistFilteredWlVer = UINT64_MAX;
+            runtime.whitelistOverlapsLiveNative = false;
             runtime.whitelistStats = built.stats;
             runtime.whitelistBuiltEmpty = true;
             if (wasActive || optsChanged || centerChanged) {
@@ -2180,7 +2279,7 @@ void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid
 
         next.shapes = std::move(built.shapes);
         runtime.whitelistFormIds = std::move(built.formIds);
-        runtime.whitelistFormSet = std::move(built.formSet);
+        ++runtime.whitelistVersion;
         runtime.whitelistStats = built.stats;
         runtime.whitelistBuiltEmpty = false;
         runtime.whitelistSuppressed.Replace(std::move(next));
@@ -2193,10 +2292,10 @@ void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid
         const int refDelta = static_cast<int>(built.stats.refsAdmitted) - static_cast<int>(prevRefs);
         if (!wasActive || optsChanged || centerChanged || std::abs(refDelta) >= 5) {
             spdlog::info(
-                "[Whitelist] frame={} active=true scope={} allowEnv={} minRing={} buildMs={:.2f} refs={} (sky={}) shapes={} "
+                "[Whitelist] frame={} active=true scope={} allowEnv={} minRing={} allow2Sided={} buildMs={:.2f} refs={} (sky={}) shapes={} "
                 "scanned={} rejCooked={} rejShape={} cat(mtn={},rock={},arch={},dng={},oth={}) "
                 "zone(r0={},r1={},r2={},sky={})",
-                runtime.frameNumber, opts.scope, opts.allowEnvMap, opts.minRing, buildMs,
+                runtime.frameNumber, opts.scope, opts.allowEnvMap, opts.minRing, opts.allowTwoSided, buildMs,
                 built.stats.refsAdmitted, built.stats.skyRefsAdmitted, built.stats.shapesAdmitted,
                 built.stats.refsScanned, built.stats.refsRejectedCooked, built.stats.refsRejectedShape,
                 built.stats.refsByCat[1], built.stats.refsByCat[2], built.stats.refsByCat[3],
@@ -2227,8 +2326,10 @@ void UpdateActiveCellWhitelist(RE::TESWorldSpace* world, RE::GridCellArray* grid
         }
     }
 }
-void ClearShadowScene() {
+void ClearShadowScene(bool dropGeoCache = true) {
     runtime.shadowRegistry.Clear();
+    if (dropGeoCache)
+        runtime.shadowRegistry.ClearGeometryCache();
     if (runtime.shadowScenePublished)
         runtime.backend->OnActiveShadowSceneCleared();
     runtime.shadowScenePublished = false;
@@ -3060,14 +3161,14 @@ void PrepareFrame() {
             runtime.backend->OnWorldspaceChanged(runtime.lighting.UntilRestart() ? 0u : id, name ? name : "", runtime.settings, change);
         }
         runtime.worldId = id;
-        shadowRegistryDirty.store(true);
+        shadowImmediateDirty.store(true, std::memory_order_release);
         runtime.perf.Reset(filteredShadowDraws.load(std::memory_order_relaxed),
                            filteredLocalShadowDraws.load(std::memory_order_relaxed));
     }
     if (runtime.haveDevice && runtime.interiorCellId != cellId) {
         ClearShadowScene();
         runtime.interiorCellId = cellId;
-        shadowRegistryDirty.store(true);
+        shadowImmediateDirty.store(true, std::memory_order_release);
         runtime.perf.Reset(filteredShadowDraws.load(std::memory_order_relaxed),
                            filteredLocalShadowDraws.load(std::memory_order_relaxed));
     }
@@ -3097,7 +3198,8 @@ void PrepareFrame() {
     runtime.inInterior = interiorCell != nullptr;
     runtime.enb.BeginFrame(runtime.haveDevice && runtime.settings.enabled && runtime.exteriorFrame && !runtime.inInterior);
     runtime.shadowFrame = !mainMenu && !loading && (world != nullptr || interiorCell != nullptr);
-    if (runtime.haveDevice && !inactive && id && runtime.worldId == id && runtime.backend->HasPendingDataset()) {
+    if (runtime.haveDevice && !inactive && id && runtime.worldId == id &&
+        (runtime.backend->HasPendingDataset() || runtime.backend->NeedsAtlasReload(runtime.settings))) {
         Progress(Phase::Upload);
         D3D11StateGuard guard(runtime.pass);
         if (guard)
@@ -3113,7 +3215,7 @@ void PrepareFrame() {
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         whitelistDirty.store(true, std::memory_order_relaxed);
         if (runtime.settings.shadowBatchIncludeAlphaTest)
-            shadowRegistryDirty.store(true);
+            shadowImmediateDirty.store(true, std::memory_order_release);
     }
     runtime.lastDatasetReady = datasetReadyNow;
     const bool anyShadowHook =
@@ -3121,22 +3223,43 @@ void PrepareFrame() {
     const bool batch =
         anyShadowHook && runtime.settings.enabled &&
         (runtime.settings.enableShadowCascadeBatching || runtime.settings.enablePointSpotShadowBatching);
-    if (!batch && runtime.shadowScenePublished) {
-        ClearShadowScene();
-        shadowRegistryDirty.store(true);
+    if (!batch) {
+        if (runtime.shadowScenePublished) {
+            ClearShadowScene();
+            shadowImmediateDirty.store(true, std::memory_order_release);
+        } else {
+            runtime.shadowRegistry.ClearGeometryCache();
+        }
     }
-    if (batch && runtime.haveDevice && runtime.shadowFrame && shadowRegistryDirty.exchange(false)) {
-        ClearShadowScene();
+    if (shadowImmediateDirty.exchange(false, std::memory_order_acq_rel)) {
+        runtime.shadowDebounce.MarkImmediate();
+    }
+    const auto cellSeq = shadowCellEventSeq.load(std::memory_order_acquire);
+    if (cellSeq != runtime.lastShadowCellSeq) {
+        runtime.lastShadowCellSeq = cellSeq;
+        runtime.shadowDebounce.MarkCellEvent();
+    }
+    std::uint32_t coalescedCellEvents = 0u;
+    if (batch && runtime.haveDevice && runtime.shadowFrame &&
+        runtime.shadowDebounce.ConsumeReady(shadow::ShadowRebuildDebounce::kDefaultQuietFrames,
+                                            shadow::ShadowRebuildDebounce::kDefaultMaxWaitFrames,
+                                            &coalescedCellEvents)) {
+        ClearShadowScene(/*dropGeoCache=*/false);
         std::vector<ShadowMeshData> meshes;
         std::vector<ShadowInstanceData> instances;
         Progress(Phase::Shadows);
         runtime.shadowRegistry.RebuildFromActiveScene(
             runtime.device.Get(), runtime.context.Get(), world, interiorCell, runtime.settings.shadowBatchIncludeTrees,
             runtime.settings.shadowBatchIncludeAlphaTest, meshes, instances, runtime.backend.get());
-        if (!shadowRegistryDirty.load() && !resetPending.load()) {
+        if (coalescedCellEvents > 0u) {
+            spdlog::debug("[Shadow] Coalesced {} cell attach/load events into 1 shadow scene rebuild",
+                          coalescedCellEvents);
+        }
+        if (!shadowImmediateDirty.load(std::memory_order_acquire) && !resetPending.load()) {
             const bool useShadowDag = runtime.settings.naniteShadowLod ||
                                       runtime.settings.naniteShadowSwRaster ||
-                                      runtime.settings.naniteVsmPageCache;
+                                      runtime.settings.naniteVsmPageCache ||
+                                      runtime.settings.multiViewCull;
             runtime.backend->OnActiveShadowSceneChanged(std::move(meshes), std::move(instances), useShadowDag);
             runtime.shadowScenePublished = true;
         }
@@ -3249,7 +3372,7 @@ void PrepareFrame() {
             !loading && !runtime.inInterior && !runtime.privateFrame &&
             origDraw.load() != nullptr && runtime.backend->IsDatasetReady() &&
             runtime.lighting.Current() == LightingFallback::Reason::None &&
-            prevMainPassReady &&
+            prevMainPassReady && !runtime.firstGridDraw &&
             world && grid && grid->cells && grid->length > 0u;
         if (allowWhitelist) {
             UpdateActiveCellWhitelist(world, grid);
@@ -3379,11 +3502,21 @@ unsigned Classify(RE::BSRenderPass& pass, std::uint32_t technique, const RE::NiN
 }
 thread_local Accumulator* dispatching{};
 enum class ShadowLightKind : std::uint8_t { Directional = 0, Frustum = 1, Parabolic = 2 };
+struct DeferredShadowCascade {
+    ShadowCascadeSnapshot snapshot{};
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11RasterizerState> rs;
+    ComPtr<ID3D11DepthStencilState> dss;
+    const void* dsvResource{};
+    UINT dsvFirstSlice{};
+    std::vector<std::uint32_t> suppressedIndices;
+};
 struct ActiveShadowLightPass {
     RE::BSShadowLight* light{};
     ShadowLightKind kind{ShadowLightKind::Directional};
     unsigned nextValidCascade{};
     unsigned auxPassCount{};
+    std::vector<DeferredShadowCascade> deferredCascades;
 };
 struct CascadeDraw {
     Accumulator* owner{};
@@ -3393,11 +3526,35 @@ struct CascadeDraw {
     ComPtr<ID3D11RasterizerState> rs;
     ComPtr<ID3D11DepthStencilState> dss;
     std::vector<std::uint32_t>* suppressedIndices{};
+    const void* dsvResource{};
     unsigned ordinal{};
-    bool attempted{}, valid{};
+    UINT dsvFirstSlice{};
+    bool attempted{}, valid{}, matchesTarget{}, isProperTargetSubRect{}, isSingleArraySliceTarget{};
 };
 thread_local ActiveShadowLightPass* tlsShadow{};
 thread_local CascadeDraw* currentCascade{};
+
+void FlushDeferredShadowCascades(ActiveShadowLightPass& pass) {
+    if (pass.deferredCascades.empty())
+        return;
+    if (runtime.backend && runtime.backend->IsShadowBatcherReady()) {
+        std::array<ShadowCascadeSnapshot, 4> snaps{};
+        const std::size_t n = std::min<std::size_t>(pass.deferredCascades.size(), snaps.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& d = pass.deferredCascades[i];
+            snaps[i] = d.snapshot;
+            snaps[i].suppressedInstanceIndices = {d.suppressedIndices.data(), d.suppressedIndices.size()};
+        }
+        D3D11StateGuard guard(runtime.pass);
+        if (guard) {
+            if (n == 1u)
+                runtime.backend->OnRenderShadowCascade(snaps[0]);
+            else
+                runtime.backend->OnRenderShadowCascadesMultiView({snaps.data(), n});
+        }
+    }
+    pass.deferredCascades.clear();
+}
 
 void RenderShadowLight(RE::BSShadowLight* light, ShadowLightKind kind, std::uint32_t& index, ShadowLightFn orig) {
     ActiveShadowLightPass pass;
@@ -3407,7 +3564,9 @@ void RenderShadowLight(RE::BSShadowLight* light, ShadowLightKind kind, std::uint
                                              ? runtime.settings.enableShadowCascadeBatching
                                              : runtime.settings.enablePointSpotShadowBatching);
     const bool active = onRender && !Transitioning() && runtime.settings.enabled && kindEnabled && runtime.shadowScenePublished &&
-                        !shadowRegistryDirty.load() && !resetPending.load() && runtime.backend->IsShadowBatcherReady();
+                        !shadowImmediateDirty.load(std::memory_order_acquire) &&
+                        !runtime.shadowDebounce.IsImmediatePending() && !resetPending.load() &&
+                        runtime.backend->IsShadowBatcherReady();
     if (active) {
         pass.light = light;
         pass.kind = kind;
@@ -3417,6 +3576,9 @@ void RenderShadowLight(RE::BSShadowLight* light, ShadowLightKind kind, std::uint
     const HitchScope shadow(FrameHitch::Part::Shadow, onRender);
     const auto t0 = onRender ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     orig(light, index);
+    if (active && !pass.deferredCascades.empty()) {
+        FlushDeferredShadowCascades(pass);
+    }
     if (onRender) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (kind == ShadowLightKind::Directional)
@@ -3437,11 +3599,13 @@ void RenderParabolic(RE::BSShadowLight* light, std::uint32_t& index) {
     RenderShadowLight(light, ShadowLightKind::Parabolic, index, origParabolicLightRender.load());
 }
 
-bool CaptureCascade(CascadeDraw& draw) {
+enum class CaptureStatus : std::uint8_t { Captured = 0, IgnoredAuxPass = 1, Failed = 2 };
+
+CaptureStatus CaptureCascade(CascadeDraw& draw) {
     auto& s = draw.snapshot;
     auto* state = RE::BSGraphics::RendererShadowState::GetSingleton();
     if (!state || !tlsShadow || !tlsShadow->light)
-        return false;
+        return CaptureStatus::Failed;
     auto& sd = state->GetRuntimeData();
     s.viewProjRel = sd.cameraData.getEye(0).viewProjMat;
     const auto& pos = sd.posAdjust.getEye(0);
@@ -3449,41 +3613,56 @@ bool CaptureCascade(CascadeDraw& draw) {
     auto matrix = DirectX::XMLoadFloat4x4(&s.viewProjRel);
     const auto det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(matrix));
     if (!std::isfinite(det) || det == 0 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
-        return false;
+        return CaptureStatus::Failed;
     auto* ctx = runtime.context.Get();
     UINT count = 1;
     ctx->RSGetViewports(&count, &s.viewport);
     ctx->OMGetRenderTargets(0, nullptr, &draw.dsv);
     const auto& vp = s.viewport;
-    // Directional cascades skip 256x256 sun occlusion probes (>= 512); local frustum/parabolic maps can be 256+.
+    if (count != 1 || !draw.dsv)
+        return CaptureStatus::Failed;
+    // Directional cascades skip 256x256 sun-occlusion / ENB probe pre-passes (< 512) cleanly without warning.
     const float minVp = draw.kind == ShadowLightKind::Directional ? 512.0f : 128.0f;
-    if (count != 1 || vp.Width < minVp || vp.Height < minVp || !draw.dsv)
-        return false;
+    if (vp.Width < minVp || vp.Height < minVp) {
+        static bool loggedAuxSkip = false;
+        if (!loggedAuxSkip) {
+            loggedAuxSkip = true;
+            spdlog::debug("[Shadow] Ignoring non-cascade aux pass ordinal={} (vp={}x{}, minVp={})",
+                          draw.ordinal, vp.Width, vp.Height, minVp);
+        }
+        return CaptureStatus::IgnoredAuxPass;
+    }
     D3D11_RECT rect{static_cast<LONG>(vp.TopLeftX), static_cast<LONG>(vp.TopLeftY),
                     static_cast<LONG>(vp.TopLeftX + vp.Width), static_cast<LONG>(vp.TopLeftY + vp.Height)};
 
-    // Verify a writable 2D depth-stencil texture is bound (works both natively and under ENB shadow proxy textures).
+    // Verify a writable 2D depth-stencil texture is bound (works natively, under CS, and under ENB).
     auto* renderer = Renderer::GetSingleton();
     if (!renderer)
-        return false;
-    const auto& atlas = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS];
+        return CaptureStatus::Failed;
     ComPtr<ID3D11Resource> resource;
     draw.dsv->GetResource(&resource);
     ComPtr<ID3D11Texture2D> depthTex;
     if (!resource || FAILED(resource.As(&depthTex)) || !depthTex)
-        return false;
+        return CaptureStatus::Failed;
     D3D11_TEXTURE2D_DESC texDesc{};
     depthTex->GetDesc(&texDesc);
     if ((texDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) == 0)
-        return false;
+        return CaptureStatus::Failed;
     D3D11_DEPTH_STENCIL_VIEW_DESC viewDesc{};
     draw.dsv->GetDesc(&viewDesc);
     if ((viewDesc.Flags & D3D11_DSV_READ_ONLY_DEPTH) != 0)
-        return false;
-    const bool matchesAtlas = resource.Get() == reinterpret_cast<ID3D11Texture2D*>(atlas.texture);
+        return CaptureStatus::Failed;
     if (rect.left < 0 || rect.top < 0 || rect.right > static_cast<LONG>(texDesc.Width) ||
         rect.bottom > static_cast<LONG>(texDesc.Height))
-        return false;
+        return CaptureStatus::Failed;
+    draw.dsvResource = resource.Get();
+    draw.isProperTargetSubRect = ((rect.right - rect.left) < static_cast<LONG>(texDesc.Width)) ||
+                                 ((rect.bottom - rect.top) < static_cast<LONG>(texDesc.Height));
+    draw.isSingleArraySliceTarget = (texDesc.ArraySize > 1u) &&
+                                    (viewDesc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) &&
+                                    (viewDesc.Texture2DArray.ArraySize == 1u);
+    draw.dsvFirstSlice =
+        (viewDesc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) ? viewDesc.Texture2DArray.FirstArraySlice : 0u;
 
     // Read shadowmapDescriptors LIVE (after origShadowLightRender has populated this frame's cascade descriptors!).
     const auto& ldata = tlsShadow->light->GetRuntimeData();
@@ -3503,11 +3682,39 @@ bool CaptureCascade(CascadeDraw& draw) {
             ++rectMatches;
         }
     }
+    if (accumulatorMatches == 0 && rectMatches == 0 && descCount > 0) {
+        while (tlsShadow->nextValidCascade < descCount &&
+               !ldata.shadowmapDescriptors[tlsShadow->nextValidCascade].isEnabled) {
+            ++tlsShadow->nextValidCascade;
+        }
+        if (tlsShadow->nextValidCascade >= descCount) {
+            return CaptureStatus::IgnoredAuxPass;
+        }
+    }
     const unsigned fallbackSlot = std::min(tlsShadow->nextValidCascade, 3u);
     const unsigned match = accumulatorMatches == 1 ? accumulatorMatch
                          : rectMatches == 1        ? rectMatch
                                                    : fallbackSlot;
-    ++tlsShadow->nextValidCascade;
+    if (match < descCount && !ldata.shadowmapDescriptors[match].isEnabled) {
+        return CaptureStatus::IgnoredAuxPass;
+    }
+
+    // Compare the bound DSV texture against the matched descriptor's renderTarget slot (directional sun
+    // cascades normally use kSHADOWMAPS_ESRAM = 2; local lights use kSHADOWMAPS = 4), bounds-checked.
+    using DS = RE::RENDER_TARGETS_DEPTHSTENCIL;
+    const auto& dsData = renderer->GetDepthStencilData();
+    const auto runtimeDsCount = static_cast<std::int32_t>(
+        std::min<std::size_t>(REL::Module::IsVR() ? static_cast<std::size_t>(DS::kVRTOTAL)
+                                                  : static_cast<std::size_t>(DS::kTOTAL),
+                              std::size(dsData.depthStencils)));
+    const std::int32_t descRtRaw =
+        match < descCount ? static_cast<std::int32_t>(ldata.shadowmapDescriptors[match].renderTarget) : -1;
+    const std::int32_t targetRt = shadow::ResolveShadowDepthTargetIndex(
+        match < descCount, descRtRaw, draw.kind == ShadowLightKind::Directional,
+        static_cast<std::int32_t>(DS::kSHADOWMAPS_ESRAM), static_cast<std::int32_t>(DS::kSHADOWMAPS), runtimeDsCount);
+    ID3D11Texture2D* expectedTargetTex =
+        (targetRt >= 0) ? reinterpret_cast<ID3D11Texture2D*>(dsData.depthStencils[targetRt].texture) : nullptr;
+    draw.matchesTarget = (expectedTargetTex != nullptr) && (resource.Get() == expectedTargetTex);
 
     // Partition stats/query rings cleanly: 0..3 directional, 4..7 frustum spots, 8..11 parabolic omni/hemi.
     const unsigned slotBase = draw.kind == ShadowLightKind::Directional ? 0u
@@ -3520,11 +3727,11 @@ bool CaptureCascade(CascadeDraw& draw) {
     if (s.isParabolic) {
         auto* niLight = tlsShadow->light->light.get();
         if (!niLight)
-            return false;
+            return CaptureStatus::Failed;
         const auto& lr = niLight->GetLightRuntimeData();
         const float radius = lr.radius.x;
         if (!(radius > 1.0f) || !std::isfinite(radius))
-            return false;
+            return CaptureStatus::Failed;
         const bool omni = tlsShadow->light->GetIsOmniLight();
         // Utility.hlsl: lowerHalf (bottom half of dual-paraboloid slot) uses ParabolaParam.y = -1, upperHalf uses +1.
         bool lowerHalf = omni && match == 1;
@@ -3601,18 +3808,21 @@ bool CaptureCascade(CascadeDraw& draw) {
     s.liveCascadeRS = draw.rs.Get();
     s.liveCascadeDSS = draw.dss.Get();
     s.shadowDSV = draw.dsv.Get();
+    ++tlsShadow->nextValidCascade;
     static std::uint32_t loggedCaptures = 0;
     if (loggedCaptures < 4) {
         ++loggedCaptures;
         spdlog::info("[Shadow] Captured cascade #{} (ord={}, descCount={}): vp=({:.0f},{:.0f} {:.0f}x{:.0f}) "
-                     "descRect=({},{},{},{}) descEn={} descRT={} tex={}x{} fmt={} matchesAtlas={} planes={} "
-                     "posAdjust=({:.1f},{:.1f},{:.1f}) det={:.4g}",
+                     "descRect=({},{},{},{}) descEn={} descRT={} targetRt={} dsv={} slice={} arraySize={} "
+                     "tex={}x{} fmt={} matchesTarget={} enb={} planes={} posAdjust=({:.1f},{:.1f},{:.1f}) det={:.4g}",
                      s.cascadeIndex, draw.ordinal, descCount, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
                      loggedDescRect.left, loggedDescRect.top, loggedDescRect.right, loggedDescRect.bottom,
-                     loggedDescEnabled, loggedDescRT, texDesc.Width, texDesc.Height,
-                     static_cast<unsigned>(texDesc.Format), matchesAtlas, s.hasClipPlanes, pos.x, pos.y, pos.z, det);
+                     loggedDescEnabled, loggedDescRT, targetRt, static_cast<const void*>(draw.dsv.Get()),
+                     draw.dsvFirstSlice, texDesc.ArraySize, texDesc.Width, texDesc.Height,
+                     static_cast<unsigned>(texDesc.Format), draw.matchesTarget, runtime.startup.environment.enb,
+                     s.hasClipPlanes, pos.x, pos.y, pos.z, det);
     }
-    return true;
+    return CaptureStatus::Captured;
 }
 bool ProbeRibbonDraw(RE::BSRenderPass& pass, std::uint32_t technique, UINT& sample) {
     if (currentCascade || tlsShadow || !pass.shader || !pass.geometry || resetPending.load())
@@ -3986,7 +4196,8 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         if (suppressMode || needsLog) {
             auto* mgr = Manager::GetActiveManager();
             if (!mgr || !mgr->mapMode) {
-                if (runtime.handoffSuppressed.Contains(pass->geometry)) {
+                const bool onRender = renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId();
+                if (runtime.handoffSuppressed.Contains(pass->geometry, onRender)) {
                     if (needsLog && (loggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0)
                         LogHandoffDraw(*pass, technique, acc, mode, suppressMode);
                     if (suppressMode) return;
@@ -4006,7 +4217,8 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         if (acc && !fp && photo::ShouldSuppressHandoffRenderMode(mode)) {
             auto* mgr = Manager::GetActiveManager();
             if (!mgr || !mgr->mapMode) {
-                if (runtime.whitelistSuppressed.Contains(pass->geometry)) {
+                const bool onRender = renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId();
+                if (runtime.whitelistSuppressed.Contains(pass->geometry, onRender)) {
                     if (mode == static_cast<std::uint32_t>(Mode::kNormal))
                         runtime.whitelistSuppressedNormalDraws.fetch_add(1u, std::memory_order_relaxed);
                     else
@@ -4023,9 +4235,10 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             if (auto original = origDraw.load())
                 original(pass, technique, alphaTest, flags);
             cascade.attempted = true;
-            cascade.valid = CaptureCascade(cascade);
+            const auto status = CaptureCascade(cascade);
+            cascade.valid = (status == CaptureStatus::Captured);
             static bool loggedFirstFail = false;
-            if (!cascade.valid && !loggedFirstFail) {
+            if (status == CaptureStatus::Failed && !loggedFirstFail) {
                 loggedFirstFail = true;
                 spdlog::warn("[Shadow] CaptureCascade failed on first draw of ordinal={} (dsv={} vp={}x{})",
                              cascade.ordinal, static_cast<const void*>(cascade.dsv.Get()),
@@ -5022,13 +5235,25 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (!worldMapPass) {
         if (!reflection && !runtime.handoffSuppressActive.load(std::memory_order_relaxed) &&
             runtime.whitelistSuppressActive.load(std::memory_order_relaxed) && !runtime.whitelistFormIds.empty()) {
-            runtime.whitelistLiveNativeFormIds.clear();
-            runtime.whitelistLiveNativeFormIds.reserve(runtime.liveNativeFormIds.size());
-            for (const std::uint32_t fid : runtime.liveNativeFormIds) {
-                if (!runtime.whitelistFormSet.contains(fid))
-                    runtime.whitelistLiveNativeFormIds.push_back(fid);
+            if (runtime.whitelistFilteredLiveVer != runtime.liveNativeVersion ||
+                runtime.whitelistFilteredWlVer != runtime.whitelistVersion) {
+                runtime.whitelistLiveNativeFormIds.clear();
+                runtime.whitelistLiveNativeFormIds.reserve(runtime.liveNativeFormIds.size());
+                auto wlIt = runtime.whitelistFormIds.begin();
+                const auto wlEnd = runtime.whitelistFormIds.end();
+                for (const std::uint32_t fid : runtime.liveNativeFormIds) {
+                    while (wlIt != wlEnd && *wlIt < fid) ++wlIt;
+                    if (wlIt == wlEnd || *wlIt != fid)
+                        runtime.whitelistLiveNativeFormIds.push_back(fid);
+                }
+                runtime.whitelistOverlapsLiveNative =
+                    runtime.whitelistLiveNativeFormIds.size() != runtime.liveNativeFormIds.size();
+                runtime.whitelistFilteredLiveVer = runtime.liveNativeVersion;
+                runtime.whitelistFilteredWlVer = runtime.whitelistVersion;
             }
-            f.hiddenFormIds = std::span<const std::uint32_t>(runtime.whitelistLiveNativeFormIds);
+            f.hiddenFormIds = runtime.whitelistOverlapsLiveNative
+                                  ? std::span<const std::uint32_t>(runtime.whitelistLiveNativeFormIds)
+                                  : std::span<const std::uint32_t>(runtime.liveNativeFormIds);
             f.activeCellWhitelistForms = std::span<const std::uint32_t>(runtime.whitelistFormIds);
         } else {
             f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
@@ -5565,7 +5790,8 @@ void Finish(Accumulator* self, std::uint32_t flags) {
           mode == Mode::kShadowMapPlain) ||
          (tlsShadow->kind == ShadowLightKind::Parabolic && runtime.settings.enablePointSpotShadowBatching &&
           mode == Mode::kShadowMapPb));
-    if (shadowModeMatch && runtime.settings.enabled && !resetPending.load() && !shadowRegistryDirty.load() &&
+    if (shadowModeMatch && runtime.settings.enabled && !resetPending.load() &&
+        !shadowImmediateDirty.load(std::memory_order_acquire) && !runtime.shadowDebounce.IsImmediatePending() &&
         runtime.backend->IsShadowBatcherReady()) {
         static thread_local std::vector<std::uint32_t> scratchIndices;
         std::vector<std::uint32_t> nestedIndices;
@@ -5591,9 +5817,60 @@ void Finish(Accumulator* self, std::uint32_t flags) {
                 activeIndices.erase(std::unique(activeIndices.begin(), activeIndices.end()), activeIndices.end());
                 cascade.snapshot.suppressedInstanceIndices = {activeIndices.data(), activeIndices.size()};
             }
-            D3D11StateGuard guard(runtime.pass);
-            if (guard)
-                runtime.backend->OnRenderShadowCascade(cascade.snapshot);
+            // Defer non-ENB directional cascades targeting independent storage inside the matched
+            // ShadowmapDescriptor::renderTarget texture (typically kSHADOWMAPS_ESRAM = 2: either disjoint
+            // proper sub-quadrants of a 2D atlas OR distinct single-slice Texture2DArray views). ENB and
+            // non-matching / single-slice full-DSV targets draw immediately on Finish until verified live.
+            std::array<shadow::MultiViewDeferredSlot, 4> deferredSlots{};
+            const std::size_t existingCount =
+                tlsShadow ? std::min<std::size_t>(tlsShadow->deferredCascades.size(), deferredSlots.size()) : 0u;
+            for (std::size_t i = 0; i < existingCount; ++i) {
+                const auto& prev = tlsShadow->deferredCascades[i];
+                deferredSlots[i] = {
+                    prev.dsvResource,
+                    prev.dsvFirstSlice,
+                    {static_cast<std::int32_t>(prev.snapshot.scissorRect.left),
+                     static_cast<std::int32_t>(prev.snapshot.scissorRect.top),
+                     static_cast<std::int32_t>(prev.snapshot.scissorRect.right),
+                     static_cast<std::int32_t>(prev.snapshot.scissorRect.bottom)},
+                };
+            }
+            const shadow::MultiViewDeferCheck deferCheck{
+                cascade.kind == ShadowLightKind::Directional,
+                runtime.settings.multiViewCull,
+                currentCascade != nullptr,
+                runtime.startup.environment.enb,
+                cascade.matchesTarget,
+                cascade.isProperTargetSubRect,
+                cascade.isSingleArraySliceTarget,
+                cascade.dsvResource,
+                cascade.dsvFirstSlice,
+                {static_cast<std::int32_t>(cascade.snapshot.scissorRect.left),
+                 static_cast<std::int32_t>(cascade.snapshot.scissorRect.top),
+                 static_cast<std::int32_t>(cascade.snapshot.scissorRect.right),
+                 static_cast<std::int32_t>(cascade.snapshot.scissorRect.bottom)},
+            };
+            const bool canDefer =
+                tlsShadow && shadow::CanDeferMultiViewCascade(
+                                 deferCheck, std::span<const shadow::MultiViewDeferredSlot>{deferredSlots.data(),
+                                                                                            existingCount});
+            if (canDefer) {
+                DeferredShadowCascade def;
+                def.snapshot = cascade.snapshot;
+                def.dsv = std::move(cascade.dsv);
+                def.rs = std::move(cascade.rs);
+                def.dss = std::move(cascade.dss);
+                def.dsvResource = cascade.dsvResource;
+                def.dsvFirstSlice = cascade.dsvFirstSlice;
+                def.suppressedIndices.assign(activeIndices.begin(), activeIndices.end());
+                tlsShadow->deferredCascades.push_back(std::move(def));
+            } else {
+                if (tlsShadow && !tlsShadow->deferredCascades.empty())
+                    FlushDeferredShadowCascades(*tlsShadow);
+                D3D11StateGuard guard(runtime.pass);
+                if (guard)
+                    runtime.backend->OnRenderShadowCascade(cascade.snapshot);
+            }
         }
         return;
     }
@@ -6017,7 +6294,7 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     runtime.backend = backend ? std::move(backend) : std::make_unique<NullTelemetryBackend>();
     // PostLoad has seen all SKSE modules regardless of their load order.
     runtime.startup.environment.communityShaders = ::GetModuleHandleW(L"CommunityShaders.dll") != nullptr;
-    ReadConfig();
+    ReadConfig(true);
     runtime.groundShadowsAtStart = runtime.settings.groundShadows;
     runtime.passive = runtime.settings.benchmarkReferenceOnly;
     if (*runtime.passive) {
@@ -6242,12 +6519,14 @@ void InstallLateHooks() {
                     runtime.visitCandidates.push_back(w);
             }
         }
-        if (::GetModuleHandleW(L"GrassControl.dll") || ::GetModuleHandleW(L"NetScriptFramework.Runtime.dll")) {
+        const bool ngioNg = ::GetModuleHandleW(L"NGIO-NG.dll") != nullptr;
+        if (ngioNg || ::GetModuleHandleW(L"GrassControl.dll") || ::GetModuleHandleW(L"NetScriptFramework.Runtime.dll")) {
             const auto dataRoot = startup.gameFolder.empty() ? std::filesystem::path(L"Data") : (startup.gameFolder / L"Data");
             std::string ngioIni = autocook::ReadText(dataRoot / L"SKSE/Plugins/GrassControl.ini");
-            if (ngioIni.empty()) ngioIni = autocook::ReadText(dataRoot / L"NetScriptFramework/Plugins/GrassControl.config.txt");
+            if (!ngioNg && ngioIni.empty())
+                ngioIni = autocook::ReadText(dataRoot / L"NetScriptFramework/Plugins/GrassControl.config.txt");
             if (!ngioIni.empty()) {
-                runtime.ngioWarning = DetectNgioExtendedGrassOverlap(ngioIni);
+                runtime.ngioWarning = ngioNg ? DetectNgioNgOverlap(ngioIni) : DetectNgioExtendedGrassOverlap(ngioIni);
                 if (!runtime.ngioWarning.empty() && runtime.settings.enableDistantGrass)
                     spdlog::warn("[Grass] {}", runtime.ngioWarning);
             }
@@ -6256,7 +6535,7 @@ void InstallLateHooks() {
         const bool flatMap = !runtime.flatWorldMapReason.empty();
         if (flatMap != runtime.startup.environment.flatWorldMap) {
             runtime.startup.environment.flatWorldMap = flatMap;
-            ReadConfig();
+            ReadConfig(false);
         }
         if (flatMap) {
             spdlog::info("[WorldMap] flat/paper world map detected ({}); WorldMap={} (override in SkyrimNanite_Custom.ini or Shift+Home)",
@@ -6349,7 +6628,7 @@ void InvalidateWorld(bool loadingSave) {
     cellsDirty.store(true);
     liveNativeRefsDirty.store(true, std::memory_order_relaxed);
     whitelistDirty.store(true, std::memory_order_relaxed);
-    shadowRegistryDirty.store(true);
+    shadowImmediateDirty.store(true, std::memory_order_release);
     resetPending.store(true);
 }
 void FinishSaveLoad() {

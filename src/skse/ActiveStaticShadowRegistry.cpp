@@ -141,7 +141,10 @@ class Readback {
 
   public:
     Readback(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device), context_(context) {}
-    template <class Decode> bool Read(ID3D11Buffer* src, UINT bytes, UINT binding, Decode decode) {
+    template <class Decode>
+    bool Read(ID3D11Buffer* src, UINT bytes, UINT binding, Decode decode, bool* outCacheable = nullptr) {
+        if (outCacheable)
+            *outCacheable = false;
         D3D11_BUFFER_DESC desc{};
         src->GetDesc(&desc);
         if (!bytes || desc.ByteWidth < bytes || !(desc.BindFlags & binding))
@@ -150,6 +153,12 @@ class Readback {
         src->GetDevice(&owner);
         if (owner.Get() != device_)
             return false;
+        if (outCacheable) {
+            const bool gpuWritable = (desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT)) != 0u;
+            *outCacheable = !gpuWritable &&
+                            ((desc.Usage == D3D11_USAGE_IMMUTABLE) ||
+                             (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0u));
+        }
         if (bytes > capacity_) {
             D3D11_BUFFER_DESC stage{};
             stage.ByteWidth = bytes;
@@ -181,6 +190,26 @@ struct BufferHash {
         return std::hash<void*>{}(b.vertex) ^ std::rotl(std::hash<void*>{}(b.index), 17);
     }
 };
+struct GeoCacheKey {
+    ID3D11Buffer *vertex{}, *index{};
+    std::uint64_t descriptor{};
+    unsigned vertices{}, triangles{};
+    bool needUV{};
+    bool operator==(const GeoCacheKey&) const = default;
+};
+struct GeoCacheKeyHash {
+    size_t operator()(const GeoCacheKey& k) const noexcept {
+        std::size_t h = std::hash<void*>{}(k.vertex) ^ std::rotl(std::hash<void*>{}(k.index), 17);
+        h ^= std::rotl(std::hash<std::uint64_t>{}(k.descriptor), 31);
+        h ^= std::rotl(static_cast<std::size_t>(k.vertices) * 0x9E3779B97F4A7C15ull ^
+                           (static_cast<std::size_t>(k.triangles) << 1u) ^ static_cast<std::size_t>(k.needUV),
+                       7);
+        return h;
+    }
+};
+using BufferPin = std::pair<ComPtr<ID3D11Buffer>, ComPtr<ID3D11Buffer>>;
+using PersistentGeoCache = shadow::BoundedGeoCache<GeoCacheKey, BufferPin, GeoCacheKeyHash>;
+
 struct Layout {
     std::uint64_t descriptor{};
     unsigned vertices{}, triangles{};
@@ -192,8 +221,9 @@ struct CachedMesh {
     std::uint32_t index{UINT32_MAX};
 };
 bool Extract(Readback& reader, Buffers buffers, const Layout& layout, const RE::BSGraphics::VertexDesc& desc,
-             ShadowMeshData& mesh, unsigned& efVb, unsigned& efIb) {
+             shadow::DecodedShadowGeometry& geo, unsigned& efVb, unsigned& efIb, bool& outCacheable) {
     using V = RE::BSGraphics::Vertex;
+    outCacheable = false;
     // BSGraphics::VertexDesc layout on Skyrim SE/AE (NIF stream 100):
     //   bits 0..3: vertex stride in DWORDs (4-byte units)
     //   VA_POSITION is ALWAYS at byte offset 0 and ALWAYS 32-bit float3 (16-byte float4 slot) on Skyrim SE/AE
@@ -207,36 +237,41 @@ bool Extract(Readback& reader, Buffers buffers, const Layout& layout, const RE::
         ++efVb;
         return false;
     }
-    mesh.vertices.resize(layout.vertices);
-    if (!reader.Read(buffers.vertex, stride * layout.vertices, D3D11_BIND_VERTEX_BUFFER, [&](const std::byte* data) {
-            for (auto& v : mesh.vertices) {
-                if (!shadow::DecodeVertex({data, stride}, pos, /*full=*/true, needUV, uv, v))
-                    return false;
-                data += stride;
-            }
-            return true;
-        })) {
+    bool vbCacheable = false, ibCacheable = false;
+    geo.vertices.resize(layout.vertices);
+    if (!reader.Read(buffers.vertex, stride * layout.vertices, D3D11_BIND_VERTEX_BUFFER,
+                     [&](const std::byte* data) {
+                         for (auto& v : geo.vertices) {
+                             if (!shadow::DecodeVertex({data, stride}, pos, /*full=*/true, needUV, uv, v))
+                                 return false;
+                             data += stride;
+                         }
+                         return true;
+                     },
+                     &vbCacheable)) {
         ++efVb;
         return false;
     }
     const unsigned indices = 3 * layout.triangles;
-    mesh.indices.resize(indices);
-    if (!reader.Read(buffers.index, indices * 2, D3D11_BIND_INDEX_BUFFER, [&](const std::byte* data) {
-            for (auto& i : mesh.indices) {
-                std::uint16_t index;
-                std::memcpy(&index, data, sizeof(index));
-                if (index >= layout.vertices)
-                    return false;
-                i = index;
-                data += sizeof(index);
-            }
-            return true;
-        })) {
+    geo.indices.resize(indices);
+    if (!reader.Read(buffers.index, indices * 2, D3D11_BIND_INDEX_BUFFER,
+                     [&](const std::byte* data) {
+                         for (auto& i : geo.indices) {
+                             std::uint16_t index;
+                             std::memcpy(&index, data, sizeof(index));
+                             if (index >= layout.vertices)
+                                 return false;
+                             i = index;
+                             data += sizeof(index);
+                         }
+                         return true;
+                     },
+                     &ibCacheable)) {
         ++efIb;
         return false;
     }
-    auto lo = mesh.vertices.front(), hi = lo;
-    for (const auto& v : mesh.vertices) {
+    auto lo = geo.vertices.front(), hi = lo;
+    for (const auto& v : geo.vertices) {
         lo.x = std::min(lo.x, v.x);
         hi.x = std::max(hi.x, v.x);
         lo.y = std::min(lo.y, v.y);
@@ -244,21 +279,21 @@ bool Extract(Readback& reader, Buffers buffers, const Layout& layout, const RE::
         lo.z = std::min(lo.z, v.z);
         hi.z = std::max(hi.z, v.z);
     }
-    auto& s = mesh.localSphere;
+    auto& s = geo.localSphere;
     s = {std::midpoint(lo.x, hi.x), std::midpoint(lo.y, hi.y), std::midpoint(lo.z, hi.z), 0};
-    for (const auto& v : mesh.vertices)
+    for (const auto& v : geo.vertices)
         s[3] = std::max(s[3], std::hypot(v.x - s[0], v.y - s[1], v.z - s[2]));
-    mesh.diffuseAtlasSlice = layout.material.atlasSlice;
-    mesh.isAlphaTest = layout.material.atlasSlice != 0;
-    mesh.alphaThreshold = layout.material.alphaThreshold;
+    outCacheable = vbCacheable && ibCacheable;
     return std::isfinite(s[3]);
 }
 
 struct MeshCache {
     Readback reader;
     std::vector<ShadowMeshData>& meshes;
+    PersistentGeoCache& persistent;
     std::unordered_map<Buffers, CachedMesh, BufferHash> byBuffers;
     unsigned efNoRd{}, efVb{}, efIb{}, efCol{};
+    unsigned geoHits{}, geoMisses{};
     // A shared buffer pair can only be substituted when both the draw range and material agree.
     std::uint32_t Resolve(RE::BSTriShape& shape, const ShadowMaterial& material) {
         auto& data = shape.GetGeometryRuntimeData();
@@ -269,16 +304,39 @@ struct MeshCache {
         }
         auto& counts = shape.GetTrishapeRuntimeData();
         // Use renderer->vertexDesc (the actual GPU vertex buffer's descriptor) as authoritative.
-        Layout layout{std::bit_cast<std::uint64_t>(renderer->vertexDesc), counts.vertexCount, counts.triangleCount,
-                      material};
+        const auto descBits = std::bit_cast<std::uint64_t>(renderer->vertexDesc);
+        Layout layout{descBits, counts.vertexCount, counts.triangleCount, material};
         Buffers buffers{reinterpret_cast<ID3D11Buffer*>(renderer->vertexBuffer),
                         reinterpret_cast<ID3D11Buffer*>(renderer->indexBuffer)};
         auto [it, inserted] = byBuffers.try_emplace(buffers, CachedMesh{layout});
         auto& cached = it->second;
         if (inserted) {
+            const bool needUV = material.atlasSlice != 0 &&
+                                renderer->vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_UV);
+            const GeoCacheKey geoKey{buffers.vertex, buffers.index, descBits, counts.vertexCount, counts.triangleCount,
+                                     needUV};
             ShadowMeshData mesh;
-            if (!Extract(reader, buffers, layout, renderer->vertexDesc, mesh, efVb, efIb))
-                return UINT32_MAX;
+            mesh.diffuseAtlasSlice = material.atlasSlice;
+            mesh.isAlphaTest = material.atlasSlice != 0;
+            mesh.alphaThreshold = material.alphaThreshold;
+            if (const auto* hit = persistent.Find(geoKey)) {
+                ++geoHits;
+                mesh.vertices = hit->vertices;
+                mesh.indices = hit->indices;
+                mesh.localSphere = hit->localSphere;
+            } else {
+                ++geoMisses;
+                shadow::DecodedShadowGeometry geo;
+                bool cacheable = false;
+                if (!Extract(reader, buffers, layout, renderer->vertexDesc, geo, efVb, efIb, cacheable))
+                    return UINT32_MAX;
+                mesh.vertices = geo.vertices;
+                mesh.indices = geo.indices;
+                mesh.localSphere = geo.localSphere;
+                if (cacheable) {
+                    persistent.Insert(geoKey, BufferPin{buffers.vertex, buffers.index}, std::move(geo));
+                }
+            }
             cached.index = static_cast<std::uint32_t>(meshes.size());
             meshes.push_back(std::move(mesh));
         }
@@ -313,11 +371,17 @@ struct ActiveStaticShadowRegistry::Impl {
         shadow::Registration registration;
     };
     std::unordered_map<const RE::BSGeometry*, RegisteredEntry> entries;
+    PersistentGeoCache geoCache;
+    ID3D11Device* geoCacheDevice{};
 };
 ActiveStaticShadowRegistry::ActiveStaticShadowRegistry() : impl_(std::make_unique<Impl>()) {}
 ActiveStaticShadowRegistry::~ActiveStaticShadowRegistry() = default;
 
 void ActiveStaticShadowRegistry::Clear() { impl_->entries.clear(); }
+void ActiveStaticShadowRegistry::ClearGeometryCache() {
+    impl_->geoCache.Clear();
+    impl_->geoCacheDevice = nullptr;
+}
 
 void ActiveStaticShadowRegistry::RebuildFromActiveGrid(ID3D11Device* device, ID3D11DeviceContext* context,
                                                        RE::TESWorldSpace* world, bool trees, bool alphaTest,
@@ -336,8 +400,14 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
     Clear();
     meshes.clear();
     instances.clear();
-    if (!device || !context)
+    if (!device || !context) {
+        ClearGeometryCache();
         return;
+    }
+    if (impl_->geoCacheDevice != device) {
+        impl_->geoCache.Clear();
+        impl_->geoCacheDevice = device;
+    }
     std::vector<RE::TESObjectCELL*> targetCells;
     const bool isInterior = interiorCell != nullptr;
     if (isInterior) {
@@ -345,15 +415,18 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
     } else {
         auto* tes = RE::TES::GetSingleton();
         auto* grid = tes ? tes->gridCells : nullptr;
-        if (!grid || !grid->cells || !world)
+        if (!grid || !grid->cells || !world) {
+            ClearGeometryCache();
             return;
+        }
         targetCells.reserve(static_cast<size_t>(grid->length) * grid->length);
         for (unsigned x = 0; x < grid->length; ++x)
             for (unsigned y = 0; y < grid->length; ++y)
                 if (auto* cell = grid->GetCell(x, y))
                     targetCells.push_back(cell);
     }
-    MeshCache cache{{device, context}, meshes, {}};
+    impl_->geoCache.BeginGeneration();
+    MeshCache cache{{device, context}, meshes, impl_->geoCache, {}};
     RebuildStats rstats{};
     unsigned cells{};
     for (auto* cell : targetCells) {
@@ -413,15 +486,17 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
             Walk(*root, visit, rstats);
         }
     }
+    const std::size_t pruned = impl_->geoCache.PruneUnseen();
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     spdlog::info("ActiveStaticShadowRegistry: {} meshes, {} instances registered from {} {} cell(s) (id={:08X}) in "
-                 "{:.1f} ms (refs {}/{}, trees={}, alpha={}/{} matched/noAtlas, branchRej {}, shapes {}, shapeRej {}, "
-                 "extractFail {} [noRd={} vb={} ib={} col={}])",
+                 "{:.1f} ms (geoCache hits={} misses={} pruned={} {:.2f} MiB; refs {}/{}, trees={}, alpha={}/{} "
+                 "matched/noAtlas, branchRej {}, shapes {}, shapeRej {}, extractFail {} [noRd={} vb={} ib={} col={}])",
                  meshes.size(), instances.size(), cells, isInterior ? "interior" : "exterior",
-                 isInterior ? interiorCell->GetFormID() : world->GetFormID(), ms, rstats.refsEligible, rstats.refsTotal,
-                 rstats.treeInstances, rstats.alphaMatched, rstats.alphaNoAtlas, rstats.branchRejected,
-                 rstats.shapesSeen, rstats.shapeRejected, rstats.extractFailed, cache.efNoRd, cache.efVb, cache.efIb,
-                 cache.efCol);
+                 isInterior ? interiorCell->GetFormID() : world->GetFormID(), ms, cache.geoHits, cache.geoMisses,
+                 pruned, static_cast<double>(impl_->geoCache.Bytes()) / 1048576.0, rstats.refsEligible,
+                 rstats.refsTotal, rstats.treeInstances, rstats.alphaMatched, rstats.alphaNoAtlas,
+                 rstats.branchRejected, rstats.shapesSeen, rstats.shapeRejected, rstats.extractFailed, cache.efNoRd,
+                 cache.efVb, cache.efIb, cache.efCol);
 }
 bool ActiveStaticShadowRegistry::TrySuppress(const RE::BSGeometry* geom, std::uint32_t& evictedIndex,
                                              std::uint32_t* outSuppressedInstanceIndex) {

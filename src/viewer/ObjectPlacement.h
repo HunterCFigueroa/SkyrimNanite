@@ -12,7 +12,7 @@ enum class PlacementCoverage { Missing, Unavailable, Eligible };
 // committed cooked world.swld scene (used for BOS/transform/material verification).
 enum class CookedMatchStatus : std::uint8_t {
     Missing,           // FormID not in cooked world.swld
-    DisabledCondition, // Enable-parent condition currently false
+    DisabledCondition, // Cooked instance has an enable-parent condition (strict fail-closed)
     BaseMismatch,      // Live baseFormId != cooked baseFormId (e.g. runtime BOS swap)
     TransformMismatch, // Live position or scale diverges from cooked placement
     AnimatedOrQuest,   // Cooked instance has spin animation or questTree flag
@@ -23,6 +23,7 @@ struct CookedPlacementQuery {
     CookedMatchStatus status = CookedMatchStatus::Missing;
     std::uint32_t instanceCount = 0;
     std::uint32_t materialFlagsOr = 0;
+    std::uint32_t materialFlagsAnd = 0;
     std::uint32_t worldFlags = 0;
     bool hasSnow = false;
     bool inObjectPlacements = false;

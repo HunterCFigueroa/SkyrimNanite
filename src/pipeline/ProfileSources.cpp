@@ -1,11 +1,16 @@
 #include "ProfileSources.h"
+#include "ProfileFileInfo.h"
 #include "BinaryFile.h"
 #include "world/Mo2Profile.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <exception>
+#include <format>
+#include <iostream>
 #include <memory>
+#include <mutex>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -26,62 +31,150 @@ std::string nameOf(const fs::path& file) {
 bool validName(const std::string& path) {
     return !path.empty() && path.size() <= 2048 && world::NormalizeVirtualPath(path) == path;
 }
-bool plugin(const std::string& path) {
+bool plugin(std::string_view path) {
     return path.find('\\') == std::string::npos &&
            (path.ends_with(".esm") || path.ends_with(".esp") || path.ends_with(".esl"));
 }
-bool asset(const std::string& path) {
+bool asset(std::string_view path) {
     return (path.starts_with("meshes\\") && path.ends_with(".nif")) ||
            (path.starts_with("textures\\") && path.ends_with(".dds")) ||
            (path.starts_with("grass\\") && path.ends_with(".cgid"));
 }
 
-} // namespace
-
-namespace {
 struct RawIdentity {
     uint64_t volume{}, index{}, size{}, written{}, changed{};
 };
 
-bool IdentifyRawFile(const wchar_t* path, std::string_view displayName, bool optional, bool expectAbsent,
-                     RawIdentity& out, std::array<uint32_t, 3>* header = nullptr) {
+constexpr DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
+using Handle = std::unique_ptr<void, Close>;
+
+uint64_t ticks(FILETIME time) {
+    return uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime;
+}
+
+// Hash the complete file, including any TES4 prefix already consumed on this handle.
+uint64_t fingerprint(HANDLE h, uint64_t size, const detail::PluginHeader* header) {
+    std::unique_ptr<XXH64_state_t, decltype(&XXH64_freeState)> state(XXH64_createState(), XXH64_freeState);
+    if (!state) throw std::bad_alloc();
+    XXH64_reset(state.get(), 0);
+    if (header) {
+        if (size < sizeof(*header)) throw std::runtime_error("file shrank during header read");
+        XXH64_update(state.get(), header->data(), sizeof(*header));
+        size -= sizeof(*header);
+    }
+    std::array<char, 65536> block;
+    for (;;) {
+        DWORD bytes{};
+        if (!ReadFile(h, block.data(), DWORD(block.size()), &bytes, nullptr))
+            throw std::runtime_error(std::format("ReadFile error {}", GetLastError()));
+        if (!bytes) break;
+        if (bytes > size) throw std::runtime_error("file grew during read");
+        XXH64_update(state.get(), block.data(), bytes);
+        size -= bytes;
+    }
+    if (size) throw std::runtime_error("short file read");
+    const auto hash = XXH64_digest(state.get());
+    return hash ? hash : 1;
+}
+
+void warnFallback(std::string_view name, const std::string& reason) {
+    // A whole drive can lack IDs. Report each distinct cause once to the builder log.
+    static std::mutex mutex;
+    static std::unordered_set<std::string> reported;
+    const std::lock_guard lock(mutex);
+    if (!reported.insert(reason).second) return;
+    const auto line = std::format("{}{}: {}", fallbackPrefix, name, reason);
+    if (auto logger = spdlog::get("SkyrimNanite")) logger->warn("{}", line);
+    else std::clog << line << '\n' << std::flush;
+}
+
+RawIdentity IdentifyRawFile(const wchar_t* path, std::string_view displayName, bool optional, bool expectAbsent,
+                            detail::PluginHeader* header = nullptr, detail::FileInfoApi api = {}, bool verifyContent = false) {
     if (optional && expectAbsent) {
         const DWORD attrs = GetFileAttributesW(path);
         if (attrs == INVALID_FILE_ATTRIBUTES) {
             const auto code = GetLastError();
             if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
-                out = {};
-                return true;
+                return {};
             }
         }
     }
-    const auto h = CreateFileW(path, header ? GENERIC_READ : FILE_READ_ATTRIBUTES,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto h = CreateFileW(path, header || verifyContent ? GENERIC_READ : FILE_READ_ATTRIBUTES,
+                               sharing, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const auto code = GetLastError();
         if (optional && (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)) {
-            out = {};
-            return true;
+            return {};
         }
         throw std::runtime_error("Cannot inspect cache input " + std::string(displayName) + " (error " +
                                  std::to_string(code) + ")");
     }
+    Handle owner(h);
     BY_HANDLE_FILE_INFORMATION info{};
     FILE_BASIC_INFO basic{};
-    const bool valid = GetFileInformationByHandle(h, &info) &&
-                       GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic));
-    DWORD bytes{};
-    const bool read = !header || (ReadFile(h, header->data(), sizeof(*header), &bytes, nullptr) && bytes == sizeof(*header));
-    CloseHandle(h);
-    if (!read) throw std::runtime_error("Missing TES4 in " + std::string(displayName));
-    if (!valid || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        !(info.nFileIndexHigh || info.nFileIndexLow) || !basic.ChangeTime.QuadPart)
-        throw std::runtime_error("Cannot identify cache input " + std::string(displayName));
-    out = {info.dwVolumeSerialNumber, uint64_t(info.nFileIndexHigh) << 32 | info.nFileIndexLow,
-           uint64_t(info.nFileSizeHigh) << 32 | info.nFileSizeLow, uint64_t(basic.LastWriteTime.QuadPart),
-           uint64_t(basic.ChangeTime.QuadPart)};
-    return true;
+    const bool gotInfo = api.info(h, &info) != FALSE;
+    const DWORD infoError = gotInfo ? ERROR_SUCCESS : GetLastError();
+    const bool gotBasic = api.basic(h, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    const DWORD basicError = gotBasic ? ERROR_SUCCESS : GetLastError();
+    const auto index = uint64_t(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
+    uint64_t size = uint64_t(info.nFileSizeHigh) << 32 | info.nFileSizeLow;
+    std::string reason;
+    if (!gotInfo) reason = std::format("GetFileInformationByHandle error {}", infoError);
+    else if (!index) reason = "fileIndex==0";
+    if (!gotBasic || !basic.ChangeTime.QuadPart) {
+        if (!reason.empty()) reason += ", ";
+        reason += gotBasic ? "changeTime==0" : std::format("GetFileInformationByHandleEx(FileBasicInfo) error {}", basicError);
+    }
+    const auto fail = [&](std::string_view what) {
+        return std::runtime_error(std::format("Cannot identify cache input {}: {}{}", displayName, what,
+                                              reason.empty() ? "" : " (" + reason + ")"));
+    };
+    if ((gotInfo && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ||
+        (gotBasic && (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))) throw fail("directory");
+    if (header) {
+        DWORD bytes{};
+        if (!ReadFile(h, header->data(), sizeof(*header), &bytes, nullptr))
+            throw fail(std::format("ReadFile error {}", GetLastError()));
+        if (bytes != sizeof(*header) || (*header)[0] != 0x34534554)
+            throw std::runtime_error("Missing TES4 in " + std::string(displayName));
+    }
+    if (reason.empty() && !verifyContent)
+        return {info.dwVolumeSerialNumber, index, size, uint64_t(basic.LastWriteTime.QuadPart),
+                uint64_t(basic.ChangeTime.QuadPart)};
+
+    // Only SSRC sources may use weaker metadata. Cooked outputs must still
+    // disable exterior reuse if their strong handle identity is unavailable.
+    if (!plugin(displayName) && !displayName.ends_with(".bsa") && !asset(displayName))
+        throw fail("strong identity required for reuse");
+    if (infoError == ERROR_ACCESS_DENIED || basicError == ERROR_ACCESS_DENIED) throw fail("access denied");
+    if (!reason.empty()) warnFallback(displayName, reason);
+    // A metadata-only open keeps the strong path cheap. When we have to reopen
+    // for reading, sample both size and mtime again on the new handle.
+    const bool reopen = !header && !verifyContent;
+    if (reopen) {
+        const auto readable = CreateFileW(path, GENERIC_READ, sharing, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (readable == INVALID_HANDLE_VALUE) throw fail(std::format("CreateFileW error {}", GetLastError()));
+        owner.reset(readable);
+    }
+    if (GetFileType(owner.get()) != FILE_TYPE_DISK) throw fail("not a regular file");
+    if (reopen || !gotInfo || (header && size < sizeof(*header))) {
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(owner.get(), &length)) throw fail(std::format("GetFileSizeEx error {}", GetLastError()));
+        size = uint64_t(length.QuadPart);
+    }
+    uint64_t written = gotBasic ? uint64_t(basic.LastWriteTime.QuadPart) : 0;
+    if (!written && gotInfo) written = ticks(info.ftLastWriteTime);
+    if (reopen || !written) {
+        FILETIME time{};
+        if (!GetFileTime(owner.get(), nullptr, nullptr, &time)) throw fail(std::format("GetFileTime error {}", GetLastError()));
+        written = ticks(time);
+    }
+    try {
+        return {Entry::contentVolume, fingerprint(owner.get(), size, header), size, written, written ? written : 1};
+    } catch (const std::runtime_error& e) {
+        throw fail(e.what());
+    }
 }
 
 bool MatchesRaw(const Entry& e, const RawIdentity& r) noexcept {
@@ -96,7 +189,7 @@ bool SameSizeAndTime(const Entry& e, const wchar_t* path) {
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return !e.index;
         throw std::runtime_error("Cannot inspect cache input " + e.path + " (error " + std::to_string(code) + ")");
     }
-    const auto written = uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32 | data.ftLastWriteTime.dwLowDateTime;
+    const auto written = ticks(data.ftLastWriteTime);
     const auto size = uint64_t(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
     return e.index && !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && e.size == size && e.written == written;
 }
@@ -124,17 +217,17 @@ void AppendUtf8ToWide(std::wstring& dst, std::string_view utf8) {
     dst.resize(baseLen + static_cast<size_t>(needed));
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), dst.data() + baseLen, needed);
 }
-Entry inspectInput(std::string name, const fs::path& file, bool optional, std::array<uint32_t, 3>* header = nullptr) {
-    if (!validName(name)) throw std::runtime_error("Invalid cache input path: " + name);
-    if (optional && file.empty()) return {name};
-    RawIdentity raw{};
-    IdentifyRawFile(file.c_str(), name, optional, false, raw, header);
-    return {std::move(name), raw.volume, raw.index, raw.size, raw.written, raw.changed};
-}
 } // namespace
 
+Entry detail::InspectInput(std::string name, const fs::path& file, bool optional, PluginHeader* header, FileInfoApi api) {
+    if (!validName(name)) throw std::runtime_error("Invalid cache input path: " + name);
+    if (optional && file.empty()) return {name};
+    const auto raw = IdentifyRawFile(file.c_str(), name, optional, false, header, api);
+    return {std::move(name), raw.volume, raw.index, raw.size, raw.written, raw.changed};
+}
+
 ProfileSources::Entry IdentifyProfileFile(std::string name, const fs::path& file, bool optional) {
-    return inspectInput(std::move(name), file, optional);
+    return detail::InspectInput(std::move(name), file, optional);
 }
 
 namespace {
@@ -283,8 +376,7 @@ ProfileSources BeginProfileSources(const world::Mo2Profile& profile) {
         const auto name = nameOf(file);
         // Check the TES4 header and the file identity on the same open handle.
         std::array<uint32_t, 3> header{};
-        s.plugins[i] = inspectInput(name, file, false, &header);
-        if (header[0] != 0x34534554) throw std::runtime_error("Missing TES4 in " + name);
+        s.plugins[i] = detail::InspectInput(name, file, false, &header);
         lightFlags[i] = (header[2] & 0x200u) || name.ends_with(".esl");
     });
     for (size_t i = 0; i < s.plugins.size(); ++i)
@@ -301,6 +393,13 @@ void AddProfileArchives(ProfileSources& s, const world::Mo2Profile& profile) {
     });
 }
 
+bool detail::ChangedDuringCook(const Entry& entry, uint64_t started, const world::VirtualFileSystem& vfs) {
+    if (!started || entry.changed <= started) return false;
+    // Native change times remain authoritative. An extracted file can have a
+    // future mtime even before its contents are first read on a fallback drive.
+    return !entry.ContentIdentified() || !vfs.MatchesFutureStamp(entry.path, entry.size, entry.written);
+}
+
 void CaptureProfileAssets(ProfileSources& s, const world::VirtualFileSystem& vfs, std::span<const std::string> paths) {
     std::vector<std::string> keys;
     keys.reserve(paths.size());
@@ -313,7 +412,7 @@ void CaptureProfileAssets(ProfileSources& s, const world::VirtualFileSystem& vfs
     s.assets.resize(keys.size());
     visitFiles(s.assets.size(), {}, [&](size_t i, size_t) {
         s.assets[i] = mountedAsset(vfs, keys[i]);
-        if (s.started && s.assets[i].changed > s.started)
+        if (detail::ChangedDuringCook(s.assets[i], s.started, vfs))
             throw std::runtime_error("Source changed during the cook: " + keys[i] + ". Retry with stable inputs.");
     });
 }
@@ -405,19 +504,20 @@ public:
         }
     }
     size_t Count() const { return sources_.plugins.size() + sources_.archives.size() + sources_.assets.size(); }
-    void Check(size_t i, size_t lane) {
+    void Check(size_t i, size_t lane, const SourceProgress& beforeCheck = {}) {
         const auto nPlugins = sources_.plugins.size(), nFixed = nPlugins + sources_.archives.size();
         const bool optional = i >= nFixed;
         const auto& e = i < nPlugins ? sources_.plugins[i] : optional ? sources_.assets[i - nFixed] : sources_.archives[i - nPlugins];
         auto& path = paths_[lane];
         path.resize(base_);
         AppendUtf8ToWide(path, e.path);
+        if (beforeCheck) beforeCheck(i, e.path);
         if (match_ == SourceMatch::SizeAndTime) {
             if (!SameSizeAndTime(e, path.c_str())) mismatch(e.path);
             return;
         }
-        RawIdentity raw{};
-        IdentifyRawFile(path.c_str(), e.path, optional, optional && e.index == 0, raw);
+        const auto raw = IdentifyRawFile(path.c_str(), e.path, optional, optional && e.index == 0,
+                                         nullptr, {}, e.ContentIdentified());
         if (!MatchesRaw(e, raw)) mismatch(e.path);
     }
 };
@@ -435,9 +535,14 @@ void CheckLiveSources(const ProfileSources& expected, const fs::path& data, std:
     visitFiles(files.Count(), stop, [&](size_t i, size_t lane) { files.Check(i, lane); });
 }
 
-std::string FirstChangedSource(const ProfileSources& expected, const fs::path& data) try {
+std::string FirstChangedSource(const ProfileSources& expected, const fs::path& data,
+                               InspectionMode mode, const SourceProgress& beforeCheck) try {
     LiveFiles files(expected, data, SourceMatch::SizeAndTime);
-    visitFiles(files.Count(), {}, [&](size_t i, size_t lane) { files.Check(i, lane); });
+    if (mode == InspectionMode::SerialStartup) {
+        for (size_t i = 0; i < files.Count(); ++i) files.Check(i, 0, beforeCheck);
+    } else {
+        visitFiles(files.Count(), {}, [&](size_t i, size_t lane) { files.Check(i, lane); });
+    }
     return {};
 } catch (const std::exception& e) {
     return e.what();
@@ -459,7 +564,7 @@ bool CheckLiveSourcesAndMeshes(const ProfileSources& expected, const fs::path& d
         const auto& exp = expectedMeshes[mi];
         RawIdentity raw{};
         try {
-            IdentifyRawFile(meshes[mi].c_str(), exp.path, true, false, raw);
+            raw = IdentifyRawFile(meshes[mi].c_str(), exp.path, true, false);
         } catch (const std::runtime_error&) {
             // Identity lookup unavailable on a virtual filesystem forces reload, not source failure.
             meshesMatch.store(false, std::memory_order_relaxed);

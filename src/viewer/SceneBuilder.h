@@ -220,12 +220,23 @@ namespace snan::viewer
     // Returns the number of removed submeshes (0 if the DAG ranges are not separable per submesh).
     std::uint32_t FilterAlphaBlendFxSubmeshes(SnanAsset& asset, bool* outFullyFiltered = nullptr);
 
+    struct WhitelistAtlasKeepStats {
+        std::uint32_t existingFull{};
+        std::uint32_t rockCliffKept{};
+        std::uint64_t addedBytes{};
+    };
+
+    // Pure texture-path classifier for selective full-resolution rock/cliff/mountain/glacier promotion
+    // on <=8 GB GPUs when ActiveCellWhitelist=true and HalfSizeTextures=SmallCards.
+    [[nodiscard]] bool IsNearFieldCliffOrRockTexturePath(std::string_view path) noexcept;
+
     // After resolving file slices and validating optional SLOD, consume the SATL
     // and translate all diffuse references to the actual D3D11 texture arrays.
     [[nodiscard]] pipeline::AtlasUpload PrepareDiffuseUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
-        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque = false);
+        std::span<std::uint32_t> grassSlices, pipeline::GrassLod& lod, bool halfOpaque = false,
+        bool keepWhitelistFull = false, WhitelistAtlasKeepStats* outKeepStats = nullptr);
     [[nodiscard]] pipeline::AtlasUpload PrepareNormalUpload(pipeline::SnanTextureAtlas&& source, Scene& scene,
-        bool halfOpaque);
+        bool halfOpaque, bool keepWhitelistFull = false, WhitelistAtlasKeepStats* outKeepStats = nullptr);
 
     // Diffuse atlas slice of every grass mesh (same path normalization as the world materials; 0 = white).
     [[nodiscard]] std::vector<std::uint32_t> ResolveGrassDiffuseSlices(const SgrsGrassCache& grass, const pipeline::SnanTextureAtlas& atlas);

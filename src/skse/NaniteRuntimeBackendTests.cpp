@@ -2622,13 +2622,95 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     CHECK(backend.SeasonFolder().empty());
     selectSeason(SeasonSession::Base, 15);
     selectSeason(SeasonSession::Auto, 15); // Uncached summer also uses the base dataset.
+
+    // <=8 GB live ActiveCellWhitelist atlas reload gate (mirrors SkyrimHookLayer::PrepareFrame exact gate).
+    {
+        auto pollGameGate = [&](std::uint64_t expectedUploads) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool polledReload = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (backend.HasPendingDataset() || backend.NeedsAtlasReload(frame.settings)) {
+                    polledReload = true;
+                    backend.PollPendingDataset(frame.settings);
+                }
+                draw();
+                if (backend.IsDatasetReady() && backend.CompletedUploads() >= expectedUploads &&
+                    !backend.HasPendingDataset() && !backend.NeedsAtlasReload(frame.settings))
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK(polledReload);
+            REQUIRE(backend.IsDatasetReady());
+            CHECK(backend.CompletedUploads() == expectedUploads);
+            CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        };
+
+        // >8 GB card: live ActiveCellWhitelist toggle must NEVER trigger an atlas reload.
+        backend.ForceSmallCardForTests(false);
+        frame.settings.halfTextures = Config::HalfTextures::SmallCards;
+        frame.settings.activeCellWhitelist = true;
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        frame.settings.activeCellWhitelist = false;
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        CHECK(backend.CompletedUploads() == 15);
+
+        // <=8 GB card: live toggle OFF -> ON triggers exactly one atlas reload through the production gate.
+        backend.ForceSmallCardForTests(true);
+        CHECK_FALSE(backend.HasPendingDataset());
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        frame.settings.activeCellWhitelist = true;
+        CHECK_FALSE(backend.HasPendingDataset());
+        CHECK(backend.NeedsAtlasReload(frame.settings));
+        pollGameGate(16);
+
+        // Interior round-trip preserves the promoted <=8 GB upload with zero re-upload.
+        inside();
+        change(60, WorldChange::ReturnFromInterior);
+        active(16);
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+
+        // Live toggle ON -> OFF reloads back to baseline half-size and settles cleanly.
+        frame.settings.activeCellWhitelist = false;
+        CHECK(backend.NeedsAtlasReload(frame.settings));
+        pollGameGate(17);
+
+        // StreamedMaterials active suppresses promotion; VFS mount failure triggers exactly one reload
+        // and survives interior suspend/resume without double reload.
+        backend.ForceStreamedMaterialsAtStartForTests(true);
+        frame.settings.streamedMaterials = true;
+        frame.settings.activeCellWhitelist = true;
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        backend.ForceStreamedMaterialsMountFailedForTests(true);
+        CHECK(backend.NeedsAtlasReload(frame.settings));
+        pollGameGate(18);
+        inside();
+        change(60, WorldChange::ReturnFromInterior);
+        active(18);
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+
+        // Missing cache world never enters a reload loop.
+        change(0x0000DEADu, WorldChange::Replace);
+        waitFor([&] { return !backend.HasPendingDataset() && backend.Renderer().Summary().instanceCount == 0; });
+        CHECK_FALSE(backend.NeedsAtlasReload(frame.settings));
+        CHECK(backend.CompletedUploads() == 18);
+
+        // Restore world 60 for the final stale-source test below.
+        backend.ForceSmallCardForTests(false);
+        backend.ForceStreamedMaterialsAtStartForTests(false);
+        backend.ForceStreamedMaterialsMountFailedForTests(false);
+        frame.settings.streamedMaterials = false;
+        frame.settings.activeCellWhitelist = false;
+        change(60, WorldChange::Replace);
+        active(19);
+    }
+
     inside();
     std::ofstream(source, std::ios::binary | std::ios::app) << "stale";
     change(60, WorldChange::ReturnFromInterior);
     waitFor([&] { return backend.Renderer().Summary().instanceCount == 0; });
     CHECK_FALSE(backend.IsDatasetReady());
     CHECK_FALSE(backend.GetParentCatalog());
-    CHECK(backend.CompletedUploads() == 15);
+    CHECK(backend.CompletedUploads() == 19);
     backend.OnShutdown();
     CheckBackendDebugMessages(device.Get());
 }

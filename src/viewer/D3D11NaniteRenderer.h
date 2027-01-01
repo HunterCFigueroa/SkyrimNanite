@@ -56,6 +56,9 @@ namespace snan::world
 
 namespace snan::viewer
 {
+    struct PreparedSunDagShaders;
+    struct PreparedSunDagShadersDeleter { void operator()(PreparedSunDagShaders* p) const noexcept; };
+    using PreparedSunDagShadersPtr = std::unique_ptr<PreparedSunDagShaders, PreparedSunDagShadersDeleter>;
     using Microsoft::WRL::ComPtr;
     class DiskPageLoader;
     struct PhotoTextureDraw;
@@ -1119,6 +1122,10 @@ namespace snan::viewer
                                             const char* entry, const char* target, const D3D_SHADER_MACRO* macros,
                                             std::vector<std::uint8_t>& outBytecode, std::string* outError = nullptr);
         static bool PrecompileSunDagBlobs(const std::filesystem::path& shaderDir, std::string* outError = nullptr);
+        static PreparedSunDagShadersPtr PrepareSunDagShadersOffThread(ID3D11Device* device,
+            const std::filesystem::path& shaderDir, std::string* outError = nullptr);
+        bool InstallPreparedSunDagShaders(PreparedSunDagShaders& prepared, std::string* outError = nullptr);
+        [[nodiscard]] bool HasSunDagShaders() const noexcept { return m_sunDagShadersCompiled; }
         bool PrewarmSunDagShaders(std::string* outError = nullptr);
         [[nodiscard]] const std::string& LastSunDagError() const noexcept { return m_sunDagLastError; }
         void SetSnowColor(std::uint32_t rgba) {
@@ -2164,7 +2171,8 @@ namespace snan::viewer
             static constexpr std::uint8_t kQuestTree = 1u << 2;
             static constexpr std::uint8_t kObjectPlacement = 1u << 3;
             std::uint32_t baseFormId{};
-            std::uint32_t materialFlagsOr{};
+            std::uint16_t materialFlagsOr{};
+            std::uint16_t materialFlagsAnd{};
             std::uint32_t worldFlags{};
             std::array<float, 3> pos{};
             std::array<float, 3> rot{};

@@ -756,15 +756,17 @@ std::optional<Record> LoadRecord(const fs::path& folder) {
     r.failedMeshes = std::uint32_t(number(value(text, "Cache", "MissingMeshes")));
     r.failedPlacements = std::uint32_t(number(value(text, "Cache", "MissingPlacements")));
     r.finished = value(text, "Cache", "Finished");
+    r.identityWarning = value(text, "Cache", "IdentityWarning");
     return r;
 }
 void SaveRecord(const fs::path& folder, const Record& r) {
     writeText(folder / L"cache.ini",
               std::format("; Written by SkyrimNanite. Delete this folder to build the distance again.\r\n[Cache]\r\nBuild={}\r\n"
                           "Key={:016x}\r\nDetail={}\r\nRebuiltFor={}\r\nBytes={}\r\nSeconds={}\r\nMissingMeshes={}\r\n"
-                          "MissingPlacements={}\r\nFinished={}\r\n",
+                          "MissingPlacements={}\r\nFinished={}\r\n{}",
                           r.build, r.key, Name(r.detail), oneLine(r.rebuiltFor), r.bytes, r.seconds, r.failedMeshes,
-                          r.failedPlacements, r.finished));
+                          r.failedPlacements, r.finished,
+                          r.identityWarning.empty() ? "" : "IdentityWarning=" + oneLine(r.identityWarning) + "\r\n"));
 }
 std::uint64_t FailureFingerprint(const Game& game) {
     // Hashes plugin/archive sizes and write times so fixing a broken .esp/.bsa in place
@@ -903,8 +905,26 @@ std::string terrainProblem(const fs::path& dir, const pipeline::ProfileSources& 
     return {};
 }
 
+// Log before entering the VFS. Keep the last checkpoint useful on a slow
+// launch without writing a line for each of the thousands of loose assets.
+struct InspectionProgress {
+    using Clock = std::chrono::steady_clock;
+    const InspectionLog& log;
+    Clock::time_point start = Clock::now(), next = start;
+
+    void Phase(std::string_view phase) {
+        if (!log) return;
+        const auto now = Clock::now();
+        log(std::format("{} (+{} ms)", phase, std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count()));
+        next = now + std::chrono::seconds(2);
+    }
+    bool Due(size_t i) const { return log && (!i || Clock::now() >= next); }
+};
+
 // The first input of a build that is not what it was. Empty if nothing changed.
-std::string firstChange(const Game& game, const fs::path& build, bool virtualTerrain) try {
+std::string firstChange(const Game& game, const fs::path& build, bool virtualTerrain,
+                        InspectionMode mode, InspectionProgress& progress) try {
+    progress.Phase("WorldFolders");
     const auto worlds = WorldFolders(build);
     if (worlds.empty()) return "The build is incomplete";
     if (virtualTerrain) {
@@ -919,13 +939,19 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
         }
     }
     std::vector<std::future<pipeline::ProfileSources>> loading;
-    for (const auto& world : worlds)
-        loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
+    if (mode == InspectionMode::Parallel) {
+        for (const auto& world : worlds)
+            loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
+    }
     // The seasons share nearly all of their files with the usual world. Look each one up once.
     pipeline::ProfileSources all;
     std::unordered_set<std::uint64_t> seen;
-    for (size_t i = 0; i < loading.size(); ++i) {
-        auto sources = loading[i].get();
+    for (size_t i = 0; i < worlds.size(); ++i) {
+        if (progress.Due(i))
+            progress.Phase(std::format("LoadManifests {}/{} (at or after {})", i + 1, worlds.size(),
+                                       Utf8(worlds[i].lexically_relative(build))));
+        auto sources = mode == InspectionMode::SerialStartup
+            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : loading[i].get();
         if (virtualTerrain) {
             const auto& dir = worlds[i];
             const auto root = dir.parent_path() == build ? dir : dir.parent_path();
@@ -940,23 +966,25 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
                 if (seen.insert(XXH64(identity, sizeof(identity), 0)).second) (all.*group).push_back(std::move(e));
             }
     }
-    return pipeline::FirstChangedSource(all, game.data);
+    return pipeline::FirstChangedSource(all, game.data, mode, [&](size_t i, std::string_view path) {
+        if (progress.Due(i))
+            progress.Phase(std::format("CheckLiveFiles {}/{} (at or after {})", i + 1, seen.size(), path));
+    });
 } catch (const std::exception& e) {
     return e.what();
 }
 } // namespace
 
-Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder) {
+Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
+                InspectionMode mode, const InspectionLog& log) {
     Verdict v;
-    // Skyrim waits for this, so the lists and the files are looked at side by side.
-    auto key = std::async(std::launch::async, [&] { return InputKey(game, plan); });
+    InspectionProgress progress{log};
+    // Never overlap directory enumeration with manifest or live source reads under USVFS.
+    progress.Phase("InputKey");
+    v.key = InputKey(game, plan);
+    progress.Phase("ReadRecords");
     const auto request = RebuildReason(folder);
     const auto record = LoadRecord(folder);
-    std::string changed;
-    if (record && request.empty())
-        changed = firstChange(game, folder / FromUtf8(record->build),
-                              plan.virtualTerrain && std::ranges::contains(plan.worlds, "Tamriel"));
-    v.key = key.get();
     if (const auto failure = LoadFailure(folder);
         failure && failure->key == v.key && request.empty() &&
         (!failure->contentHash || failure->contentHash == FailureFingerprint(game)))
@@ -974,8 +1002,10 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder) {
         v.reason = "Your mods, load order or settings changed";
         return v;
     }
-    v.reason = std::move(changed);
+    v.reason = firstChange(game, v.build, plan.virtualTerrain && std::ranges::contains(plan.worlds, "Tamriel"),
+                           mode, progress);
     if (v.reason.empty() && plan.automatic && plan.visited && v.failed.empty()) {
+        progress.Phase("CheckVisits");
         const auto visits = LoadVisits(folder);
         if (!visits.empty())
             for (const auto& w : LoadCandidates(v.build))

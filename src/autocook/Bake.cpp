@@ -116,11 +116,14 @@ class Worker {
 
 public:
     std::uint32_t missingMeshes{}, missingPlacements{};
+    std::string identityWarning;
 
     Worker(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop,
            std::unique_ptr<std::ostream> log)
         : request_(request), report_(report), stop_(stop), log_(std::move(log)) {}
     void Log(std::string_view line) {
+        // Also sees the other worker's buffered output when it is merged.
+        if (identityWarning.empty() && line.starts_with(pipeline::fallbackPrefix)) identityWarning = line;
         if (*log_ << line << "\r\n" << std::flush || triedFallback_) return;
         triedFallback_ = true;
         const auto fallback = LogFolder({}) / request_.log.filename();
@@ -527,6 +530,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         record.key = request.key;
         record.detail = request.plan.detail;
         record.rebuiltFor = extend ? previous->rebuiltFor : request.rebuiltFor;
+        record.identityWarning = extend && worker.identityWarning.empty() ? previous->identityWarning : worker.identityWarning;
         record.failedMeshes = worker.missingMeshes + (extend ? previous->failedMeshes : 0);
         record.failedPlacements = worker.missingPlacements + (extend ? previous->failedPlacements : 0);
         record.bytes = folderBytes(work) + (extend ? previous->bytes : 0);

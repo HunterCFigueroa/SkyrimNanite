@@ -210,7 +210,11 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     }
     void PollPendingDataset(const Config& settings) override;
     bool HasPendingDataset() const override;
+    bool NeedsAtlasReload(const Config& settings) const override;
     bool IsResumedReady() const override;
+    void ForceSmallCardForTests(bool smallCard) noexcept { smallCard_ = smallCard; }
+    void ForceStreamedMaterialsAtStartForTests(bool enabled) noexcept { streamedMaterialsAtStart_ = enabled; }
+    void ForceStreamedMaterialsMountFailedForTests(bool failed) noexcept { streamedMaterialsMountFailed_ = failed; }
     unsigned FullGeometryBatches() const override {
         return IsDatasetReady() ? renderer_.FullGeometryBatches() : 0;
     }
@@ -246,7 +250,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
                                     bool useDag = false) override;
     void OnActiveShadowSceneCleared() override;
     void OnShadowInstanceEvicted(std::uint32_t instanceIndex) override;
+    void OnShadowModeChanged(bool wantDag, bool wantSw, bool wantVsm, bool wantMv) override;
     void OnRenderShadowCascade(const ShadowCascadeSnapshot& cascade) override;
+    void OnRenderShadowCascadesMultiView(std::span<const ShadowCascadeSnapshot> cascades) override;
     bool OnShadeNativeSun(const viewer::NativeSunView& view) override {
         return IsDatasetReady() && renderer_.ShadeNativeSun(view);
     }
@@ -254,6 +260,10 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     bool IsShadowBatcherReady() const override;
     [[nodiscard]] bool IsShadowDagMode() const noexcept { return shadowBatcher_.IsDagMode(); }
     [[nodiscard]] bool IsShadowInstanceHiddenForTests(std::uint32_t idx) const noexcept { return shadowBatcher_.IsInstanceHidden(idx); }
+    [[nodiscard]] bool HasShadowSwShadersForTests() const noexcept { return shadowBatcher_.HasSwShaders(); }
+    [[nodiscard]] bool HasShadowVsmShadersForTests() const noexcept { return shadowBatcher_.HasVsmShaders(); }
+    [[nodiscard]] bool HasShadowMultiViewShadersForTests() const noexcept { return shadowBatcher_.HasMultiViewShaders(); }
+    [[nodiscard]] bool HasSunDagShadersForTests() const noexcept { return renderer_.HasSunDagShaders(); }
     bool WaitForPendingShadowDagForTests();
 
     [[nodiscard]] bool IsRendererReady() const noexcept {
@@ -301,19 +311,26 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     struct UploadSettings {
         std::uint32_t pool{}, budget{};
         bool disk{}, grass{}, land{}, lights{}, masks{}, virtualTerrain{}, streamedMaterials{};
+        bool keepWhitelistFull{};
         std::uint32_t materialStreamPoolMB{}, materialStreamBudgetMBPerFrame{};
         Config::HalfTextures half{};
-        explicit UploadSettings(const Config& c, bool streamedMaterialsReady)
+        explicit UploadSettings(const Config& c, bool streamedMaterialsAtStart,
+                                bool streamedMaterialsEffective, bool smallCard)
             : pool(c.geometryPoolMB), budget(c.streamBudgetMBPerFrame),
               disk(c.diskBackedStreaming), grass(c.enableDistantGrass), land(c.landSurface),
               lights(c.staticLights), masks(c.surfaceMasks), virtualTerrain(c.virtualTerrain),
-              streamedMaterials(streamedMaterialsReady), materialStreamPoolMB(c.materialStreamPoolMB),
+              streamedMaterials(streamedMaterialsAtStart),
+              keepWhitelistFull(smallCard && c.geometryPoolMB > 0u &&
+                                c.halfTextures == Config::HalfTextures::SmallCards &&
+                                c.activeCellWhitelist && !streamedMaterialsEffective),
+              materialStreamPoolMB(c.materialStreamPoolMB),
               materialStreamBudgetMBPerFrame(c.materialStreamBudgetMBPerFrame), half(c.halfTextures) {}
         bool operator==(const UploadSettings&) const = default;
     };
     struct Dataset {
-        explicit Dataset(const Config& config, bool streamedMaterialsReady)
-            : settings(config, streamedMaterialsReady) {}
+        explicit Dataset(const Config& config, bool streamedMaterialsAtStart,
+                         bool streamedMaterialsEffective, bool smallCard)
+            : settings(config, streamedMaterialsAtStart, streamedMaterialsEffective, smallCard) {}
         UploadSettings settings;
         std::uint32_t worldspaceFormId{};
         std::uint64_t generation{};
@@ -342,6 +359,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         bool reuse{};
         bool restart{};
         bool hasGrass{};
+        bool materialVfsFailed{};
         double loadMs{};
         bool Prepare(viewer::D3D11NaniteRenderer& target, std::stop_token stop = {});
     };
@@ -385,6 +403,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     void UploadPendingDataset(const Config& settings); // render thread only
     void Render(const SkyrimFrameSnapshot& frame, bool reflection);
 
+    [[nodiscard]] bool EffectiveStreamedMaterials(const Config& c) const noexcept {
+        return streamedMaterialsAtStart_ && c.streamedMaterials && !streamedMaterialsMountFailed_;
+    }
     [[nodiscard]] pipeline::SourceMatch Match() const {
         return cacheRoot_.empty() ? pipeline::SourceMatch::Exact : pipeline::SourceMatch::SizeAndTime;
     }
@@ -405,6 +426,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::string nativeLightingError_;
     bool initialized_{};
     bool streamedMaterialsAtStart_{};
+    bool streamedMaterialsMountFailed_{};
+    bool smallCard_{};
+    bool uploadedKeepWhitelistFull_{};
     std::uint32_t lastParityMask_{0xFFFFFFFFu};
     bool shadowInitialized_{};
     bool resumedReady_{};
@@ -440,14 +464,24 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     bool shadowDagStopRequested_{false};
     bool shadowDagWorkerBusy_{false};
     bool shadowDagPrewarmOnly_{false};
+    bool shadowWantDagShader_{false};
+    bool shadowWantSwShader_{false};
+    bool shadowWantVsmShader_{false};
+    bool shadowWantMvShader_{false};
+    bool shadowWantSunDagShader_{false};
     std::unique_ptr<ShadowDagJob> queuedShadowDagJob_;
     std::atomic<std::uint64_t> shadowDagGeneration_{0};
     std::atomic<bool> shadowDagInFlight_{false};
     std::atomic<bool> shadowDagReady_{false};
+    std::atomic<bool> shadowShadersReady_{false};
+    std::atomic<bool> sunDagShadersReady_{false};
     std::atomic<bool> shadowDagBlobsPrewarmed_{false};
     std::atomic<bool> shadowDagPrewarmRequested_{false};
     bool sunDagErrLogged_{false};
     mutable std::mutex shadowDagLock_;
+    Microsoft::WRL::ComPtr<ID3D11Device> shadowDevice_;
+    std::vector<viewer::PreparedShadowShadersPtr> pendingShadowShaders_;
+    std::vector<viewer::PreparedSunDagShadersPtr> pendingSunDagShaders_;
     std::unique_ptr<PendingShadowDag> pendingShadowDag_;
     std::vector<std::uint32_t> shadowPendingEvictions_;
     mutable std::mutex shadowDagCacheLock_;

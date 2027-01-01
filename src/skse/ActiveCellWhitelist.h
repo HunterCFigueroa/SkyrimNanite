@@ -27,9 +27,16 @@ struct Options {
     std::uint32_t scope{1u};   // 1 = primary static-opaque (mtn/rock/arch), 2 = all strict exterior statics
     bool allowEnvMap{true};    // allow kEnvMap / kProjectedUV (still blocks glow, emissive, parallax, TruePBR)
     std::uint32_t minRing{1u}; // minimum Chebyshev ring from center cell (0..2; default 1 preserves Ring-0 foreground shadows/textures)
+    bool allowTwoSided{false}; // opt-in: allow opaque two-sided mountain/rock/cliff slabs (still blocks alpha-test/blend/foliage/decals)
 
     bool operator==(const Options&) const noexcept = default;
 };
+
+// Two-sided opt-in is strictly restricted to mountain/rock/cliff slabs (never architecture banners, leaves, or foliage).
+inline bool CategoryAllowsTwoSided(whitelist_census::StaticCategory cat) noexcept {
+    return cat == whitelist_census::StaticCategory::Mountain ||
+           cat == whitelist_census::StaticCategory::RockCliff;
+}
 
 // Pure path/scope eligibility check (also unit-tested offline without Skyrim headers).
 inline bool IsExcludedStaticModelPath(std::string_view path) noexcept {
@@ -95,8 +102,10 @@ struct ShapeEligibilityFlags {
     bool glowOrActiveEmit{};
 };
 
-inline bool ShapeEligible(const ShapeEligibilityFlags& f, bool allowEnvMap) noexcept {
-    if (!f.rigid || f.skinned || f.alphaBlend || f.alphaTest || f.decal || f.twoSided ||
+inline bool ShapeEligible(const ShapeEligibilityFlags& f, bool allowEnvMap,
+                          bool allowTwoSided = false) noexcept {
+    if (!f.rigid || f.skinned || f.alphaBlend || f.alphaTest || f.decal ||
+        (!allowTwoSided && f.twoSided) ||
         f.nonLightingOrLod || f.parallax || f.truePbr || f.vertexAlpha || f.glowOrActiveEmit) {
         return false;
     }
@@ -122,7 +131,6 @@ struct BuildStats {
 struct CollectedWhitelist {
     std::unordered_set<const RE::BSGeometry*> shapes;
     std::vector<std::uint32_t> formIds; // sorted, unique
-    std::unordered_set<std::uint32_t> formSet;
     BuildStats stats{};
 };
 

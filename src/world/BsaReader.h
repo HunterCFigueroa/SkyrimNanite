@@ -98,6 +98,9 @@ public:
                                 std::span<const std::string_view> subdirsToIndex,
                                 const std::function<void()>& profileReady);
     const auto& IndexedLoose() const { return indexedLoose_; }
+    // True only if the winning loose file already had this future write time
+    // and size when indexed, before the cooker read the assets.
+    bool MatchesFutureStamp(const std::string& key, uint64_t size, uint64_t written) const;
     void MountArchive(const std::filesystem::path& archive);
     // The same for several, reading their indices in parallel. Returns one error per archive, empty if it
     // mounted. Strict throws the first error instead.
@@ -141,6 +144,8 @@ private:
     Resolved Resolve(const std::string& key) const;
     std::vector<std::filesystem::path> roots_;
     std::unordered_map<std::string, std::filesystem::path> indexedLoose_;
+    struct FileStamp { uint64_t size, written; };
+    std::unordered_map<std::filesystem::path, FileStamp> futureStamps_;
     // Which archive has the winning entry. In parts, so that several threads can fill it.
     struct Location {
         uint32_t archive;

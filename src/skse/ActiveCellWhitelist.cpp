@@ -1,22 +1,21 @@
 #include "PCH.h"
 #include "ActiveCellWhitelist.h"
 #include "RuntimeBackend.h"
+#include "SessionDiagnostics.h"
 #include "core/SnanFormat.h"
 #include "viewer/SceneBuilder.h"
-#include "world/BsaReader.h"
 #include <RE/B/bhkNiCollisionObject.h>
 #include <RE/B/bhkRigidBody.h>
 #include <RE/H/hkpRigidBody.h>
 #include <RE/T/TESObjectSTAT.h>
 #include <algorithm>
 #include <cmath>
-#include <string>
 
 namespace snan::skse::whitelist {
 namespace {
 
-constexpr std::uint32_t kDisallowedCookedMaterialFlags =
-    kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage | viewer::kMissingDiffuse;
+constexpr std::uint32_t kBaseDisallowedCookedMaterialFlags =
+    kMaterialFlagAlphaTest | kMaterialFlagFoliage | viewer::kMissingDiffuse;
 
 bool IsExcludedRef(RE::TESObjectREFR& ref) {
     return !ref.Is(RE::FormType::Reference) || ref.IsActor() || ref.IsDynamicForm() ||
@@ -98,7 +97,7 @@ ShapeEligibilityFlags InspectTriShape(RE::BSGeometry& geom, bool rigidAncestry) 
 }
 
 // Strict whole-reference tree walk: returns false if ANY child node or shape is culled or fails eligibility.
-bool CollectRigidOpaqueShapes(RE::NiAVObject& obj, bool allowEnvMap,
+bool CollectRigidOpaqueShapes(RE::NiAVObject& obj, bool allowEnvMap, bool allowTwoSided,
                               std::vector<RE::BSGeometry*>& outShapes, unsigned depth = 0u) {
     if (depth >= 64u) return false;
     if (obj.GetAppCulled()) return false;
@@ -106,14 +105,14 @@ bool CollectRigidOpaqueShapes(RE::NiAVObject& obj, bool allowEnvMap,
 
     if (auto* geom = obj.AsGeometry()) {
         const auto flags = InspectTriShape(*geom, true);
-        if (!ShapeEligible(flags, allowEnvMap)) return false;
+        if (!ShapeEligible(flags, allowEnvMap, allowTwoSided)) return false;
         outShapes.push_back(geom);
         return true;
     }
 
     if (auto* node = obj.AsNode()) {
         for (const auto& child : node->GetChildren()) {
-            if (child && !CollectRigidOpaqueShapes(*child, allowEnvMap, outShapes, depth + 1u)) {
+            if (child && !CollectRigidOpaqueShapes(*child, allowEnvMap, allowTwoSided, outShapes, depth + 1u)) {
                 return false;
             }
         }
@@ -134,6 +133,7 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
     if (!center) return out;
     int centerX = 0, centerY = 0;
     {
+        const diagnostics::LockScope breadcrumb("wl-cell");
         RE::BSSpinLockGuard lock(center->GetRuntimeData().spinLock);
         auto* pos = center->GetCoordinates();
         if (!pos) return out;
@@ -144,10 +144,9 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
     struct CandidateRef {
         RE::NiPointer<RE::TESObjectREFR> ref;
         std::uint8_t zone{}; // 0=r0, 1=r1, 2=r2, 3=sky
-        int radius{};
     };
     std::vector<CandidateRef> candidates;
-    candidates.reserve(2048u);
+    candidates.reserve(8192u);
 
     const int halfGrid = static_cast<int>(grid.length / 2u);
     for (unsigned gx = 0; gx < grid.length; ++gx) {
@@ -155,6 +154,7 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
             auto* cell = grid.GetCell(gx, gy);
             if (!cell) continue;
             auto& d = cell->GetRuntimeData();
+            const diagnostics::LockScope breadcrumb("wl-cell");
             RE::BSSpinLockGuard lock(d.spinLock);
             auto* pos = cell->GetCoordinates();
             if (!pos || d.worldSpace != &world || !cell->IsAttached() || !d.loadedData ||
@@ -165,7 +165,7 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
             if (radius > halfGrid || radius < static_cast<int>(opts.minRing)) continue;
             const std::uint8_t zone = radius == 0 ? 0u : (radius == 1 ? 1u : 2u);
             for (const auto& ref : d.references) {
-                if (ref) candidates.push_back({ref, zone, radius});
+                if (ref) candidates.push_back({ref, zone});
             }
         }
     }
@@ -173,7 +173,9 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
     if (auto* skyCell = world.skyCell) {
         auto& d = skyCell->GetRuntimeData();
         std::vector<RE::NiPointer<RE::TESObjectREFR>> skyRefs;
+        skyRefs.reserve(8192u);
         {
+            const diagnostics::LockScope breadcrumb("wl-cell");
             RE::BSSpinLockGuard lock(d.spinLock);
             skyRefs.assign(d.references.begin(), d.references.end());
         }
@@ -186,7 +188,7 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
             const int cy = static_cast<int>(std::floor(pos.y / 4096.0f));
             const int radius = std::max(std::abs(cx - centerX), std::abs(cy - centerY));
             if (radius < static_cast<int>(opts.minRing) || radius > maxSkyR) continue;
-            candidates.push_back({std::move(ref), 3u, radius});
+            candidates.push_back({std::move(ref), 3u});
         }
     }
 
@@ -214,23 +216,32 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
 
         const char* rawModel = stat->GetModel();
         if (!rawModel || !*rawModel) continue;
-        const std::string model = world::NormalizeVirtualPath(rawModel);
-        if (!ModelEligibleForScope(model, opts.scope)) continue;
+        const std::string_view modelView(rawModel);
+        if (!ModelEligibleForScope(modelView, opts.scope)) continue;
+        const auto cat = whitelist_census::ClassifyStaticCategory(modelView);
 
         RE::NiPointer<RE::NiAVObject> root(ref.Get3D());
         if (!root || root->GetAppCulled() || !root->parent || StillFadingIn(*root)) continue;
+
+        const bool allowTwoSidedRef = opts.allowTwoSided && CategoryAllowsTwoSided(cat);
+        const std::uint32_t disallowedCooked =
+            kBaseDisallowedCookedMaterialFlags | (allowTwoSidedRef ? 0u : kMaterialFlagDoubleSided);
 
         const auto pos = ref.GetPosition();
         const auto rot = ref.GetAngle();
         const auto cooked = backend.QueryCookedPlacement(
             formId, stat->GetFormID(), {pos.x, pos.y, pos.z}, {rot.x, rot.y, rot.z}, ref.GetScale());
-        if (!CookedPlacementEligible(cooked, kDisallowedCookedMaterialFlags)) {
+        if (!CookedPlacementEligible(cooked, disallowedCooked)) {
             ++out.stats.refsRejectedCooked;
             continue;
         }
 
+        // Require EVERY cooked submesh of the reference to be double-sided (materialFlagsAnd) before
+        // admitting live two-sided shapes, so mixed single/double-sided meshes fail closed cleanly.
+        const bool cookedAllowsTwoSided =
+            allowTwoSidedRef && ((cooked.materialFlagsAnd & kMaterialFlagDoubleSided) != 0u);
         refShapes.clear();
-        if (!CollectRigidOpaqueShapes(*root, opts.allowEnvMap, refShapes) || refShapes.empty()) {
+        if (!CollectRigidOpaqueShapes(*root, opts.allowEnvMap, cookedAllowsTwoSided, refShapes) || refShapes.empty()) {
             ++out.stats.refsRejectedShape;
             continue;
         }
@@ -245,12 +256,10 @@ CollectedWhitelist Build(RE::TESWorldSpace& world, RE::GridCellArray& grid,
         }
         if (addedShapes == 0u) continue;
 
-        out.formSet.insert(formId);
         out.formIds.push_back(formId);
         ++out.stats.refsAdmitted;
         if (cand.zone == 3u) ++out.stats.skyRefsAdmitted;
         out.stats.shapesAdmitted += addedShapes;
-        const auto cat = whitelist_census::ClassifyStaticCategory(model);
         ++out.stats.refsByCat[static_cast<std::size_t>(cat)];
         ++out.stats.refsByZone[cand.zone];
     }

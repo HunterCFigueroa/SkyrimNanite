@@ -131,6 +131,7 @@ struct Config {
     bool activeCellWhitelist = false; // Opt-in live 0-horizon active-cell static-opaque whitelist replacement (default OFF, hot-toggleable).
     std::uint32_t activeCellWhitelistScope = 1; // 1 = primary static-opaque (mountains/rocks/architecture), 2 = all strict exterior statics.
     bool activeCellWhitelistAllowEnvMap = true; // Allow kEnvMap/kProjectedUV when ActiveCellWhitelist=true (still blocks glow/emissive/parallax/PBR).
+    bool activeCellWhitelistAllowTwoSided = false; // Opt-in M2: allow opaque rigid kTwoSided mountain/rock/cliff slabs (still blocks foliage/alpha/decal).
     std::uint32_t activeCellWhitelistMinRing = 1; // Minimum active-cell Chebyshev ring (0 = full 0-150m grid, 1 = Ring 1/2 + skyCell [default]).
     std::uint32_t captureFrame = 0;
     bool captureSceneColor = false;
@@ -279,6 +280,7 @@ struct Config {
         benchmarkReferenceOnly = passive;
         if (!passive) return;
         enabled = forceVanillaLODSuppression = enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
+        naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
         activeCellWhitelist = false;
         activeCellWhitelistCensus = false;
         captureFrame = 0;
@@ -302,5 +304,6 @@ struct Config {
 // Inspects NGIO's GrassControl.ini / GrassControl.config.txt for settings that render native grass
 // outside Skyrim's attached 5x5 grid (rings 3-10), which overlaps SkyrimNanite distant grass.
 // Returns empty when no overlap is configured.
+std::string DetectNgioNgOverlap(std::string_view grassControlIni);
 std::string DetectNgioExtendedGrassOverlap(std::string_view grassControlText);
 } // namespace snan::skse

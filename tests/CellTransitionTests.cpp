@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
 #include <DirectXPackedVector.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -435,11 +436,16 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
         d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
         d.Format = format;
         d.BindFlags = bind;
+        if (!bind) {
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        }
         ComPtr<ID3D11Texture2D> t;
         REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &t)));
         return t;
     };
     const auto color = surface(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET);
+    const auto readColor = surface(DXGI_FORMAT_R16G16B16A16_FLOAT, 0);
     const auto depthTex = surface(DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL);
     ComPtr<ID3D11RenderTargetView> mainRtv;
     ComPtr<ID3D11DepthStencilView> mainDsv;
@@ -476,11 +482,21 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
         v.colorRgba8 = 0xffffffffu;
     }
     quad.packedTriangles = {0x020100u, 0x030200u};
-    const auto assetId = r.AddAsset(std::move(quad));
-
     constexpr std::uint32_t kFormA = 0x1001u, kBaseA = 0x2001u;
     constexpr std::uint32_t kFormCond = 0x1002u, kBaseCond = 0x2002u;
+    constexpr std::uint32_t kFormMixed = 0x1003u, kBaseMixed = 0x2003u;
+    constexpr std::uint32_t kFormAll2S = 0x1004u, kBaseAll2S = 0x2004u;
+    SnanAsset mixedQuad = quad;
+    mixedQuad.materials[0].flags = kMaterialFlagDoubleSided;
+    mixedQuad.materials.emplace_back().flags = 0u;
+    const auto mixedAssetId = r.AddAsset(std::move(mixedQuad));
+    SnanAsset all2sQuad = quad;
+    all2sQuad.materials[0].flags = kMaterialFlagDoubleSided;
+    const auto all2sAssetId = r.AddAsset(std::move(all2sQuad));
+    const auto assetId = r.AddAsset(std::move(quad));
+
     const std::uint32_t cellA = CellGridIndex(0, 0);
+    const std::uint32_t cellB = CellGridIndex(1, 0);
     XMFLOAT4X4 worldA;
     XMStoreFloat4x4(&worldA, XMMatrixTranslation(2048.f, 2048.f, 0.f));
     const std::uint32_t instA = r.AddInstance(assetId, worldA, cellA, {}, 0u, false, false, {}, 0u, {}, kFormA,
@@ -488,16 +504,34 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
     // Instance with a cooked enable-parent condition (condition index 1) must fail closed even when enabled.
     r.AddInstance(assetId, worldA, cellA, {}, 1u, false, false, {}, 0u, {}, kFormCond,
                   0u, 0, 0, kBaseCond, {0.f, 0.f, 0.f}, 1.0f);
+    // Mixed single/double-sided vs uniformly double-sided assets in an offscreen cell for materialFlagsAnd/Or checks.
+    XMFLOAT4X4 worldB;
+    XMStoreFloat4x4(&worldB, XMMatrixTranslation(6144.f, 2048.f, 0.f));
+    r.AddInstance(mixedAssetId, worldB, cellB, {}, 0u, false, false, {}, 0u, {}, kFormMixed,
+                  0u, 1, 0, kBaseMixed, {0.f, 0.f, 0.f}, 1.0f);
+    r.AddInstance(all2sAssetId, worldB, cellB, {}, 0u, false, false, {}, 0u, {}, kFormAll2S,
+                  0u, 1, 0, kBaseAll2S, {0.f, 0.f, 0.f}, 1.0f);
     const std::array condWords{0xFFFFFFFFu};
     REQUIRE(r.CommitScene(&err, condWords));
     REQUIRE(r.SetConditionVisibilityMask(condWords));
 
-    // 1. QueryCookedPlacement: Matched (including 2*pi rotation wraparound) + strict rejections
+    // 1. QueryCookedPlacement: Matched (including 2*pi rotation wraparound), materialFlagsAnd/Or + strict rejections
     const float kTwoPi = 6.28318530717958647692f;
     const auto ok = r.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f + kTwoPi, -0.2f - kTwoPi, 1.5f}, 1.25f);
     CHECK(ok.status == CookedMatchStatus::Matched);
     CHECK(ok.instanceCount == 1u);
     CHECK(ok.materialFlagsOr == 0u);
+    CHECK(ok.materialFlagsAnd == 0u);
+
+    const auto mixedQ = r.QueryCookedPlacement(kFormMixed, kBaseMixed, {6144.f, 2048.f, 0.f}, {0.f, 0.f, 0.f}, 1.0f);
+    CHECK(mixedQ.status == CookedMatchStatus::Matched);
+    CHECK((mixedQ.materialFlagsOr & kMaterialFlagDoubleSided) != 0u);
+    CHECK((mixedQ.materialFlagsAnd & kMaterialFlagDoubleSided) == 0u); // mixed submesh fails per-submesh double-sided check
+
+    const auto all2sQ = r.QueryCookedPlacement(kFormAll2S, kBaseAll2S, {6144.f, 2048.f, 0.f}, {0.f, 0.f, 0.f}, 1.0f);
+    CHECK(all2sQ.status == CookedMatchStatus::Matched);
+    CHECK((all2sQ.materialFlagsOr & kMaterialFlagDoubleSided) != 0u);
+    CHECK((all2sQ.materialFlagsAnd & kMaterialFlagDoubleSided) != 0u);
 
     CHECK(r.QueryCookedPlacement(kFormA, 0x9999u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
     CHECK(r.QueryCookedPlacement(kFormA, 0u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
@@ -539,8 +573,9 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
         return r.ReadbackLastFrameStats().VisibleTriangles();
     };
 
-    // Hide cellA in CellMask -> baseline draws 0 tris for kFormA (kFormCond is also in cellA so both hidden)
+    // Hide cellA and cellB in CellMask -> baseline draws 0 tris
     mask[cellA >> 5u] &= ~(1u << (cellA & 31u));
+    mask[cellB >> 5u] &= ~(1u << (cellB & 31u));
     CHECK(renderOnce() == 0u);
     CHECK(r.ActiveXorInstanceCount() == 0u);
 
@@ -563,21 +598,119 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
 
     // Cell becomes visible in CellMask while ObjectHandoff tries to hide instA + dissolve it:
     // whitelist invariant forces (cellVis ^ xorBit) == 1 (XOR=0) and excludes instA from dissolve.
+    // Set nativeShadowRange > camera distance (12,000u) so GeometryOptions & 64 is active and OwnerWeight
+    // genuinely evaluates the dissolve plane (bit 128).
+    auto readCenterLuma = [&]() -> float {
+        ctx->CopyResource(readColor.Get(), color.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(ctx->Map(readColor.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        const auto* row = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(mapped.pData) + (size / 2) * mapped.RowPitch);
+        const float rC = PackedVector::XMConvertHalfToFloat(row[(size / 2) * 4 + 0]);
+        const float gC = PackedVector::XMConvertHalfToFloat(row[(size / 2) * 4 + 1]);
+        const float bC = PackedVector::XMConvertHalfToFloat(row[(size / 2) * 4 + 2]);
+        ctx->Unmap(readColor.Get(), 0);
+        return std::max({rC, gC, bC});
+    };
+
     mask[cellA >> 5u] |= (1u << (cellA & 31u));
     const std::array handoffArr{ObjectPlacement{cellA, kFormA, instA}};
+    p.nativeShadowRange = 20000.f;
     p.objectHandoff = handoffArr;
     p.objectDissolve = handoffArr;
     p.dissolveWeight = 0.0f;
     p.activeCellWhitelistForms = wlArr;
-    CHECK(renderOnce() >= 2u);
+    CHECK(renderOnce() == 4u);
     CHECK(r.ActiveXorInstanceCount() == 0u);
+
+    // Disable kFormCond so ONLY kFormA can shade the center pixel:
+    // 2a. Control (WITHOUT whitelist, instA in objectDissolve with dissolveWeight=0.0f):
+    // NaniteDraw floors dissolved alpha at 1/512 (zero marks grass), so blended luma is ~1.5/512 (~0.00293).
+    const std::array condOff{0u};
+    REQUIRE(r.SetConditionVisibilityMask(condOff));
+    p.objectHandoff = {};
+    p.objectDissolve = handoffArr;
+    p.activeCellWhitelistForms = {};
+    CHECK(renderOnce() == 2u);
+    const float dissolvedLuma = readCenterLuma();
+    CHECK(dissolvedLuma < 0.01f);
+
+    // 2b. With whitelist: instA is excluded from dissolve AND override keeps it visible -> full un-dissolved luma!
+    p.objectHandoff = handoffArr;
+    p.objectDissolve = handoffArr;
+    p.activeCellWhitelistForms = wlArr;
+    CHECK(renderOnce() == 2u);
+    CHECK(r.ActiveXorInstanceCount() == 0u);
+    const float whitelistedLuma = readCenterLuma();
+    CHECK(whitelistedLuma > 0.5f);
+    CHECK(whitelistedLuma > 100.0f * dissolvedLuma);
 
     // Clear whitelist & handoff and hide cellA again -> back to 0 tris, 0 active XOR
     mask[cellA >> 5u] &= ~(1u << (cellA & 31u));
+    p.nativeShadowRange = 0.f;
     p.objectHandoff = {};
     p.objectDissolve = {};
     p.activeCellWhitelistForms = {};
     CHECK(renderOnce() == 0u);
     CHECK(r.ActiveXorInstanceCount() == 0u);
     for (const auto& msg : r.DrainDebugMessages()) FAIL_CHECK(msg);
+
+    // 3. AdoptUpload scene swap resets stale XOR state and preserves cooked placement metadata
+    auto makeQuad = []() {
+        SnanAsset q;
+        q.materials.emplace_back().flags = 0u;
+        auto& gq = q.groups.emplace_back();
+        gq.error = std::numeric_limits<float>::max();
+        gq.clusterCount = 1;
+        auto& cq = q.clusters.emplace_back();
+        gq.radius = cq.radius = 2500.f;
+        cq.refinedGroup = -1;
+        cq.packedCone = 0x7f000000u;
+        cq.packedCounts = PackClusterCounts(4, 2);
+        cq.packedMeta = PackClusterMeta(0, 0, 0u);
+        cq.aabbMin[0] = cq.aabbMin[1] = -1200.f;
+        cq.aabbMax[0] = cq.aabbMax[1] = 1200.f;
+        for (const auto xy : {XMFLOAT2{-1200,-1200}, XMFLOAT2{1200,-1200}, XMFLOAT2{1200,1200}, XMFLOAT2{-1200,1200}}) {
+            auto& v = q.vertices.emplace_back();
+            v.pos[0] = xy.x;
+            v.pos[1] = xy.y;
+            v.colorRgba8 = 0xffffffffu;
+        }
+        q.packedTriangles = {0x020100u, 0x030200u};
+        return q;
+    };
+    D3D11NaniteRenderer dst;
+    REQUIRE(dst.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    // Populate and dirty dst with an active XOR whitelist entry before adopting a fresh upload.
+    const auto staleAsset = dst.AddAsset(makeQuad());
+    dst.AddInstance(staleAsset, worldA, cellA, {}, 0u, false, false, {}, 0u, {}, kFormA,
+                    0u, 0, 0, kBaseA, {0.1f, -0.2f, 1.5f}, 1.25f);
+    REQUIRE(dst.CommitScene(&err));
+    ++p.mainFrameNumber;
+    p.activeCellWhitelistForms = wlArr;
+    const float bg[4]{0, 0, 0, 1};
+    ctx->ClearRenderTargetView(mainRtv.Get(), bg);
+    ctx->ClearDepthStencilView(mainDsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+    REQUIRE(dst.RenderIntoExternalTargets(p));
+    CHECK(dst.ActiveXorInstanceCount() == 1u);
+
+    dst.ClearScene();
+    auto upload = dst.NewUploadTarget();
+    REQUIRE(upload != nullptr);
+    const auto assetId2 = upload->AddAsset(makeQuad());
+    upload->AddInstance(assetId2, worldA, cellA, {}, 0u, false, false, {}, 0u, {}, kFormA,
+                        0u, 0, 0, kBaseA, {0.1f, -0.2f, 1.5f}, 1.25f);
+    REQUIRE(upload->CommitScene(&err));
+    REQUIRE(dst.AdoptUpload(*upload));
+    CHECK(dst.ActiveXorInstanceCount() == 0u);
+    CHECK(dst.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status ==
+          CookedMatchStatus::Matched);
+    ++p.mainFrameNumber;
+    p.activeCellWhitelistForms = wlArr;
+    ctx->ClearRenderTargetView(mainRtv.Get(), bg);
+    ctx->ClearDepthStencilView(mainDsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+    REQUIRE(dst.RenderIntoExternalTargets(p));
+    CHECK(dst.ReadbackLastFrameStats().VisibleTriangles() == 2u);
+    CHECK(dst.ActiveXorInstanceCount() == 1u);
+    for (const auto& msg : dst.DrainDebugMessages()) FAIL_CHECK(msg);
 }

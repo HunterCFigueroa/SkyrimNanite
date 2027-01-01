@@ -8,6 +8,7 @@
 #include <exception>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <shared_mutex>
@@ -409,8 +410,23 @@ void VirtualFileSystem::MountIndexedLooseRoots(std::span<const fs::path> roots,
     const bool split = roots.size() < 8;
     std::vector<size_t> lengths;
     for (const auto& root : roots) lengths.push_back((root / "x").native().size() - 1);
+    const auto indexStart = fs::file_time_type::clock::now();
+    std::mutex stampMutex;
     const auto index = [&](size_t job, const fs::directory_entry& entry, bool top) {
         if (!entry.is_regular_file()) return;
+        // MSVC directory entries cache FILETIME and size from enumeration.
+        // Keep only exceptional dates, keyed by physical path to respect overrides.
+        if (!top) {
+            std::error_code ec;
+            const auto written = entry.last_write_time(ec);
+            if (!ec && written > indexStart) {
+                const auto size = entry.file_size(ec);
+                if (!ec) {
+                    const std::lock_guard lock(stampMutex);
+                    futureStamps_.try_emplace(entry.path(), FileStamp{size, uint64_t(written.time_since_epoch().count())});
+                }
+            }
+        }
         // Every path here starts with that of its root. Taking them apart name by name is slow.
         const auto utf8 = fs::path(std::wstring_view(entry.path().native()).substr(lengths[jobs[job].root])).u8string();
         auto key = NormalizeVirtualPath({reinterpret_cast<const char*>(utf8.data()), utf8.size()});
@@ -469,6 +485,12 @@ void VirtualFileSystem::MountIndexedLooseRoots(std::span<const fs::path> roots,
         run(first, [&](size_t i) { deep(i, jobs[i].folder); });
         publish(first);
     }
+}
+bool VirtualFileSystem::MatchesFutureStamp(const std::string& key, uint64_t size, uint64_t written) const {
+    const auto file = indexedLoose_.find(key);
+    if (file == indexedLoose_.end()) return false;
+    const auto stamp = futureStamps_.find(file->second);
+    return stamp != futureStamps_.end() && stamp->second.size == size && stamp->second.written == written;
 }
 void VirtualFileSystem::MountArchive(const fs::path& path) {
     archives_.emplace_back(path);

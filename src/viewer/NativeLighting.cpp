@@ -333,13 +333,19 @@ namespace snan::viewer
         if (layout.contains("SSGISettings ssgiSettings")) {
             macros.push_back({"SNAN_SSGI", "1"});
         } else {
-            // CS 1.0.0 runs AmbientCompositeCS.hlsl whenever ScreenSpaceGI is loaded and strips
-            // ambient from opaque surfaces (no ssgiSettings.ReplaceAmbient flag in b5 yet).
+            // CS 1.0.0-1.3.6 runs AmbientCompositeCS.hlsl whenever ScreenSpaceGI is loaded and strips
+            // ambient from opaque surfaces under defined(SSGI) (no ssgiSettings.ReplaceAmbient flag yet).
+            // CS 1.4.0+ removed AmbientCompositeCS.hlsl and that Lighting.hlsl strip, and CS 2.x also
+            // removed SSGISettings from SharedData.hlsli; guard against a leftover AmbientCompositeCS.hlsl.
             std::error_code ec;
-            if (enabled("ScreenSpaceGI") &&
+            if (!dynamicLinear && !layout.contains("TonemapOwnerPostProcessingFallback") &&
+                enabled("ScreenSpaceGI") &&
                 std::filesystem::is_regular_file(host / "AmbientCompositeCS.hlsl", ec) &&
-                std::filesystem::is_regular_file(host / "Features/ScreenSpaceGI.ini", ec))
-                macros.push_back({"SNAN_LEGACY_SSGI", "1"});
+                std::filesystem::is_regular_file(host / "Features/ScreenSpaceGI.ini", ec)) {
+                const auto lighting = ReadFile(host / "Lighting.hlsl");
+                if (lighting && std::string_view(lighting->data(), lighting->size()).contains("defined(SSGI)"))
+                    macros.push_back({"SNAN_LEGACY_SSGI", "1"});
+            }
         }
         if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
             frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))

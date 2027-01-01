@@ -103,12 +103,12 @@ StructuredBuffer<ShadowDagAssetGpu>    ShadowDagAssets     : register(t5);
 struct ShadowDagVSOut
 {
     float4 position : SV_Position;
-#if SHADOW_PARABOLOID
-    float hemiClip : SV_ClipDistance0;
-#endif
 #if SHADOW_ALPHA_TEST
     float2 uv : TEXCOORD0;
     nointerpolation uint2 mat : TEXCOORD1;
+#endif
+#if SHADOW_PARABOLOID
+    float hemiClip : SV_ClipDistance0;
 #endif
 };
 

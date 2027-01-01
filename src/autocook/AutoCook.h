@@ -2,6 +2,7 @@
 // Shared by the SKSE plugin, which decides at startup whether the distance has to be built, and by
 // SkyrimNaniteBuilder.exe, which builds it. Everything here reads through the game's own paths, so
 // Mod Organizer 2, Vortex and manual installs look alike.
+#include "pipeline/ProfileSources.h"
 #include "skse/RuntimeProfiles.h"
 #include <cstdint>
 #include <filesystem>
@@ -151,6 +152,7 @@ struct Record {
     Detail detail = Detail::High;
     std::uint32_t failedMeshes{}, failedPlacements{}, seconds{};
     std::string finished;
+    std::string identityWarning; // Optional diagnostic, never part of InputKey.
 };
 std::optional<Record> LoadRecord(const fs::path& profileFolder);
 void SaveRecord(const fs::path& profileFolder, const Record& record);
@@ -201,7 +203,10 @@ struct Verdict {
     bool Current() const { return reason.empty() && !build.empty(); }
 };
 inline constexpr char visitReason[] = "Building distance for newly visited worlds";
-Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolder);
+using pipeline::InspectionMode;
+using InspectionLog = std::function<void(std::string_view)>;
+Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolder,
+                InspectionMode mode = InspectionMode::Parallel, const InspectionLog& log = {});
 
 // All world folders of a build, with their seasons.
 std::vector<fs::path> WorldFolders(const fs::path& build);

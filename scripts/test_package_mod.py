@@ -32,13 +32,15 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.2.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.3.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",
                            "CompactStreamingPool", "StreamedMaterials", "LandSurface", "ActiveCellWhitelist",
-                           "ActiveCellWhitelistCensus", "EnableShadowCascadeBatching", "NaniteShadowLod",
-                           "NaniteShadowSwRaster", "NaniteVsmPageCache"):
+                           "ActiveCellWhitelistAllowTwoSided", "ActiveCellWhitelistCensus",
+                           "EnableShadowCascadeBatching", "EnablePointSpotShadowBatching",
+                           "ShadowBatchIncludeAlphaTest", "NaniteShadowLod", "NaniteShadowSwRaster",
+                           "NaniteVsmPageCache", "MultiViewCull"):
                 settings = [line for line in ini.splitlines() if line.startswith(option + "=")]
                 self.assertEqual(settings, [option + "=false"])
             self.assertIn("ActiveCellStaticNanite=false", ini.splitlines())
@@ -62,6 +64,7 @@ class PackageModTests(unittest.TestCase):
         for name in ("SkyrimNanite.dll", "SkyrimNanite.ini", "SkyrimNanite/Tools/SkyrimNaniteBuilder.exe",
                      "SkyrimNanite/Tools/snan_cook_world.exe",
                      "SkyrimNanite/Shaders/NaniteDraw.hlsl", "SkyrimNanite/Shaders/CommunityLighting.hlsl",
+                     "SkyrimNanite/Shaders/NaniteShadowMultiViewCS.hlsl",
                      "SkyrimNanite/Shaders/VirtualTerrain.hlsl", "SkyrimNanite/Shaders/VirtualTerrainMaterial.hlsli",
                      "SkyrimNanite/Shaders/NativeSurface.hlsli", "SkyrimNanite/Licenses/THIRD_PARTY.md",
                      "SkyrimNanite/LICENSE", "SkyrimNanite/SOURCE.txt"):

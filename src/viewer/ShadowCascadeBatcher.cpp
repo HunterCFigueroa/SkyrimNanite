@@ -202,6 +202,56 @@ namespace snan::viewer
         };
         static_assert(sizeof(ShadowVsmCB) == 64);
 
+        // Track A M3: Multi-View Single-Pass Culling GPU mirrors (NaniteShadowMultiViewCS.hlsl).
+        struct ShadowViewParamsGpu
+        {
+            DirectX::XMFLOAT4X4 viewProjRel;
+            float posAdjust[3];
+            std::uint32_t clampedPancake;
+            DirectX::XMFLOAT4 clipPlanes[6];
+            std::uint32_t hasClipPlanes;
+            std::uint32_t isParabolic;
+            float parabolaParam[2];
+            float lightEyeWorld[3];
+            float zNear;
+            float orthoErrorWorld;
+            float perspProjScale;
+            float errorTexels;
+            std::uint32_t enableConeCull;
+            float lightRayDir[3];
+            std::uint32_t viewFlags;
+            std::uint32_t pageDirtyMask[8];
+            std::uint32_t vsmExposeRect0[4];
+            std::uint32_t vsmExposeRect1[4];
+            float quadWidth;
+            float quadHeight;
+            std::uint32_t viewPad0;
+            std::uint32_t viewPad1;
+        };
+        static_assert(sizeof(ShadowViewParamsGpu) == 320);
+
+        struct ShadowMultiViewCB
+        {
+            std::uint32_t viewCount;
+            std::uint32_t activeViewsMask;
+            std::uint32_t sharedActiveCount;
+            std::uint32_t sharedActiveRowGroups;
+            std::uint32_t multiViewFlags;
+            std::uint32_t pad0;
+            std::uint32_t pad1;
+            std::uint32_t pad2;
+            ShadowViewParamsGpu views[ShadowCascadeBatcher::kMaxMultiViews];
+        };
+        static_assert(sizeof(ShadowMultiViewCB) == 1312);
+
+        constexpr std::uint32_t kMvCounterBytes = 192u;
+        constexpr std::uint32_t kMvCounterReadbackBytes = 128u; // First 32 uints (through MV_CNT_BUCKET_TRIS[11])
+        constexpr std::uint32_t kMvArgsBytes = 272u;            // 12x20B Draw + 16B Dispatch + 16B Retry
+        constexpr std::uint32_t kMvFlagPackedViewMask = 1u;
+        constexpr std::uint32_t kMvViewFlagVsmMask = 1u;
+        constexpr std::uint32_t kMvViewFlagVsmPageMask = 2u;
+        constexpr std::uint32_t kMvViewFlagSkipInstCull = 4u;
+
         constexpr std::uint32_t kSwFlagEnable = 1u;
         constexpr std::uint32_t kSwFlagVsmMask = 2u;
         constexpr std::uint32_t kSwFlagReverseZ = 4u;
@@ -633,6 +683,26 @@ namespace snan::viewer
         m_vsmScratch = {};
         m_vsmShadersCompiled = false;
         InvalidateVsmCache();
+        m_csMvInstCull.Reset();
+        m_csMvBuildGroupArgs.Reset();
+        m_csMvGroupClusterCull.Reset();
+        m_csMvPrefixArgs.Reset();
+        m_csMvCoarseFallback.Reset();
+        m_csMvFinalizeRetry.Reset();
+        m_csMvEmitIndices.Reset();
+        m_mvCB.Reset();
+        m_mvCounters.Reset();
+        m_mvCountersUav.Reset();
+        m_mvArgs.Reset();
+        m_mvArgsUav.Reset();
+        m_mvSlots = {};
+        m_mvSlotNext = 0;
+        m_mvPackedActiveScratch.clear();
+        m_mvInstMaskScratch.clear();
+        m_mvShadersCompiled = false;
+        m_mvOverflowFallback = false;
+        m_allowSyncM2M3Compile = true;
+        ++m_sceneGeneration;
         m_shaderDir.clear();
         m_cascadeCB.Reset();
         m_counters.Reset();
@@ -652,6 +722,7 @@ namespace snan::viewer
         m_device.Reset();
         m_staticBytes = 0;
         m_m2Bytes = 0;
+        m_m3Bytes = 0;
         m_gpuBytes = 0;
         m_initialized = false;
     }
@@ -915,8 +986,13 @@ namespace snan::viewer
         m_dagGroupChunkCapacity = 0;
         m_dagSurvivorCapacity = 0;
         m_dagIndexTriCapacity = 0;
+        m_dagSumLevelChunks = 0;
+        m_dagSumLeafClusters = 0;
+        m_dagSumLeafTris = 0;
         m_dagBucketUsed = {};
         m_dagMode = false;
+        m_mvOverflowFallback = false;
+        ++m_sceneGeneration;
         m_hiddenBits.clear();
         m_hiddenDirty = false;
         m_bucketInstances = {};
@@ -928,25 +1004,7 @@ namespace snan::viewer
         m_dispatchX = 0;
         m_dispatchY = 0;
         m_sceneBytes = 0;
-        {
-            std::uint64_t bytes = 0u;
-            if (m_swDepthTex) {
-                bytes += static_cast<std::uint64_t>(m_swDepthW) * m_swDepthH * 4u;
-            }
-            for (const VsmQuadTarget& q : m_vsmQuads) {
-                if (q.tex) {
-                    bytes += static_cast<std::uint64_t>(q.width) * q.height * 4u;
-                }
-            }
-            if (m_vsmScratch.tex) {
-                bytes += static_cast<std::uint64_t>(m_vsmScratch.width) * m_vsmScratch.height * 4u;
-            }
-            if (m_vsmCB) {
-                bytes += sizeof(ShadowVsmCB);
-            }
-            m_m2Bytes = bytes;
-        }
-        m_gpuBytes = m_staticBytes + m_m2Bytes;
+        RecomputeAuxBytes();
     }
 
     bool ShadowCascadeBatcher::UploadScene(std::span<const ShadowMeshData> meshes, std::span<const ShadowInstanceData> instances,
@@ -1112,7 +1170,7 @@ namespace snan::viewer
             static_cast<std::uint64_t>(std::max<std::size_t>(indices.size(), 1u)) * 4u + meshGpu.size() * sizeof(ShadowMeshGpu) +
             instGpu.size() * sizeof(ShadowInstanceGpu) + m_hiddenBits.size() * 4u + std::max<std::uint64_t>(totalRecords, 1u) * 8u +
             sizeof(ShadowSceneCB) + kBucketCount * sizeof(ShadowDrawCB);
-        m_gpuBytes = m_staticBytes + m_sceneBytes + m_m2Bytes;
+        RecomputeAuxBytes();
         return true;
     }
 
@@ -1439,6 +1497,7 @@ namespace snan::viewer
             slot->dagMode = false;
             slot->vsmSkipReadback = false;
             slot->sequence = ++ring.submitted;
+            slot->sceneGeneration = m_sceneGeneration;
             slot->pending = true;
             ring.next = (ring.next + 1u) % kQueryRingSize;
         }
@@ -1520,6 +1579,12 @@ namespace snan::viewer
                     st.swTris = c[15];
                     st.dagMode = true;
                     st.valid = true;
+                    if (st.overflowFlags != 0u && cascadeIndex < kMaxShadowCascades &&
+                        slot.sceneGeneration == m_sceneGeneration) {
+                        // Never allow an overflowed / coarse / empty depth render to persist as a VSM cache hit.
+                        m_vsmStates[cascadeIndex].valid = false;
+                        m_vsmStates[cascadeIndex].pendingDirtyMask.fill(0u);
+                    }
                 } else {
                     std::uint32_t c[8]{};
                     std::memcpy(c, mapped.pData, sizeof(c));
@@ -1559,6 +1624,9 @@ namespace snan::viewer
         for (QuerySlot& s : m_rings[cascadeIndex].slots) {
             ResolveSlot(cascadeIndex, s, false);
         }
+        for (MvQuerySlot& ms : m_mvSlots) {
+            ResolveMvSlot(ms, false);
+        }
         return m_rings[cascadeIndex].latest;
     }
 
@@ -1593,6 +1661,402 @@ namespace snan::viewer
     void PreparedDagSceneDeleter::operator()(PreparedDagScene* p) const noexcept
     {
         delete p;
+    }
+
+    struct PreparedShadowShaders
+    {
+        template <class T>
+        using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+        bool hasDag = false;
+        ComPtr<ID3D11ComputeShader> csDagInstCull, csDagBuildGroupArgs, csDagGroupClusterCull;
+        ComPtr<ID3D11ComputeShader> csDagPrefixArgs, csDagCoarseFallback, csDagFinalizeRetry, csDagEmitIndices;
+        ComPtr<ID3D11VertexShader> vsDagDepth, vsDagAlpha, vsDagParabolicDepth, vsDagParabolicAlpha;
+        ComPtr<ID3D11PixelShader> psDagAlpha;
+        std::array<std::vector<std::uint8_t>, 12> dagDxbc;
+
+        bool hasSw = false;
+        ComPtr<ID3D11ComputeShader> csSwRaster;
+        ComPtr<ID3D11VertexShader> vsSwCopyTiles;
+        ComPtr<ID3D11PixelShader> psSwDepthCopy;
+        std::array<std::vector<std::uint8_t>, 3> swDxbc;
+
+        bool hasVsm = false;
+        ComPtr<ID3D11VertexShader> vsVsmFullscreen, vsVsmClearPages;
+        ComPtr<ID3D11PixelShader> psVsmShift, psVsmComposite;
+        std::array<std::vector<std::uint8_t>, 4> vsmDxbc;
+
+        bool hasMv = false;
+        ComPtr<ID3D11ComputeShader> csMvInstCull, csMvBuildGroupArgs, csMvGroupClusterCull;
+        ComPtr<ID3D11ComputeShader> csMvPrefixArgs, csMvCoarseFallback, csMvFinalizeRetry, csMvEmitIndices;
+        std::array<std::vector<std::uint8_t>, 7> mvDxbc;
+    };
+
+    void PreparedShadowShadersDeleter::operator()(PreparedShadowShaders* p) const noexcept
+    {
+        delete p;
+    }
+
+    PreparedShadowShadersPtr ShadowCascadeBatcher::PrepareShadowShadersOffThread(ID3D11Device* device,
+        const std::filesystem::path& shaderDir, bool wantDag, bool wantSw, bool wantVsm, bool wantMv,
+        std::string* outError)
+    {
+        if (shaderDir.empty()) {
+            SetError(outError, "ShadowCascadeBatcher::PrepareShadowShadersOffThread: empty shaderDir.");
+            return nullptr;
+        }
+        PreparedShadowShadersPtr out(new PreparedShadowShaders());
+        const bool mtDevice = device && ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0u);
+
+        const D3D_SHADER_MACRO depthOnly[] = { { "SHADOW_ALPHA_TEST", "0" }, { "SHADOW_PARABOLOID", "0" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO alphaTest[] = { { "SHADOW_ALPHA_TEST", "1" }, { "SHADOW_PARABOLOID", "0" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO pbDepthOnly[] = { { "SHADOW_ALPHA_TEST", "0" }, { "SHADOW_PARABOLOID", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO pbAlphaTest[] = { { "SHADOW_ALPHA_TEST", "1" }, { "SHADOW_PARABOLOID", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO swCopy[] = { { "SHADOW_SW_COPY", "1" }, { nullptr, nullptr } };
+
+        auto compileCs = [&](const wchar_t* file, const char* entry, const D3D_SHADER_MACRO* macros,
+                             ComPtr<ID3D11ComputeShader>& dstCs, std::vector<std::uint8_t>& dstDxbc,
+                             std::string* err) -> bool {
+            std::vector<std::uint8_t> dxbc;
+            if (!D3D11NaniteRenderer::CompileCachedShaderFile(shaderDir, file, entry, "cs_5_0", macros, dxbc, err)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, dstCs.ReleaseAndGetAddressOf()))) {
+                    SetError(err, std::string("CreateComputeShader failed for ") + entry);
+                    return false;
+                }
+            } else {
+                dstDxbc = std::move(dxbc);
+            }
+            return true;
+        };
+        auto compileVs = [&](const wchar_t* file, const char* entry, const D3D_SHADER_MACRO* macros,
+                             ComPtr<ID3D11VertexShader>& dstVs, std::vector<std::uint8_t>& dstDxbc,
+                             std::string* err) -> bool {
+            std::vector<std::uint8_t> dxbc;
+            if (!D3D11NaniteRenderer::CompileCachedShaderFile(shaderDir, file, entry, "vs_5_0", macros, dxbc, err)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, dstVs.ReleaseAndGetAddressOf()))) {
+                    SetError(err, std::string("CreateVertexShader failed for ") + entry);
+                    return false;
+                }
+            } else {
+                dstDxbc = std::move(dxbc);
+            }
+            return true;
+        };
+        auto compilePs = [&](const wchar_t* file, const char* entry, const D3D_SHADER_MACRO* macros,
+                             ComPtr<ID3D11PixelShader>& dstPs, std::vector<std::uint8_t>& dstDxbc,
+                             std::string* err) -> bool {
+            std::vector<std::uint8_t> dxbc;
+            if (!D3D11NaniteRenderer::CompileCachedShaderFile(shaderDir, file, entry, "ps_5_0", macros, dxbc, err)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, dstPs.ReleaseAndGetAddressOf()))) {
+                    SetError(err, std::string("CreatePixelShader failed for ") + entry);
+                    return false;
+                }
+            } else {
+                dstDxbc = std::move(dxbc);
+            }
+            return true;
+        };
+
+        auto appendErr = [&](const std::string& e) {
+            if (outError && !e.empty()) {
+                if (!outError->empty()) {
+                    *outError += "; ";
+                }
+                *outError += e;
+            }
+        };
+
+        if (wantDag) {
+            std::string err;
+            if (compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagInstanceCull", nullptr, out->csDagInstCull, out->dagDxbc[0], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagBuildGroupArgs", nullptr, out->csDagBuildGroupArgs, out->dagDxbc[1], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagGroupClusterCull", nullptr, out->csDagGroupClusterCull, out->dagDxbc[2], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagPrefixAndArgs", nullptr, out->csDagPrefixArgs, out->dagDxbc[3], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagCoarseFallback", nullptr, out->csDagCoarseFallback, out->dagDxbc[4], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagFinalizeRetry", nullptr, out->csDagFinalizeRetry, out->dagDxbc[5], &err) &&
+                compileCs(L"NaniteShadowDagCS.hlsl", "CSShadowDagEmitIndices", nullptr, out->csDagEmitIndices, out->dagDxbc[6], &err) &&
+                compileVs(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", depthOnly, out->vsDagDepth, out->dagDxbc[7], &err) &&
+                compileVs(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", alphaTest, out->vsDagAlpha, out->dagDxbc[8], &err) &&
+                compileVs(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", pbDepthOnly, out->vsDagParabolicDepth, out->dagDxbc[9], &err) &&
+                compileVs(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", pbAlphaTest, out->vsDagParabolicAlpha, out->dagDxbc[10], &err) &&
+                compilePs(L"NaniteShadowDagDraw.hlsl", "PSShadowDagAlphaTest", alphaTest, out->psDagAlpha, out->dagDxbc[11], &err)) {
+                out->hasDag = true;
+            } else {
+                appendErr(err);
+            }
+        }
+        if (wantSw) {
+            std::string err;
+            if (compileCs(L"NaniteShadowSwRasterCS.hlsl", "CSShadowSwRaster", nullptr, out->csSwRaster, out->swDxbc[0], &err) &&
+                compileVs(L"NaniteShadowSwRasterCS.hlsl", "VSShadowSwCopyTiles", swCopy, out->vsSwCopyTiles, out->swDxbc[1], &err) &&
+                compilePs(L"NaniteShadowSwRasterCS.hlsl", "PSShadowSwDepthCopy", swCopy, out->psSwDepthCopy, out->swDxbc[2], &err)) {
+                out->hasSw = true;
+            } else {
+                appendErr(err);
+            }
+        }
+        if (wantVsm) {
+            std::string err;
+            if (compileVs(L"NaniteShadowVsm.hlsl", "VSShadowVsmFullscreen", nullptr, out->vsVsmFullscreen, out->vsmDxbc[0], &err) &&
+                compileVs(L"NaniteShadowVsm.hlsl", "VSShadowVsmClearPages", nullptr, out->vsVsmClearPages, out->vsmDxbc[1], &err) &&
+                compilePs(L"NaniteShadowVsm.hlsl", "PSShadowVsmShift", nullptr, out->psVsmShift, out->vsmDxbc[2], &err) &&
+                compilePs(L"NaniteShadowVsm.hlsl", "PSShadowVsmComposite", nullptr, out->psVsmComposite, out->vsmDxbc[3], &err)) {
+                out->hasVsm = true;
+            } else {
+                appendErr(err);
+            }
+        }
+        if (wantMv) {
+            std::string err;
+            if (compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewInstanceCull", nullptr, out->csMvInstCull, out->mvDxbc[0], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewBuildGroupArgs", nullptr, out->csMvBuildGroupArgs, out->mvDxbc[1], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewGroupClusterCull", nullptr, out->csMvGroupClusterCull, out->mvDxbc[2], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewPrefixAndArgs", nullptr, out->csMvPrefixArgs, out->mvDxbc[3], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewCoarseFallback", nullptr, out->csMvCoarseFallback, out->mvDxbc[4], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewFinalizeRetry", nullptr, out->csMvFinalizeRetry, out->mvDxbc[5], &err) &&
+                compileCs(L"NaniteShadowMultiViewCS.hlsl", "CSMultiViewEmitIndices", nullptr, out->csMvEmitIndices, out->mvDxbc[6], &err)) {
+                out->hasMv = true;
+            } else {
+                appendErr(err);
+            }
+        }
+        return out;
+    }
+
+    bool ShadowCascadeBatcher::InstallPreparedShadowShaders(PreparedShadowShaders& prepared, std::string* outError)
+    {
+        if (!m_initialized || !m_device) {
+            SetError(outError, "ShadowCascadeBatcher::InstallPreparedShadowShaders called before Initialize.");
+            return false;
+        }
+        ID3D11Device* dev = m_device.Get();
+        auto installCs = [&](ComPtr<ID3D11ComputeShader>& src, const std::vector<std::uint8_t>& dxbc,
+                             ComPtr<ID3D11ComputeShader>& dst) -> bool {
+            if (src) {
+                dst = std::move(src);
+                return true;
+            }
+            return !dxbc.empty() && SUCCEEDED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+        auto installVs = [&](ComPtr<ID3D11VertexShader>& src, const std::vector<std::uint8_t>& dxbc,
+                             ComPtr<ID3D11VertexShader>& dst) -> bool {
+            if (src) {
+                dst = std::move(src);
+                return true;
+            }
+            return !dxbc.empty() && SUCCEEDED(dev->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+        auto installPs = [&](ComPtr<ID3D11PixelShader>& src, const std::vector<std::uint8_t>& dxbc,
+                             ComPtr<ID3D11PixelShader>& dst) -> bool {
+            if (src) {
+                dst = std::move(src);
+                return true;
+            }
+            return !dxbc.empty() && SUCCEEDED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+
+        bool ok = true;
+        if (prepared.hasDag && !m_dagShadersCompiled) {
+            ComPtr<ID3D11ComputeShader> c0, c1, c2, c3, c4, c5, c6;
+            ComPtr<ID3D11VertexShader> v0, v1, v2, v3;
+            ComPtr<ID3D11PixelShader> p0;
+            if (installCs(prepared.csDagInstCull, prepared.dagDxbc[0], c0) &&
+                installCs(prepared.csDagBuildGroupArgs, prepared.dagDxbc[1], c1) &&
+                installCs(prepared.csDagGroupClusterCull, prepared.dagDxbc[2], c2) &&
+                installCs(prepared.csDagPrefixArgs, prepared.dagDxbc[3], c3) &&
+                installCs(prepared.csDagCoarseFallback, prepared.dagDxbc[4], c4) &&
+                installCs(prepared.csDagFinalizeRetry, prepared.dagDxbc[5], c5) &&
+                installCs(prepared.csDagEmitIndices, prepared.dagDxbc[6], c6) &&
+                installVs(prepared.vsDagDepth, prepared.dagDxbc[7], v0) &&
+                installVs(prepared.vsDagAlpha, prepared.dagDxbc[8], v1) &&
+                installVs(prepared.vsDagParabolicDepth, prepared.dagDxbc[9], v2) &&
+                installVs(prepared.vsDagParabolicAlpha, prepared.dagDxbc[10], v3) &&
+                installPs(prepared.psDagAlpha, prepared.dagDxbc[11], p0) &&
+                EnsureDagStaticBuffers(outError)) {
+                m_csDagInstCull = std::move(c0);
+                m_csDagBuildGroupArgs = std::move(c1);
+                m_csDagGroupClusterCull = std::move(c2);
+                m_csDagPrefixArgs = std::move(c3);
+                m_csDagCoarseFallback = std::move(c4);
+                m_csDagFinalizeRetry = std::move(c5);
+                m_csDagEmitIndices = std::move(c6);
+                m_vsDagDepth = std::move(v0);
+                m_vsDagAlpha = std::move(v1);
+                m_vsDagParabolicDepth = std::move(v2);
+                m_vsDagParabolicAlpha = std::move(v3);
+                m_psDagAlpha = std::move(p0);
+                m_dagShadersCompiled = true;
+            } else {
+                ok = false;
+            }
+        }
+        if (prepared.hasSw && !m_swShadersCompiled) {
+            ComPtr<ID3D11ComputeShader> c0;
+            ComPtr<ID3D11VertexShader> v0;
+            ComPtr<ID3D11PixelShader> p0;
+            if (installCs(prepared.csSwRaster, prepared.swDxbc[0], c0) &&
+                installVs(prepared.vsSwCopyTiles, prepared.swDxbc[1], v0) &&
+                installPs(prepared.psSwDepthCopy, prepared.swDxbc[2], p0) &&
+                EnsureM2CommonStates()) {
+                m_csSwRaster = std::move(c0);
+                m_vsSwCopyTiles = std::move(v0);
+                m_psSwDepthCopy = std::move(p0);
+                m_swShadersCompiled = true;
+            } else {
+                ok = false;
+            }
+        }
+        if (prepared.hasVsm && !m_vsmShadersCompiled) {
+            ComPtr<ID3D11VertexShader> v0, v1;
+            ComPtr<ID3D11PixelShader> p0, p1;
+            if (installVs(prepared.vsVsmFullscreen, prepared.vsmDxbc[0], v0) &&
+                installVs(prepared.vsVsmClearPages, prepared.vsmDxbc[1], v1) &&
+                installPs(prepared.psVsmShift, prepared.vsmDxbc[2], p0) &&
+                installPs(prepared.psVsmComposite, prepared.vsmDxbc[3], p1) &&
+                (m_vsmCB || SUCCEEDED(CreateConstantBuffer(dev, sizeof(ShadowVsmCB), nullptr, true, m_vsmCB))) &&
+                EnsureM2CommonStates()) {
+                m_vsVsmFullscreen = std::move(v0);
+                m_vsVsmClearPages = std::move(v1);
+                m_psVsmShift = std::move(p0);
+                m_psVsmComposite = std::move(p1);
+                m_vsmShadersCompiled = true;
+                RecomputeAuxBytes();
+            } else {
+                ok = false;
+            }
+        }
+        if (prepared.hasMv && !m_mvShadersCompiled) {
+            ComPtr<ID3D11ComputeShader> c0, c1, c2, c3, c4, c5, c6;
+            if (installCs(prepared.csMvInstCull, prepared.mvDxbc[0], c0) &&
+                installCs(prepared.csMvBuildGroupArgs, prepared.mvDxbc[1], c1) &&
+                installCs(prepared.csMvGroupClusterCull, prepared.mvDxbc[2], c2) &&
+                installCs(prepared.csMvPrefixArgs, prepared.mvDxbc[3], c3) &&
+                installCs(prepared.csMvCoarseFallback, prepared.mvDxbc[4], c4) &&
+                installCs(prepared.csMvFinalizeRetry, prepared.mvDxbc[5], c5) &&
+                installCs(prepared.csMvEmitIndices, prepared.mvDxbc[6], c6) &&
+                EnsureMultiViewStaticBuffers(outError)) {
+                m_csMvInstCull = std::move(c0);
+                m_csMvBuildGroupArgs = std::move(c1);
+                m_csMvGroupClusterCull = std::move(c2);
+                m_csMvPrefixArgs = std::move(c3);
+                m_csMvCoarseFallback = std::move(c4);
+                m_csMvFinalizeRetry = std::move(c5);
+                m_csMvEmitIndices = std::move(c6);
+                m_mvShadersCompiled = true;
+                RecomputeAuxBytes();
+            } else {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    void ShadowCascadeBatcher::RecomputeAuxBytes() noexcept
+    {
+        std::uint64_t m2 = 0u;
+        if (m_swDepthTex) {
+            m2 += static_cast<std::uint64_t>(m_swDepthW) * m_swDepthH * 4u;
+        }
+        if (m_dagSwSurvivors) {
+            m2 += static_cast<std::uint64_t>(m_dagSwSurvivorCapacity) * 16u;
+        }
+        for (const VsmQuadTarget& q : m_vsmQuads) {
+            if (q.tex) {
+                m2 += static_cast<std::uint64_t>(q.width) * q.height * 4u;
+            }
+        }
+        if (m_vsmScratch.tex) {
+            m2 += static_cast<std::uint64_t>(m_vsmScratch.width) * m_vsmScratch.height * 4u;
+        }
+        if (m_vsmCB) {
+            m2 += sizeof(ShadowVsmCB);
+        }
+        std::uint64_t m3 = 0u;
+        if (m_mvCB) {
+            m3 += sizeof(ShadowMultiViewCB);
+        }
+        if (m_mvCounters) {
+            m3 += kMvCounterBytes;
+        }
+        if (m_mvArgs) {
+            m3 += kMvArgsBytes;
+        }
+        m_m2Bytes = m2;
+        m_m3Bytes = m3;
+        m_gpuBytes = m_staticBytes + m_sceneBytes + m_m2Bytes + m_m3Bytes;
+    }
+
+    bool ShadowCascadeBatcher::EnsureDagStaticBuffers(std::string* outError)
+    {
+        if (m_dagCascadeCB && m_dagCounters && m_dagCountersSrv && m_dagCountersUav && m_dagArgs && m_dagArgsUav) {
+            return true;
+        }
+        ID3D11Device* dev = m_device.Get();
+        HRESULT hr = CreateConstantBuffer(dev, sizeof(ShadowDagCascadeCB), nullptr, true, m_dagCascadeCB);
+        if (SUCCEEDED(hr)) {
+            hr = CreateRawUavBuffer(dev, kDagCounterBytes, 0u, m_dagCounters, m_dagCountersUav, D3D11_BIND_SHADER_RESOURCE);
+        }
+        if (SUCCEEDED(hr)) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT_R32_TYPELESS;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+            sd.BufferEx.FirstElement = 0;
+            sd.BufferEx.NumElements = kDagCounterBytes / 4u;
+            sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+            hr = dev->CreateShaderResourceView(m_dagCounters.Get(), &sd, m_dagCountersSrv.ReleaseAndGetAddressOf());
+        }
+        if (SUCCEEDED(hr)) {
+            hr = CreateRawUavBuffer(dev, kDagArgsBytes, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, m_dagArgs, m_dagArgsUav);
+        }
+        if (FAILED(hr)) {
+            SetError(outError, "Failed to create DAG shadow static buffers: " + HrToString(hr));
+            return false;
+        }
+        m_staticBytes += sizeof(ShadowDagCascadeCB) + kDagCounterBytes + kDagArgsBytes;
+        RecomputeAuxBytes();
+        return true;
+    }
+
+    bool ShadowCascadeBatcher::EnsureM2CommonStates()
+    {
+        ID3D11Device* dev = m_device.Get();
+        auto makeDss = [&](D3D11_COMPARISON_FUNC func, ComPtr<ID3D11DepthStencilState>& dst) -> HRESULT {
+            D3D11_DEPTH_STENCIL_DESC dd{};
+            dd.DepthEnable = TRUE;
+            dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+            dd.DepthFunc = func;
+            dd.StencilEnable = FALSE;
+            dd.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
+            dd.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
+            dd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS };
+            dd.BackFace = dd.FrontFace;
+            return dev->CreateDepthStencilState(&dd, dst.ReleaseAndGetAddressOf());
+        };
+        if ((!m_dssLess && FAILED(makeDss(D3D11_COMPARISON_LESS, m_dssLess))) ||
+            (!m_dssGreater && FAILED(makeDss(D3D11_COMPARISON_GREATER, m_dssGreater))) ||
+            (!m_dssAlways && FAILED(makeDss(D3D11_COMPARISON_ALWAYS, m_dssAlways)))) {
+            return false;
+        }
+        if (!m_rsFullscreenScissor) {
+            D3D11_RASTERIZER_DESC rd{};
+            rd.FillMode = D3D11_FILL_SOLID;
+            rd.CullMode = D3D11_CULL_NONE;
+            rd.DepthClipEnable = FALSE;
+            rd.ScissorEnable = TRUE;
+            if (FAILED(dev->CreateRasterizerState(&rd, m_rsFullscreenScissor.ReleaseAndGetAddressOf()))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool ShadowCascadeBatcher::PrecompileDagShaderBlobs(const std::filesystem::path& shaderDir, std::string* outError,
@@ -1651,6 +2115,10 @@ namespace snan::viewer
             SetError(outError, "ShadowCascadeBatcher::EnsureDagShaders called before Initialize.");
             return false;
         }
+        if (!m_allowSyncM2M3Compile) {
+            SetError(outError, "ShadowCascadeBatcher::EnsureDagShaders: synchronous render-thread compile disabled.");
+            return false;
+        }
         std::vector<std::uint8_t> dxbc;
         auto compile = [&](const wchar_t* file, const char* entry, const char* target, const D3D_SHADER_MACRO* macros) -> bool {
             return D3D11NaniteRenderer::CompileCachedShaderFile(m_shaderDir, file, entry, target, macros, dxbc, outError);
@@ -1691,28 +2159,9 @@ namespace snan::viewer
             return false;
         }
 
-        ID3D11Device* dev = m_device.Get();
-        HRESULT hr = CreateConstantBuffer(dev, sizeof(ShadowDagCascadeCB), nullptr, true, m_dagCascadeCB);
-        if (SUCCEEDED(hr)) {
-            hr = CreateRawUavBuffer(dev, kDagCounterBytes, 0u, m_dagCounters, m_dagCountersUav, D3D11_BIND_SHADER_RESOURCE);
-        }
-        if (SUCCEEDED(hr)) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = DXGI_FORMAT_R32_TYPELESS;
-            sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-            sd.BufferEx.FirstElement = 0;
-            sd.BufferEx.NumElements = kDagCounterBytes / 4u;
-            sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
-            hr = dev->CreateShaderResourceView(m_dagCounters.Get(), &sd, m_dagCountersSrv.ReleaseAndGetAddressOf());
-        }
-        if (SUCCEEDED(hr)) {
-            hr = CreateRawUavBuffer(dev, kDagArgsBytes, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, m_dagArgs, m_dagArgsUav);
-        }
-        if (FAILED(hr)) {
-            SetError(outError, "Failed to create DAG shadow static buffers: " + HrToString(hr));
+        if (!EnsureDagStaticBuffers(outError)) {
             return false;
         }
-        m_staticBytes += sizeof(ShadowDagCascadeCB) + kDagCounterBytes + kDagArgsBytes;
         m_dagShadersCompiled = true;
         return true;
     }
@@ -1739,6 +2188,9 @@ namespace snan::viewer
         }
         ID3D11Device* dev = m_device.Get();
         if (!m_swShadersCompiled) {
+            if (!m_allowSyncM2M3Compile) {
+                return false;
+            }
             std::vector<std::uint8_t> dxbc;
             const D3D_SHADER_MACRO swCopy[] = { { "SHADOW_SW_COPY", "1" }, { nullptr, nullptr } };
             auto compile = [&](const wchar_t* file, const char* entry, const char* target, const D3D_SHADER_MACRO* macros) -> bool {
@@ -1749,35 +2201,9 @@ namespace snan::viewer
                 !compile(L"NaniteShadowSwRasterCS.hlsl", "VSShadowSwCopyTiles", "vs_5_0", swCopy) ||
                 FAILED(dev->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, m_vsSwCopyTiles.ReleaseAndGetAddressOf())) ||
                 !compile(L"NaniteShadowSwRasterCS.hlsl", "PSShadowSwDepthCopy", "ps_5_0", swCopy) ||
-                FAILED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, m_psSwDepthCopy.ReleaseAndGetAddressOf()))) {
+                FAILED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, m_psSwDepthCopy.ReleaseAndGetAddressOf())) ||
+                !EnsureM2CommonStates()) {
                 return false;
-            }
-            auto makeDss = [&](D3D11_COMPARISON_FUNC func, ComPtr<ID3D11DepthStencilState>& dst) -> HRESULT {
-                D3D11_DEPTH_STENCIL_DESC dd{};
-                dd.DepthEnable = TRUE;
-                dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-                dd.DepthFunc = func;
-                dd.StencilEnable = FALSE;
-                dd.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
-                dd.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
-                dd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS };
-                dd.BackFace = dd.FrontFace;
-                return dev->CreateDepthStencilState(&dd, dst.ReleaseAndGetAddressOf());
-            };
-            if ((!m_dssLess && FAILED(makeDss(D3D11_COMPARISON_LESS, m_dssLess))) ||
-                (!m_dssGreater && FAILED(makeDss(D3D11_COMPARISON_GREATER, m_dssGreater))) ||
-                (!m_dssAlways && FAILED(makeDss(D3D11_COMPARISON_ALWAYS, m_dssAlways)))) {
-                return false;
-            }
-            if (!m_rsFullscreenScissor) {
-                D3D11_RASTERIZER_DESC rd{};
-                rd.FillMode = D3D11_FILL_SOLID;
-                rd.CullMode = D3D11_CULL_NONE;
-                rd.DepthClipEnable = FALSE;
-                rd.ScissorEnable = TRUE;
-                if (FAILED(dev->CreateRasterizerState(&rd, m_rsFullscreenScissor.ReleaseAndGetAddressOf()))) {
-                    return false;
-                }
             }
             m_swShadersCompiled = true;
         }
@@ -1819,29 +2245,7 @@ namespace snan::viewer
             m_dagSwSurvivorsUav = std::move(uav);
             m_dagSwSurvivorCapacity = reqSwCap;
         }
-        auto recomputeM2Bytes = [&]() {
-            std::uint64_t bytes = 0u;
-            if (m_swDepthTex) {
-                bytes += static_cast<std::uint64_t>(m_swDepthW) * m_swDepthH * 4u;
-            }
-            if (m_dagSwSurvivors) {
-                bytes += static_cast<std::uint64_t>(m_dagSwSurvivorCapacity) * 16u;
-            }
-            for (const VsmQuadTarget& q : m_vsmQuads) {
-                if (q.tex) {
-                    bytes += static_cast<std::uint64_t>(q.width) * q.height * 4u;
-                }
-            }
-            if (m_vsmScratch.tex) {
-                bytes += static_cast<std::uint64_t>(m_vsmScratch.width) * m_vsmScratch.height * 4u;
-            }
-            if (m_vsmCB) {
-                bytes += sizeof(ShadowVsmCB);
-            }
-            m_m2Bytes = bytes;
-            m_gpuBytes = m_staticBytes + m_sceneBytes + m_m2Bytes;
-        };
-        recomputeM2Bytes();
+        RecomputeAuxBytes();
         return true;
     }
 
@@ -1853,6 +2257,9 @@ namespace snan::viewer
         }
         ID3D11Device* dev = m_device.Get();
         if (!m_vsmShadersCompiled) {
+            if (!m_allowSyncM2M3Compile) {
+                return false;
+            }
             std::vector<std::uint8_t> dxbc;
             auto compile = [&](const wchar_t* file, const char* entry, const char* target) -> bool {
                 return D3D11NaniteRenderer::CompileCachedShaderFile(m_shaderDir, file, entry, target, nullptr, dxbc, outError);
@@ -1864,40 +2271,13 @@ namespace snan::viewer
                 !compile(L"NaniteShadowVsm.hlsl", "PSShadowVsmShift", "ps_5_0") ||
                 FAILED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, m_psVsmShift.ReleaseAndGetAddressOf())) ||
                 !compile(L"NaniteShadowVsm.hlsl", "PSShadowVsmComposite", "ps_5_0") ||
-                FAILED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, m_psVsmComposite.ReleaseAndGetAddressOf()))) {
+                FAILED(dev->CreatePixelShader(dxbc.data(), dxbc.size(), nullptr, m_psVsmComposite.ReleaseAndGetAddressOf())) ||
+                FAILED(CreateConstantBuffer(dev, sizeof(ShadowVsmCB), nullptr, true, m_vsmCB)) ||
+                !EnsureM2CommonStates()) {
                 return false;
-            }
-            if (FAILED(CreateConstantBuffer(dev, sizeof(ShadowVsmCB), nullptr, true, m_vsmCB))) {
-                return false;
-            }
-            auto makeDss = [&](D3D11_COMPARISON_FUNC func, ComPtr<ID3D11DepthStencilState>& dst) -> HRESULT {
-                D3D11_DEPTH_STENCIL_DESC dd{};
-                dd.DepthEnable = TRUE;
-                dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-                dd.DepthFunc = func;
-                dd.StencilEnable = FALSE;
-                dd.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
-                dd.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
-                dd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS };
-                dd.BackFace = dd.FrontFace;
-                return dev->CreateDepthStencilState(&dd, dst.ReleaseAndGetAddressOf());
-            };
-            if ((!m_dssLess && FAILED(makeDss(D3D11_COMPARISON_LESS, m_dssLess))) ||
-                (!m_dssGreater && FAILED(makeDss(D3D11_COMPARISON_GREATER, m_dssGreater))) ||
-                (!m_dssAlways && FAILED(makeDss(D3D11_COMPARISON_ALWAYS, m_dssAlways)))) {
-                return false;
-            }
-            if (!m_rsFullscreenScissor) {
-                D3D11_RASTERIZER_DESC rd{};
-                rd.FillMode = D3D11_FILL_SOLID;
-                rd.CullMode = D3D11_CULL_NONE;
-                rd.DepthClipEnable = FALSE;
-                rd.ScissorEnable = TRUE;
-                if (FAILED(dev->CreateRasterizerState(&rd, m_rsFullscreenScissor.ReleaseAndGetAddressOf()))) {
-                    return false;
-                }
             }
             m_vsmShadersCompiled = true;
+            RecomputeAuxBytes();
         }
         if (cascadeIndex >= kMaxShadowCascades || quadW == 0u || quadH == 0u) {
             return true; // shader-only prewarm
@@ -1967,28 +2347,7 @@ namespace snan::viewer
             m_vsmScratch.width = quadW;
             m_vsmScratch.height = quadH;
         }
-        {
-            std::uint64_t bytes = 0u;
-            if (m_swDepthTex) {
-                bytes += static_cast<std::uint64_t>(m_swDepthW) * m_swDepthH * 4u;
-            }
-            if (m_dagSwSurvivors) {
-                bytes += static_cast<std::uint64_t>(m_dagSwSurvivorCapacity) * 16u;
-            }
-            for (const VsmQuadTarget& q : m_vsmQuads) {
-                if (q.tex) {
-                    bytes += static_cast<std::uint64_t>(q.width) * q.height * 4u;
-                }
-            }
-            if (m_vsmScratch.tex) {
-                bytes += static_cast<std::uint64_t>(m_vsmScratch.width) * m_vsmScratch.height * 4u;
-            }
-            if (m_vsmCB) {
-                bytes += sizeof(ShadowVsmCB);
-            }
-            m_m2Bytes = bytes;
-            m_gpuBytes = m_staticBytes + m_sceneBytes + m_m2Bytes;
-        }
+        RecomputeAuxBytes();
         return true;
     }
 
@@ -2467,6 +2826,9 @@ namespace snan::viewer
         m_dagGroupChunkCapacity = groupChunkCap;
         m_dagSurvivorCapacity = survivorCap;
         m_dagIndexTriCapacity = indexTriCap;
+        m_dagSumLevelChunks = p.sumLevelChunks;
+        m_dagSumLeafClusters = p.sumLeafClusters;
+        m_dagSumLeafTris = p.sumLeafTris;
         m_dagBucketUsed = p.bucketUsed;
         m_bucketInstances = p.bucketInstances;
         for (std::uint32_t b = 0; b < kBucketCount; ++b) {
@@ -2499,7 +2861,7 @@ namespace snan::viewer
             static_cast<std::uint64_t>(m_dagSurvivorCapacity) * 16u +
             static_cast<std::uint64_t>(m_dagIndexTriCapacity) * 12u +
             sizeof(ShadowDagSceneCB);
-        m_gpuBytes = m_staticBytes + m_sceneBytes + m_m2Bytes;
+        RecomputeAuxBytes();
         return true;
     }
 
@@ -2819,6 +3181,21 @@ namespace snan::viewer
         const auto quadW = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Width))));
         const auto quadH = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Height))));
 
+        // Drain completed query slots (both multi-view and single-view) and acquire this frame's slot BEFORE
+        // inspecting m_vsmStates so any deferred overflow readback (including from an earlier RenderCascadesMultiView)
+        // invalidates m_vsmStates[ci] before cache-hit evaluation and can never be overwritten by nextVsmSt!
+        for (MvQuerySlot& ms : m_mvSlots) {
+            ResolveMvSlot(ms, outStats != nullptr);
+        }
+        CascadeRing& ring = m_rings[cascade.cascadeIndex];
+        for (QuerySlot& s : ring.slots) {
+            ResolveSlot(cascade.cascadeIndex, s, false);
+        }
+        QuerySlot* slot = &ring.slots[ring.next];
+        if (slot->pending && !ResolveSlot(cascade.cascadeIndex, *slot, outStats != nullptr)) {
+            slot = nullptr;
+        }
+
         // ---- Track A M2B: VSM-Lite dirty-page static shadow cache evaluation -----------------------------
         // Evaluate against the IMMUTABLE full-redraw anchor in volume-normalized pixel / NDC units so
         // slow sun rotation, cascade rescaling, and sub-texel pan drift are strictly bounded (< 0.05 px)
@@ -3123,14 +3500,6 @@ namespace snan::viewer
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
         };
 
-        CascadeRing& ring = m_rings[cascade.cascadeIndex];
-        for (QuerySlot& s : ring.slots) {
-            ResolveSlot(cascade.cascadeIndex, s, false);
-        }
-        QuerySlot* slot = &ring.slots[ring.next];
-        if (slot->pending && !ResolveSlot(cascade.cascadeIndex, *slot, outStats != nullptr)) {
-            slot = nullptr;
-        }
         if (slot) {
             ctx->Begin(slot->disjoint.Get());
             ctx->End(slot->begin.Get());
@@ -3173,6 +3542,7 @@ namespace snan::viewer
                 slot->dagMode = true;
                 slot->vsmSkipReadback = true;
                 slot->sequence = ++ring.submitted;
+                slot->sceneGeneration = m_sceneGeneration;
                 slot->pending = true;
                 ring.next = (ring.next + 1u) % kQueryRingSize;
             }
@@ -3648,6 +4018,10 @@ namespace snan::viewer
             ++draws;
         }
         if (commitVsmState) {
+            // Never commit a redraw as valid without a query slot to monitor overflow readback.
+            if (useVsm && !slot) {
+                nextVsmSt.valid = false;
+            }
             vsmSt = nextVsmSt;
         }
 
@@ -3669,6 +4043,7 @@ namespace snan::viewer
             slot->dagMode = true;
             slot->vsmSkipReadback = false;
             slot->sequence = ++ring.submitted;
+            slot->sceneGeneration = m_sceneGeneration;
             slot->pending = true;
             ring.next = (ring.next + 1u) % kQueryRingSize;
         }
@@ -3682,6 +4057,1340 @@ namespace snan::viewer
                 outStats->vsmDirtyPages = useVsm ? dirtyPages : totalPages;
                 outStats->vsmCachedPages = useVsm ? (totalPages - std::min(dirtyPages, totalPages)) : 0u;
                 outStats->dagMode = true;
+            }
+        }
+        return true;
+    }
+
+    // =========================================================================================
+    // Track A M3: Multi-View Single-Pass Culling (1..4 ortho cascades or VR stereo perspective)
+    // =========================================================================================
+    bool ShadowCascadeBatcher::EnsureMultiViewStaticBuffers(std::string* outError)
+    {
+        if (m_mvCB && m_mvCounters && m_mvCountersUav && m_mvArgs && m_mvArgsUav && m_mvSlots[0].disjoint) {
+            return true;
+        }
+        ID3D11Device* dev = m_device.Get();
+        HRESULT hr = m_mvCB ? S_OK : CreateConstantBuffer(dev, sizeof(ShadowMultiViewCB), nullptr, true, m_mvCB);
+        if (SUCCEEDED(hr) && !m_mvCounters) {
+            hr = CreateRawUavBuffer(dev, kMvCounterBytes, 0u, m_mvCounters, m_mvCountersUav);
+        }
+        if (SUCCEEDED(hr) && !m_mvArgs) {
+            hr = CreateRawUavBuffer(dev, kMvArgsBytes, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, m_mvArgs, m_mvArgsUav);
+        }
+        for (MvQuerySlot& slot : m_mvSlots) {
+            if (FAILED(hr)) {
+                break;
+            }
+            if (!slot.disjoint) {
+                D3D11_QUERY_DESC qd{};
+                qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+                hr = dev->CreateQuery(&qd, slot.disjoint.ReleaseAndGetAddressOf());
+                qd.Query = D3D11_QUERY_TIMESTAMP;
+                if (SUCCEEDED(hr)) {
+                    hr = dev->CreateQuery(&qd, slot.begin.ReleaseAndGetAddressOf());
+                }
+                if (SUCCEEDED(hr)) {
+                    hr = dev->CreateQuery(&qd, slot.afterCull.ReleaseAndGetAddressOf());
+                }
+                for (std::uint32_t v = 0; v < kMaxMultiViews && SUCCEEDED(hr); ++v) {
+                    hr = dev->CreateQuery(&qd, slot.afterView[v].ReleaseAndGetAddressOf());
+                }
+                if (SUCCEEDED(hr)) {
+                    D3D11_BUFFER_DESC bd{};
+                    bd.ByteWidth = kMvCounterReadbackBytes;
+                    bd.Usage = D3D11_USAGE_STAGING;
+                    bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    hr = dev->CreateBuffer(&bd, nullptr, slot.counters.ReleaseAndGetAddressOf());
+                }
+            }
+        }
+        if (FAILED(hr)) {
+            SetError(outError, "Failed to create Multi-View shadow static buffers: " + HrToString(hr));
+            return false;
+        }
+        RecomputeAuxBytes();
+        return true;
+    }
+
+    bool ShadowCascadeBatcher::EnsureMultiViewResources(std::uint32_t /*viewCount*/, std::string* outError)
+    {
+        if (!m_initialized || !m_device || m_shaderDir.empty()) {
+            return false;
+        }
+        if (!m_mvShadersCompiled) {
+            if (!m_allowSyncM2M3Compile) {
+                return false;
+            }
+            ID3D11Device* dev = m_device.Get();
+            std::vector<std::uint8_t> dxbc;
+            auto compile = [&](const char* entry) -> bool {
+                return D3D11NaniteRenderer::CompileCachedShaderFile(
+                    m_shaderDir, L"NaniteShadowMultiViewCS.hlsl", entry, "cs_5_0", nullptr, dxbc, outError);
+            };
+            ComPtr<ID3D11ComputeShader> c0, c1, c2, c3, c4, c5, c6;
+            if (!compile("CSMultiViewInstanceCull") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c0.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewBuildGroupArgs") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c1.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewGroupClusterCull") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c2.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewPrefixAndArgs") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c3.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewCoarseFallback") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c4.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewFinalizeRetry") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c5.ReleaseAndGetAddressOf())) ||
+                !compile("CSMultiViewEmitIndices") ||
+                FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c6.ReleaseAndGetAddressOf())) ||
+                !EnsureMultiViewStaticBuffers(outError)) {
+                return false;
+            }
+            m_csMvInstCull = std::move(c0);
+            m_csMvBuildGroupArgs = std::move(c1);
+            m_csMvGroupClusterCull = std::move(c2);
+            m_csMvPrefixArgs = std::move(c3);
+            m_csMvCoarseFallback = std::move(c4);
+            m_csMvFinalizeRetry = std::move(c5);
+            m_csMvEmitIndices = std::move(c6);
+            m_mvShadersCompiled = true;
+        }
+        return EnsureMultiViewStaticBuffers(outError);
+    }
+
+    bool ShadowCascadeBatcher::EnsureMultiViewScratchCapacity(std::uint32_t viewCount)
+    {
+        if (!m_dagMode || viewCount <= 1u) {
+            return true;
+        }
+        constexpr std::uint64_t kMaxDagGroupChunks = 1ull << 20;
+        constexpr std::uint64_t kMaxDagSurvivors = 1ull << 20;
+        constexpr std::uint64_t kMaxDagIndexTris = 8ull << 20;
+
+        // Multi-view coalesces shared levels across views (~1.1-1.5x packets) while holding surviving clusters and
+        // triangles for all V views simultaneously. Never override explicit test capacity caps.
+        const std::uint32_t reqChunks = m_dagTestGroupChunkCap != 0u
+            ? m_dagGroupChunkCapacity
+            : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(m_dagSumLevelChunks * 2ull, 4096ull, kMaxDagGroupChunks));
+        const std::uint32_t reqSurv = m_dagTestSurvivorCap != 0u
+            ? m_dagSurvivorCapacity
+            : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(m_dagSumLeafClusters * viewCount, 4096ull, kMaxDagSurvivors));
+        const std::uint32_t reqTris = m_dagTestIndexTriCap != 0u
+            ? m_dagIndexTriCapacity
+            : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(m_dagSumLeafTris * viewCount, 65536ull, kMaxDagIndexTris));
+
+        const bool growChunks = reqChunks > m_dagGroupChunkCapacity;
+        const bool growSurv = reqSurv > m_dagSurvivorCapacity;
+        const bool growTris = reqTris > m_dagIndexTriCapacity;
+        if (!growChunks && !growSurv && !growTris) {
+            return true;
+        }
+
+        ID3D11Device* dev = m_device.Get();
+        ComPtr<ID3D11Buffer> newChunks, newSurv, newIdx, newSceneCB;
+        ComPtr<ID3D11ShaderResourceView> newChunksSrv, newSurvSrv;
+        ComPtr<ID3D11UnorderedAccessView> newChunksUav, newSurvUav, newIdxUav;
+
+        HRESULT hr = S_OK;
+        if (growChunks) {
+            hr = CreateStructured(dev, 16u, reqChunks, nullptr, true, newChunks, newChunksSrv, &newChunksUav);
+        }
+        if (SUCCEEDED(hr) && growSurv) {
+            hr = CreateStructured(dev, 16u, reqSurv, nullptr, true, newSurv, newSurvSrv, &newSurvUav);
+        }
+        if (SUCCEEDED(hr) && growTris) {
+            hr = CreateRawUavBuffer(dev, 12u * reqTris, 0u, newIdx, newIdxUav, D3D11_BIND_INDEX_BUFFER);
+        }
+        const std::uint32_t finalChunks = growChunks ? reqChunks : m_dagGroupChunkCapacity;
+        const std::uint32_t finalSurv = growSurv ? reqSurv : m_dagSurvivorCapacity;
+        const std::uint32_t finalTris = growTris ? reqTris : m_dagIndexTriCapacity;
+        if (SUCCEEDED(hr)) {
+            ShadowDagSceneCB scb{};
+            scb.instanceCount = m_instanceCount;
+            scb.dispatchRowGroups = m_dispatchRowGroups;
+            scb.assetCount = m_meshCount;
+            scb.groupChunkCapacity = finalChunks;
+            scb.survivorCapacity = finalSurv;
+            scb.indexTriCapacity = finalTris;
+            hr = CreateConstantBuffer(dev, sizeof(scb), &scb, false, newSceneCB);
+        }
+        if (FAILED(hr)) {
+            return false;
+        }
+
+        const std::uint64_t oldScratchBytes =
+            static_cast<std::uint64_t>(m_dagGroupChunkCapacity) * 16u +
+            static_cast<std::uint64_t>(m_dagSurvivorCapacity) * 16u +
+            static_cast<std::uint64_t>(m_dagIndexTriCapacity) * 12u;
+        const std::uint64_t newScratchBytes =
+            static_cast<std::uint64_t>(finalChunks) * 16u +
+            static_cast<std::uint64_t>(finalSurv) * 16u +
+            static_cast<std::uint64_t>(finalTris) * 12u;
+
+        if (growChunks) {
+            m_dagGroupChunks = std::move(newChunks);
+            m_dagGroupChunksSrv = std::move(newChunksSrv);
+            m_dagGroupChunksUav = std::move(newChunksUav);
+            m_dagGroupChunkCapacity = finalChunks;
+        }
+        if (growSurv) {
+            m_dagSurvivors = std::move(newSurv);
+            m_dagSurvivorsSrv = std::move(newSurvSrv);
+            m_dagSurvivorsUav = std::move(newSurvUav);
+            m_dagSurvivorCapacity = finalSurv;
+            for (std::uint32_t b = 0; b < kBucketCount; ++b) {
+                if (m_dagBucketUsed[b]) {
+                    m_bucketCapacity[b] = m_dagSurvivorCapacity;
+                }
+            }
+        }
+        if (growTris) {
+            m_dagVisibleIndices = std::move(newIdx);
+            m_dagVisibleIndicesUav = std::move(newIdxUav);
+            m_dagIndexTriCapacity = finalTris;
+        }
+        m_dagSceneCB = std::move(newSceneCB);
+        m_sceneBytes = (m_sceneBytes - std::min(m_sceneBytes, oldScratchBytes)) + newScratchBytes;
+        RecomputeAuxBytes();
+        return true;
+    }
+
+    bool ShadowCascadeBatcher::ResolveMvSlot(MvQuerySlot& slot, bool blocking, std::span<ShadowCascadeStats> outStats)
+    {
+        if (!slot.pending || !slot.disjoint) {
+            return false;
+        }
+        ID3D11DeviceContext* ctx = m_context.Get();
+        const UINT flags = blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        auto waitQuery = [&](ID3D11Query* q, void* dst, UINT size) -> bool {
+            for (;;) {
+                const HRESULT hr = ctx->GetData(q, dst, size, flags);
+                if (hr == S_OK) {
+                    return true;
+                }
+                if (!blocking || hr != S_FALSE) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+        };
+
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+        if (!waitQuery(slot.disjoint.Get(), &dj, sizeof(dj))) {
+            return false;
+        }
+        std::uint64_t tBegin = 0, tAfterCull = 0;
+        std::array<std::uint64_t, kMaxMultiViews> tAfterView{};
+        bool timesOk = waitQuery(slot.begin.Get(), &tBegin, sizeof(tBegin)) &&
+                       waitQuery(slot.afterCull.Get(), &tAfterCull, sizeof(tAfterCull));
+        for (std::uint32_t v = 0; v < slot.viewCount && timesOk; ++v) {
+            timesOk = waitQuery(slot.afterView[v].Get(), &tAfterView[v], sizeof(tAfterView[v]));
+        }
+
+        std::uint32_t c[32]{};
+        bool countersOk = slot.skipReadback;
+        if (!slot.skipReadback) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr = E_FAIL;
+            for (;;) {
+                hr = ctx->Map(slot.counters.Get(), 0, D3D11_MAP_READ, blocking ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                    break;
+                }
+                if (!blocking) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            if (SUCCEEDED(hr)) {
+                std::memcpy(c, mapped.pData, sizeof(c));
+                ctx->Unmap(slot.counters.Get(), 0);
+                countersOk = true;
+            }
+        }
+
+        const bool validTiming = timesOk && !dj.Disjoint && dj.Frequency > 0 && tAfterCull >= tBegin;
+        const double scale = validTiming ? (1000.0 / static_cast<double>(dj.Frequency)) : 0.0;
+        const double totalCullMs = validTiming ? static_cast<double>(tAfterCull - tBegin) * scale : 0.0;
+        std::uint32_t activeCullViews = 0u;
+        for (std::uint32_t v = 0; v < slot.viewCount; ++v) {
+            if ((slot.activeViewsMask & (1u << v)) != 0u) {
+                ++activeCullViews;
+            }
+        }
+        const double perActiveCullMs = activeCullViews > 0u ? (totalCullMs / static_cast<double>(activeCullViews)) : 0.0;
+
+        const bool sameScene = (slot.sceneGeneration == m_sceneGeneration);
+        if (sameScene && countersOk && !slot.skipReadback && c[2] != 0u) {
+            // An observed multi-view scratch overflow drops subsequent frames of THIS scene back to sequential
+            // per-cascade rendering so each cascade gets the full per-view scratch budget (8M tris / 1M survivors).
+            m_mvOverflowFallback = true;
+        }
+        for (std::uint32_t v = 0; v < slot.viewCount; ++v) {
+            ShadowCascadeStats st = slot.partials[v];
+            const bool viewCulled = (slot.activeViewsMask & (1u << v)) != 0u;
+            if (countersOk) {
+                if (viewCulled && !slot.skipReadback) {
+                    st.overflowFlags = c[2];
+                    st.visibleOpaqueInstances = c[4u + v];
+                    st.opaqueChunks = c[8u + v * 3u + 0u];
+                    st.doubleSidedChunks = c[8u + v * 3u + 1u];
+                    st.alphaTestChunks = c[8u + v * 3u + 2u];
+                    st.opaqueTris = c[20u + v * 3u + 0u];
+                    st.doubleSidedTris = c[20u + v * 3u + 1u];
+                    st.alphaTestTris = c[20u + v * 3u + 2u];
+                }
+                st.dagMode = true;
+                st.valid = true;
+            }
+            if (validTiming) {
+                const std::uint64_t prevT = (v == 0u) ? tAfterCull : tAfterView[v - 1u];
+                st.cullMs = viewCulled ? perActiveCullMs : 0.0;
+                st.drawMs = (tAfterView[v] >= prevT) ? static_cast<double>(tAfterView[v] - prevT) * scale : 0.0;
+                st.gpuMs = st.cullMs + st.drawMs;
+            }
+            const std::uint32_t ci = slot.cascadeIndices[v];
+            if (ci < kMaxShadowCascades) {
+                if (sameScene && viewCulled && !slot.skipReadback && st.overflowFlags != 0u) {
+                    // Never allow an overflowed / coarse / empty multi-view render to persist as a VSM cache hit.
+                    m_vsmStates[ci].valid = false;
+                    m_vsmStates[ci].pendingDirtyMask.fill(0u);
+                }
+                CascadeRing& ring = m_rings[ci];
+                if (st.valid && slot.sequences[v] > ring.latestSequence) {
+                    ring.latest = st;
+                    ring.latestSequence = slot.sequences[v];
+                }
+            }
+            if (v < outStats.size()) {
+                outStats[v] = st;
+            }
+        }
+        slot.pending = false;
+        return true;
+    }
+
+    bool ShadowCascadeBatcher::RenderCascadesMultiView(std::span<const ShadowCascadeDesc> views,
+        std::span<ShadowCascadeStats> outStats)
+    {
+        for (auto& s : outStats) {
+            s = {};
+        }
+        if (views.empty()) {
+            return true;
+        }
+        auto fallbackSequential = [&]() -> bool {
+            bool ok = true;
+            for (std::size_t i = 0; i < views.size(); ++i) {
+                ShadowCascadeStats* st = i < outStats.size() ? &outStats[i] : nullptr;
+                ok = RenderCascade(views[i], st) && ok;
+            }
+            return ok;
+        };
+        if (!m_initialized || !HasScene()) {
+            return false;
+        }
+        if (!m_dagMode || views.size() > kMaxMultiViews) {
+            return fallbackSequential();
+        }
+        // Drain completed MV and single-view query slots and acquire this frame's slot BEFORE evaluating
+        // m_vsmStates so any deferred overflow readback both engages sequential fallback AND invalidates
+        // m_vsmStates before reuse!
+        for (MvQuerySlot& ms : m_mvSlots) {
+            ResolveMvSlot(ms, false);
+        }
+        for (const ShadowCascadeDesc& d : views) {
+            if (d.cascadeIndex < kMaxShadowCascades) {
+                for (QuerySlot& s : m_rings[d.cascadeIndex].slots) {
+                    ResolveSlot(d.cascadeIndex, s, !outStats.empty());
+                }
+            }
+        }
+        MvQuerySlot* slot = &m_mvSlots[m_mvSlotNext];
+        if (slot->pending && !ResolveMvSlot(*slot, !outStats.empty())) {
+            slot = nullptr;
+        }
+        if (m_mvOverflowFallback) {
+            return fallbackSequential();
+        }
+        const auto viewCount = static_cast<std::uint32_t>(views.size());
+        bool anySwRaster = false;
+        bool anyVsm = false;
+        std::uint32_t usedCascadeMask = 0u;
+        bool duplicateCascadeIdx = false;
+        for (std::uint32_t v = 0; v < viewCount; ++v) {
+            const auto& d = views[v];
+            if (!d.shadowDSV || d.viewport.Width <= 0.0f || d.viewport.Height <= 0.0f || d.cascadeIndex >= kMaxShadowCascades) {
+                return false;
+            }
+            if (d.enableSwRaster) {
+                anySwRaster = true;
+            }
+            if (d.enableVsmPageCache) {
+                anyVsm = true;
+            }
+            const std::uint32_t bit = 1u << d.cascadeIndex;
+            if ((usedCascadeMask & bit) != 0u) {
+                duplicateCascadeIdx = true;
+            }
+            usedCascadeMask |= bit;
+        }
+        if (anySwRaster || (anyVsm && duplicateCascadeIdx)) {
+            return fallbackSequential();
+        }
+        if (m_instanceCount >= (1u << 24u)) {
+            return fallbackSequential();
+        }
+        if (!EnsureMultiViewResources(viewCount, nullptr) || !EnsureMultiViewScratchCapacity(viewCount)) {
+            return fallbackSequential();
+        }
+
+        ID3D11DeviceContext* ctx = m_context.Get();
+        UploadHiddenMaskIfDirty();
+
+        struct PerViewPrep
+        {
+            ID3D11RasterizerState* rsBack = nullptr;
+            ID3D11RasterizerState* rsNone = nullptr;
+            D3D11_RECT scissor{};
+            std::uint32_t quadOriginX = 0;
+            std::uint32_t quadOriginY = 0;
+            std::uint32_t quadW = 1;
+            std::uint32_t quadH = 1;
+            bool isOrtho = false;
+            bool reverseDepth = false;
+            float clearDepth = 1.0f;
+            float errorTexels = 1.0f;
+            bool useVsm = false;
+            bool vsmShiftNeeded = false;
+            std::int32_t vsmShiftX = 0;
+            std::int32_t vsmShiftY = 0;
+            std::array<std::uint32_t, 8> evictMask{};
+            std::array<std::uint32_t, 4> exposeRect0{};
+            std::array<std::uint32_t, 4> exposeRect1{};
+            std::uint32_t evictPages = 256u;
+            std::uint32_t exposedPx = 0u;
+            std::uint32_t dirtyPages = 256u;
+            std::uint32_t totalPages = 256u;
+            std::uint32_t numCols = 16u;
+            std::uint32_t numRows = 16u;
+            VsmCascadeState nextVsmSt{};
+            bool commitVsmState = false;
+            ShadowViewParamsGpu gpuParams{};
+        };
+
+        std::array<PerViewPrep, kMaxMultiViews> prep{};
+        std::uint32_t activeViewsMask = 0u;
+        bool anyNonEmptyActiveList = false;
+        std::uint32_t defaultActiveViewMask = 0u;
+
+        for (std::uint32_t v = 0; v < viewCount; ++v) {
+            const ShadowCascadeDesc& cascade = views[v];
+            PerViewPrep& pv = prep[v];
+
+            D3D11_RASTERIZER_DESC rd{};
+            rd.FillMode = D3D11_FILL_SOLID;
+            rd.CullMode = D3D11_CULL_BACK;
+            rd.FrontCounterClockwise = FALSE;
+            rd.DepthBias = 0;
+            rd.DepthBiasClamp = 0.0f;
+            rd.SlopeScaledDepthBias = 0.0f;
+            rd.DepthClipEnable = TRUE;
+            if (cascade.liveCascadeRS) {
+                D3D11_RASTERIZER_DESC live{};
+                cascade.liveCascadeRS->GetDesc(&live);
+                rd.DepthBias = live.DepthBias;
+                rd.DepthBiasClamp = live.DepthBiasClamp;
+                rd.SlopeScaledDepthBias = live.SlopeScaledDepthBias;
+                rd.DepthClipEnable = live.DepthClipEnable;
+                rd.FrontCounterClockwise = live.FrontCounterClockwise;
+            }
+            rd.ScissorEnable = TRUE;
+            rd.MultisampleEnable = FALSE;
+            rd.AntialiasedLineEnable = FALSE;
+            pv.rsBack = GetRasterizerState(rd);
+            rd.CullMode = D3D11_CULL_NONE;
+            pv.rsNone = GetRasterizerState(rd);
+            if (!pv.rsBack || !pv.rsNone) {
+                return false;
+            }
+
+            pv.scissor = cascade.scissorRect;
+            if (RectEmpty(pv.scissor)) {
+                pv.scissor.left = static_cast<LONG>(std::floor(cascade.viewport.TopLeftX));
+                pv.scissor.top = static_cast<LONG>(std::floor(cascade.viewport.TopLeftY));
+                pv.scissor.right = static_cast<LONG>(std::ceil(cascade.viewport.TopLeftX + cascade.viewport.Width));
+                pv.scissor.bottom = static_cast<LONG>(std::ceil(cascade.viewport.TopLeftY + cascade.viewport.Height));
+            }
+
+            pv.errorTexels = std::isfinite(cascade.errorTexels) ? std::clamp(cascade.errorTexels, 0.25f, 8.0f) : 1.0f;
+            const DirectX::XMFLOAT4X4& vp = cascade.viewProjRel;
+            pv.isOrtho = !cascade.isParabolic &&
+                (std::abs(vp._14) + std::abs(vp._24) + std::abs(vp._34) < 1e-5f) &&
+                (std::abs(vp._44) > 1e-5f);
+
+            if (cascade.liveCascadeDSS) {
+                D3D11_DEPTH_STENCIL_DESC dsd{};
+                cascade.liveCascadeDSS->GetDesc(&dsd);
+                pv.reverseDepth = dsd.DepthEnable &&
+                    (dsd.DepthFunc == D3D11_COMPARISON_GREATER || dsd.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL);
+            }
+            pv.clearDepth = pv.reverseDepth ? 0.0f : 1.0f;
+            pv.quadOriginX = static_cast<std::uint32_t>(std::max(0L, static_cast<LONG>(std::lround(cascade.viewport.TopLeftX))));
+            pv.quadOriginY = static_cast<std::uint32_t>(std::max(0L, static_cast<LONG>(std::lround(cascade.viewport.TopLeftY))));
+            pv.quadW = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Width))));
+            pv.quadH = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Height))));
+            pv.numCols = std::min<std::uint32_t>((pv.quadW + 63u) >> 6u, 16u);
+            pv.numRows = std::min<std::uint32_t>((pv.quadH + 63u) >> 6u, 16u);
+            pv.totalPages = pv.numCols * pv.numRows;
+            pv.dirtyPages = pv.totalPages;
+            pv.evictPages = pv.totalPages;
+            pv.evictMask.fill(0xFFFFFFFFu);
+
+            // VSM-Lite per-cascade anchor evaluation (exact same drift-bounded math as RenderCascadeDag).
+            VsmCascadeState& vsmSt = m_vsmStates[cascade.cascadeIndex];
+            pv.nextVsmSt = vsmSt;
+            const auto activeCount = static_cast<std::uint32_t>(cascade.activeInstanceIndices.size());
+            if (!cascade.enableVsmPageCache) {
+                pv.nextVsmSt.valid = false;
+                pv.nextVsmSt.hasPrevLinear = false;
+                pv.nextVsmSt.accumShiftX = 0;
+                pv.nextVsmSt.accumShiftY = 0;
+                pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                pv.commitVsmState = true;
+            } else if (pv.isOrtho && !cascade.isParabolic && pv.quadW <= 1024u && pv.quadH <= 1024u) {
+                const double invCur = 1.0 / static_cast<double>(vp._44);
+                const double curLin[9] = {
+                    vp._11 * invCur, vp._12 * invCur, vp._13 * invCur,
+                    vp._21 * invCur, vp._22 * invCur, vp._23 * invCur,
+                    vp._31 * invCur, vp._32 * invCur, vp._33 * invCur
+                };
+                const double curTrans[3] = { vp._41 * invCur, vp._42 * invCur, vp._43 * invCur };
+                double curInvLin[9]{};
+                if (!Invert3x3Double(curLin, curInvLin)) {
+                    pv.nextVsmSt.valid = false;
+                    pv.nextVsmSt.hasPrevLinear = false;
+                    pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                    pv.commitVsmState = true;
+                } else {
+                    constexpr double kMaxLinearErrPx = 0.05;
+                    constexpr double kMaxLinearErrZ = 1e-4;
+                    double prevErrPxX = 0.0, prevErrPxY = 0.0, prevErrZ = 0.0;
+                    if (vsmSt.hasPrevLinear) {
+                        ComputeVolumeLinearErrors(vsmSt.prevInvLin, curLin, pv.quadW, pv.quadH, prevErrPxX, prevErrPxY, prevErrZ);
+                    }
+                    const bool sunRotated = vsmSt.hasPrevLinear &&
+                        (prevErrPxX >= kMaxLinearErrPx || prevErrPxY >= kMaxLinearErrPx || prevErrZ >= kMaxLinearErrZ);
+                    if (sunRotated) {
+                        pv.nextVsmSt.valid = false;
+                        pv.nextVsmSt.accumShiftX = 0;
+                        pv.nextVsmSt.accumShiftY = 0;
+                        pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                        std::memcpy(pv.nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
+                        pv.nextVsmSt.hasPrevLinear = true;
+                        pv.commitVsmState = true;
+                        pv.useVsm = false;
+                        pv.dirtyPages = pv.totalPages;
+                    } else if (EnsureVsmResources(cascade.cascadeIndex, pv.quadW, pv.quadH, nullptr)) {
+                        pv.useVsm = true;
+                        const std::uint64_t activeHash = activeCount > 0u ? HashActiveIndices(cascade.activeInstanceIndices) : 0ull;
+                        bool canReuse = vsmSt.valid &&
+                            vsmSt.quadW == pv.quadW && vsmSt.quadH == pv.quadH &&
+                            vsmSt.reverseDepth == pv.reverseDepth &&
+                            vsmSt.clampedPancake == cascade.clampedPancake &&
+                            vsmSt.enableConeCull == cascade.enableConeCull &&
+                            vsmSt.frontCCW == (rd.FrontCounterClockwise != FALSE) &&
+                            std::abs(vsmSt.errorTexels - pv.errorTexels) < 1e-5f &&
+                            vsmSt.depthBias == rd.DepthBias &&
+                            std::abs(vsmSt.depthBiasClamp - rd.DepthBiasClamp) < 1e-6f &&
+                            std::abs(vsmSt.slopeScaledDepthBias - rd.SlopeScaledDepthBias) < 1e-6f &&
+                            vsmSt.activeListCount == activeCount &&
+                            vsmSt.activeListHash == activeHash;
+                        if (canReuse) {
+                            double ancErrPxX = 0.0, ancErrPxY = 0.0, ancErrZ = 0.0;
+                            ComputeVolumeLinearErrors(vsmSt.anchorInvLin, curLin, pv.quadW, pv.quadH, ancErrPxX, ancErrPxY, ancErrZ);
+                            if (ancErrPxX >= kMaxLinearErrPx || ancErrPxY >= kMaxLinearErrPx || ancErrZ >= kMaxLinearErrZ) {
+                                canReuse = false;
+                            } else {
+                                const double posC[3] = {
+                                    static_cast<double>(cascade.posAdjust.x),
+                                    static_cast<double>(cascade.posAdjust.y),
+                                    static_cast<double>(cascade.posAdjust.z)
+                                };
+                                double rOrigin[3];
+                                for (int k = 0; k < 3; ++k) {
+                                    rOrigin[k] = -(vsmSt.anchorTrans[0] * vsmSt.anchorInvLin[0 * 3 + k] +
+                                                   vsmSt.anchorTrans[1] * vsmSt.anchorInvLin[1 * 3 + k] +
+                                                   vsmSt.anchorTrans[2] * vsmSt.anchorInvLin[2 * 3 + k]) +
+                                                 (vsmSt.anchorPosAdjust[k] - posC[k]);
+                                }
+                                double shiftNdc[3];
+                                for (int c = 0; c < 3; ++c) {
+                                    shiftNdc[c] = rOrigin[0] * curLin[0 * 3 + c] +
+                                                  rOrigin[1] * curLin[1 * 3 + c] +
+                                                  rOrigin[2] * curLin[2 * 3 + c] + curTrans[c];
+                                }
+                                const double totalShiftPxXf = shiftNdc[0] * 0.5 * static_cast<double>(pv.quadW);
+                                const double totalShiftPxYf = -shiftNdc[1] * 0.5 * static_cast<double>(pv.quadH);
+                                const double totalDz = shiftNdc[2];
+                                const auto totalDx = static_cast<std::int64_t>(std::llround(totalShiftPxXf));
+                                const auto totalDy = static_cast<std::int64_t>(std::llround(totalShiftPxYf));
+                                const std::int64_t stepDx = totalDx - vsmSt.accumShiftX;
+                                const std::int64_t stepDy = totalDy - vsmSt.accumShiftY;
+                                if (std::abs(totalShiftPxXf - static_cast<double>(totalDx)) >= 2e-3 ||
+                                    std::abs(totalShiftPxYf - static_cast<double>(totalDy)) >= 2e-3 ||
+                                    std::abs(totalDz) >= 1e-5 ||
+                                    std::abs(stepDx) >= static_cast<std::int64_t>(pv.quadW) ||
+                                    std::abs(stepDy) >= static_cast<std::int64_t>(pv.quadH)) {
+                                    canReuse = false;
+                                } else {
+                                    pv.vsmShiftX = static_cast<std::int32_t>(stepDx);
+                                    pv.vsmShiftY = static_cast<std::int32_t>(stepDy);
+                                    pv.vsmShiftNeeded = (pv.vsmShiftX != 0 || pv.vsmShiftY != 0);
+                                    pv.nextVsmSt.accumShiftX = totalDx;
+                                    pv.nextVsmSt.accumShiftY = totalDy;
+                                    pv.evictMask.fill(0u);
+                                    for (std::uint32_t gy = 0u; gy < pv.numRows; ++gy) {
+                                        for (std::uint32_t gx = 0u; gx < pv.numCols; ++gx) {
+                                            if (!VsmGetPageBit(vsmSt.pendingDirtyMask, gx, gy)) {
+                                                continue;
+                                            }
+                                            const int nx0 = static_cast<int>(gx * 64u) + pv.vsmShiftX;
+                                            const int nx1 = static_cast<int>(std::min((gx + 1u) * 64u, pv.quadW)) - 1 + pv.vsmShiftX;
+                                            const int ny0 = static_cast<int>(gy * 64u) + pv.vsmShiftY;
+                                            const int ny1 = static_cast<int>(std::min((gy + 1u) * 64u, pv.quadH)) - 1 + pv.vsmShiftY;
+                                            if (nx1 < 0 || nx0 >= static_cast<int>(pv.quadW) || ny1 < 0 || ny0 >= static_cast<int>(pv.quadH)) {
+                                                continue;
+                                            }
+                                            const auto cgx0 = static_cast<std::uint32_t>(std::clamp(nx0 >> 6, 0, static_cast<int>(pv.numCols) - 1));
+                                            const auto cgx1 = static_cast<std::uint32_t>(std::clamp(nx1 >> 6, 0, static_cast<int>(pv.numCols) - 1));
+                                            const auto cgy0 = static_cast<std::uint32_t>(std::clamp(ny0 >> 6, 0, static_cast<int>(pv.numRows) - 1));
+                                            const auto cgy1 = static_cast<std::uint32_t>(std::clamp(ny1 >> 6, 0, static_cast<int>(pv.numRows) - 1));
+                                            for (std::uint32_t r = cgy0; r <= cgy1; ++r)
+                                                for (std::uint32_t c = cgx0; c <= cgx1; ++c)
+                                                    VsmSetPageBit(pv.evictMask, c, r);
+                                        }
+                                    }
+                                    pv.evictPages = VsmCountDirtyPages(pv.evictMask);
+                                    std::uint32_t remX0 = 0u, remX1 = pv.quadW;
+                                    if (pv.vsmShiftX > 0) {
+                                        const auto sx = static_cast<std::uint32_t>(pv.vsmShiftX);
+                                        pv.exposeRect0 = { 0u, 0u, sx, pv.quadH };
+                                        remX0 = sx;
+                                        pv.exposedPx += sx * pv.quadH;
+                                    } else if (pv.vsmShiftX < 0) {
+                                        const auto sx = static_cast<std::uint32_t>(-pv.vsmShiftX);
+                                        pv.exposeRect0 = { pv.quadW - sx, 0u, pv.quadW, pv.quadH };
+                                        remX1 = pv.quadW - sx;
+                                        pv.exposedPx += sx * pv.quadH;
+                                    }
+                                    if (pv.vsmShiftY > 0 && remX0 < remX1) {
+                                        const auto sy = static_cast<std::uint32_t>(pv.vsmShiftY);
+                                        pv.exposeRect1 = { remX0, 0u, remX1, sy };
+                                        pv.exposedPx += (remX1 - remX0) * sy;
+                                    } else if (pv.vsmShiftY < 0 && remX0 < remX1) {
+                                        const auto sy = static_cast<std::uint32_t>(-pv.vsmShiftY);
+                                        pv.exposeRect1 = { remX0, pv.quadH - sy, remX1, pv.quadH };
+                                        pv.exposedPx += (remX1 - remX0) * sy;
+                                    }
+                                    if (pv.evictPages == 0u && pv.exposedPx == 0u) {
+                                        pv.dirtyPages = 0u;
+                                    } else {
+                                        const std::uint32_t stripPages = (pv.exposedPx + 4095u) / 4096u;
+                                        pv.dirtyPages = std::clamp<std::uint32_t>(pv.evictPages + stripPages, 1u, pv.totalPages);
+                                    }
+                                }
+                            }
+                        }
+                        if (!canReuse) {
+                            pv.evictMask.fill(0u);
+                            for (std::uint32_t r = 0u; r < pv.numRows; ++r)
+                                for (std::uint32_t c = 0u; c < pv.numCols; ++c)
+                                    VsmSetPageBit(pv.evictMask, c, r);
+                            pv.evictPages = pv.totalPages;
+                            pv.dirtyPages = pv.totalPages;
+                            pv.exposedPx = 0u;
+                            pv.exposeRect0 = { 0u, 0u, 0u, 0u };
+                            pv.exposeRect1 = { 0u, 0u, 0u, 0u };
+                            pv.vsmShiftNeeded = false;
+                            std::memcpy(pv.nextVsmSt.anchorInvLin, curInvLin, sizeof(curInvLin));
+                            std::memcpy(pv.nextVsmSt.anchorTrans, curTrans, sizeof(curTrans));
+                            pv.nextVsmSt.anchorPosAdjust[0] = static_cast<double>(cascade.posAdjust.x);
+                            pv.nextVsmSt.anchorPosAdjust[1] = static_cast<double>(cascade.posAdjust.y);
+                            pv.nextVsmSt.anchorPosAdjust[2] = static_cast<double>(cascade.posAdjust.z);
+                            pv.nextVsmSt.accumShiftX = 0;
+                            pv.nextVsmSt.accumShiftY = 0;
+                        }
+                        pv.nextVsmSt.valid = true;
+                        std::memcpy(pv.nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
+                        pv.nextVsmSt.hasPrevLinear = true;
+                        pv.nextVsmSt.viewProjRel = vp;
+                        pv.nextVsmSt.posAdjust = cascade.posAdjust;
+                        pv.nextVsmSt.quadOriginX = pv.quadOriginX;
+                        pv.nextVsmSt.quadOriginY = pv.quadOriginY;
+                        pv.nextVsmSt.quadW = pv.quadW;
+                        pv.nextVsmSt.quadH = pv.quadH;
+                        pv.nextVsmSt.reverseDepth = pv.reverseDepth;
+                        pv.nextVsmSt.clampedPancake = cascade.clampedPancake;
+                        pv.nextVsmSt.enableConeCull = cascade.enableConeCull;
+                        pv.nextVsmSt.frontCCW = (rd.FrontCounterClockwise != FALSE);
+                        pv.nextVsmSt.errorTexels = pv.errorTexels;
+                        pv.nextVsmSt.depthBias = rd.DepthBias;
+                        pv.nextVsmSt.depthBiasClamp = rd.DepthBiasClamp;
+                        pv.nextVsmSt.slopeScaledDepthBias = rd.SlopeScaledDepthBias;
+                        pv.nextVsmSt.activeListCount = activeCount;
+                        pv.nextVsmSt.activeListHash = activeHash;
+                        pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                        pv.commitVsmState = true;
+                    }
+                }
+            }
+
+            if (!(pv.useVsm && pv.dirtyPages == 0u)) {
+                activeViewsMask |= (1u << v);
+                if (!cascade.activeInstanceIndices.empty()) {
+                    anyNonEmptyActiveList = true;
+                } else {
+                    defaultActiveViewMask |= (1u << v);
+                }
+            }
+
+            ShadowViewParamsGpu& gp = pv.gpuParams;
+            gp.viewProjRel = vp;
+            gp.posAdjust[0] = cascade.posAdjust.x;
+            gp.posAdjust[1] = cascade.posAdjust.y;
+            gp.posAdjust[2] = cascade.posAdjust.z;
+            gp.clampedPancake = cascade.clampedPancake ? 1u : 0u;
+            for (int p = 0; p < 6; ++p) {
+                gp.clipPlanes[p] = cascade.clipPlanes[p];
+            }
+            gp.hasClipPlanes = cascade.hasClipPlanes ? 1u : 0u;
+            gp.isParabolic = cascade.isParabolic ? 1u : 0u;
+            gp.parabolaParam[0] = cascade.parabolaParam.x;
+            gp.parabolaParam[1] = cascade.parabolaParam.y;
+            gp.errorTexels = pv.errorTexels;
+            gp.zNear = 1.0f;
+            std::memcpy(gp.pageDirtyMask, pv.evictMask.data(), sizeof(gp.pageDirtyMask));
+            std::memcpy(gp.vsmExposeRect0, pv.exposeRect0.data(), sizeof(gp.vsmExposeRect0));
+            std::memcpy(gp.vsmExposeRect1, pv.exposeRect1.data(), sizeof(gp.vsmExposeRect1));
+            gp.quadWidth = static_cast<float>(pv.quadW);
+            gp.quadHeight = static_cast<float>(pv.quadH);
+            const bool vsmPartial = pv.useVsm && (pv.dirtyPages < pv.totalPages);
+            gp.viewFlags = (vsmPartial ? kMvViewFlagVsmMask : 0u) |
+                           ((vsmPartial && pv.evictPages > 0u) ? kMvViewFlagVsmPageMask : 0u) |
+                           (!cascade.activeInstanceIndices.empty() ? kMvViewFlagSkipInstCull : 0u);
+
+            DirectX::XMVECTOR det{};
+            const DirectX::XMMATRIX invVp = DirectX::XMMatrixInverse(&det, DirectX::XMLoadFloat4x4(&vp));
+            const bool invValid = std::abs(DirectX::XMVectorGetX(det)) > 1e-30f;
+
+            if (cascade.isParabolic) {
+                DirectX::XMFLOAT3 eyeRel{ 0.0f, 0.0f, 0.0f };
+                if (invValid) {
+                    const DirectX::XMVECTOR h = DirectX::XMVector4Transform(DirectX::XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f), invVp);
+                    const float w = DirectX::XMVectorGetW(h);
+                    if (std::abs(w) > 1e-6f) {
+                        DirectX::XMStoreFloat3(&eyeRel, DirectX::XMVectorScale(h, 1.0f / w));
+                    }
+                }
+                gp.lightEyeWorld[0] = eyeRel.x + cascade.posAdjust.x;
+                gp.lightEyeWorld[1] = eyeRel.y + cascade.posAdjust.y;
+                gp.lightEyeWorld[2] = eyeRel.z + cascade.posAdjust.z;
+                gp.orthoErrorWorld = 0.0f;
+                gp.perspProjScale = 0.5f * std::min(cascade.viewport.Width, cascade.viewport.Height);
+                gp.enableConeCull = 0u;
+            } else if (pv.isOrtho) {
+                const float invW44 = 1.0f / std::abs(vp._44);
+                const float sx = std::hypot(vp._11, vp._21, vp._31) * invW44 * (0.5f * cascade.viewport.Width);
+                const float sy = std::hypot(vp._12, vp._22, vp._32) * invW44 * (0.5f * cascade.viewport.Height);
+                const float maxScale = std::max(sx, sy);
+                gp.orthoErrorWorld = (maxScale > 1e-9f) ? (pv.errorTexels / maxScale) : 1e-3f;
+                gp.lightEyeWorld[0] = cascade.posAdjust.x;
+                gp.lightEyeWorld[1] = cascade.posAdjust.y;
+                gp.lightEyeWorld[2] = cascade.posAdjust.z;
+                if (invValid) {
+                    auto unproj = [&](float x, float y, float z) {
+                        const DirectX::XMVECTOR h = DirectX::XMVector4Transform(DirectX::XMVectorSet(x, y, z, 1.0f), invVp);
+                        return DirectX::XMVectorDivide(h, DirectX::XMVectorSplatW(h));
+                    };
+                    const DirectX::XMVECTOR p0 = unproj(0.0f, 0.0f, 0.0f);
+                    const DirectX::XMVECTOR p1 = unproj(0.25f, 0.0f, 0.0f);
+                    const DirectX::XMVECTOR p2 = unproj(0.0f, 0.25f, 0.0f);
+                    const DirectX::XMVECTOR pFar = unproj(0.0f, 0.0f, 0.5f);
+                    const DirectX::XMVECTOR ray = DirectX::XMVector3Normalize(
+                        pv.reverseDepth ? DirectX::XMVectorSubtract(p0, pFar) : DirectX::XMVectorSubtract(pFar, p0));
+                    const DirectX::XMVECTOR n = DirectX::XMVector3Cross(
+                        DirectX::XMVectorSubtract(p1, p0), DirectX::XMVectorSubtract(p2, p0));
+                    const bool projFrontCCW = DirectX::XMVectorGetX(DirectX::XMVector3Dot(n, DirectX::XMVectorNegate(ray))) > 0.0f;
+                    DirectX::XMFLOAT3 rayF{};
+                    DirectX::XMStoreFloat3(&rayF, ray);
+                    gp.lightRayDir[0] = rayF.x;
+                    gp.lightRayDir[1] = rayF.y;
+                    gp.lightRayDir[2] = rayF.z;
+                    gp.enableConeCull = (cascade.enableConeCull && (static_cast<bool>(rd.FrontCounterClockwise) == projFrontCCW)) ? 1u : 0u;
+                }
+            } else {
+                const DirectX::XMFLOAT3 eyeRel = PerspectiveEyeFromViewProj(vp);
+                gp.lightEyeWorld[0] = eyeRel.x + cascade.posAdjust.x;
+                gp.lightEyeWorld[1] = eyeRel.y + cascade.posAdjust.y;
+                gp.lightEyeWorld[2] = eyeRel.z + cascade.posAdjust.z;
+                const DirectX::XMVECTOR c0 = DirectX::XMVectorSet(vp._11, vp._21, vp._31, 0.0f);
+                const DirectX::XMVECTOR c1 = DirectX::XMVectorSet(vp._12, vp._22, vp._32, 0.0f);
+                const DirectX::XMVECTOR c3 = DirectX::XMVectorSet(vp._14, vp._24, vp._34, 0.0f);
+                const float len3 = DirectX::XMVectorGetX(DirectX::XMVector3Length(c3));
+                float projScale = 0.5f * std::max(cascade.viewport.Width, cascade.viewport.Height);
+                if (len3 > 1e-6f) {
+                    const DirectX::XMVECTOR fwd = DirectX::XMVectorScale(c3, 1.0f / len3);
+                    const DirectX::XMVECTOR u0 = DirectX::XMVectorSubtract(c0, DirectX::XMVectorScale(fwd, DirectX::XMVectorGetX(DirectX::XMVector3Dot(c0, fwd))));
+                    const DirectX::XMVECTOR u1 = DirectX::XMVectorSubtract(c1, DirectX::XMVectorScale(fwd, DirectX::XMVectorGetX(DirectX::XMVector3Dot(c1, fwd))));
+                    const float ux = DirectX::XMVectorGetX(DirectX::XMVector3Length(u0)) / len3;
+                    const float uy = DirectX::XMVectorGetX(DirectX::XMVector3Length(u1)) / len3;
+                    projScale = 0.5f * std::max(cascade.viewport.Width * ux, cascade.viewport.Height * uy);
+                }
+                gp.perspProjScale = std::max(projScale, 1.0f);
+                gp.orthoErrorWorld = 0.0f;
+                const float c2Len = std::hypot(vp._13, vp._23, vp._33);
+                if (c2Len > 1e-6f) {
+                    const float distNear = std::abs(vp._13 * eyeRel.x + vp._23 * eyeRel.y + vp._33 * eyeRel.z + vp._43) / c2Len;
+                    if (std::isfinite(distNear) && distNear > 1.0f) {
+                        gp.zNear = distNear;
+                    }
+                }
+                if (invValid) {
+                    auto unproj = [&](float x, float y) {
+                        const DirectX::XMVECTOR h = DirectX::XMVector4Transform(DirectX::XMVectorSet(x, y, 0.5f, 1.0f), invVp);
+                        return DirectX::XMVectorDivide(h, DirectX::XMVectorSplatW(h));
+                    };
+                    const DirectX::XMVECTOR p0 = unproj(0.0f, 0.0f);
+                    const DirectX::XMVECTOR p1 = unproj(0.25f, 0.0f);
+                    const DirectX::XMVECTOR p2 = unproj(0.0f, 0.25f);
+                    const DirectX::XMVECTOR n = DirectX::XMVector3Cross(
+                        DirectX::XMVectorSubtract(p1, p0), DirectX::XMVectorSubtract(p2, p0));
+                    const bool projFrontCCW = DirectX::XMVectorGetX(DirectX::XMVector3Dot(
+                        n, DirectX::XMVectorSubtract(DirectX::XMLoadFloat3(&eyeRel), p0))) > 0.0f;
+                    gp.enableConeCull = (cascade.enableConeCull && (static_cast<bool>(rd.FrontCounterClockwise) == projFrontCCW)) ? 1u : 0u;
+                }
+            }
+        }
+
+        // Pack union of per-view active instance indices into (viewMask << 24) | instIdx when any view supplies one.
+        std::uint32_t sharedActiveCount = 0u;
+        std::uint32_t dispatchRowGroups = m_dispatchRowGroups;
+        std::uint32_t dispatchX = m_dispatchX;
+        std::uint32_t dispatchY = m_dispatchY;
+        std::uint32_t mvFlags = 0u;
+        if (activeViewsMask != 0u && anyNonEmptyActiveList) {
+            if (m_mvInstMaskScratch.size() < m_instanceCount) {
+                m_mvInstMaskScratch.assign(m_instanceCount, 0u);
+            }
+            m_mvPackedActiveScratch.clear();
+            if (defaultActiveViewMask == 0u) {
+                for (std::uint32_t v = 0; v < viewCount; ++v) {
+                    if ((activeViewsMask & (1u << v)) == 0u) {
+                        continue;
+                    }
+                    const auto bit = static_cast<std::uint8_t>(1u << v);
+                    for (std::uint32_t idx : views[v].activeInstanceIndices) {
+                        if (idx >= m_instanceCount) {
+                            continue;
+                        }
+                        if (m_mvInstMaskScratch[idx] == 0u) {
+                            m_mvPackedActiveScratch.push_back(idx);
+                        }
+                        m_mvInstMaskScratch[idx] |= bit;
+                    }
+                }
+                for (std::uint32_t& entry : m_mvPackedActiveScratch) {
+                    const std::uint32_t idx = entry;
+                    const std::uint32_t vm = m_mvInstMaskScratch[idx];
+                    m_mvInstMaskScratch[idx] = 0u;
+                    entry = (vm << 24u) | idx;
+                }
+                if (m_mvPackedActiveScratch.empty()) {
+                    // All active-list entries were out of range -> zero visible instances across all active views.
+                    activeViewsMask = 0u;
+                }
+            } else {
+                const auto defBits = static_cast<std::uint8_t>(defaultActiveViewMask);
+                for (std::uint32_t v = 0; v < viewCount; ++v) {
+                    if ((activeViewsMask & (1u << v)) == 0u || views[v].activeInstanceIndices.empty()) {
+                        continue;
+                    }
+                    const auto bit = static_cast<std::uint8_t>(1u << v);
+                    for (std::uint32_t idx : views[v].activeInstanceIndices) {
+                        if (idx < m_instanceCount) {
+                            m_mvInstMaskScratch[idx] |= bit;
+                        }
+                    }
+                }
+                m_mvPackedActiveScratch.resize(m_instanceCount);
+                for (std::uint32_t idx = 0; idx < m_instanceCount; ++idx) {
+                    const std::uint32_t vm = static_cast<std::uint32_t>(defBits | m_mvInstMaskScratch[idx]);
+                    m_mvInstMaskScratch[idx] = 0u;
+                    m_mvPackedActiveScratch[idx] = (vm << 24u) | idx;
+                }
+            }
+            if (activeViewsMask != 0u && !m_mvPackedActiveScratch.empty()) {
+                const auto req = static_cast<std::uint32_t>(m_mvPackedActiveScratch.size());
+                if (!EnsureActiveIndicesCapacity(req)) {
+                    return fallbackSequential();
+                }
+                D3D11_MAPPED_SUBRESOURCE am{};
+                if (FAILED(ctx->Map(m_activeIndices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &am))) {
+                    return false;
+                }
+                std::memcpy(am.pData, m_mvPackedActiveScratch.data(), req * sizeof(std::uint32_t));
+                ctx->Unmap(m_activeIndices.Get(), 0);
+                sharedActiveCount = req;
+                mvFlags = kMvFlagPackedViewMask;
+                const std::uint32_t groups = (sharedActiveCount + 63u) / 64u;
+                dispatchRowGroups = std::min(groups, kMaxDispatchGroups);
+                dispatchX = dispatchRowGroups;
+                dispatchY = (groups + dispatchRowGroups - 1u) / dispatchRowGroups;
+            }
+        }
+
+        // Begin multi-view timestamp query slot (already resolved & acquired before VSM evaluation above).
+        if (slot) {
+            ctx->Begin(slot->disjoint.Get());
+            ctx->End(slot->begin.Get());
+        }
+
+        // ---- Single-Pass Multi-View Compute Culling + Unified Index Emission (0 or 7 dispatches total) ---
+        if (activeViewsMask != 0u) {
+            ShadowMultiViewCB mvcb{};
+            mvcb.viewCount = viewCount;
+            mvcb.activeViewsMask = activeViewsMask;
+            mvcb.sharedActiveCount = sharedActiveCount;
+            mvcb.sharedActiveRowGroups = dispatchRowGroups;
+            mvcb.multiViewFlags = mvFlags;
+            for (std::uint32_t v = 0; v < viewCount; ++v) {
+                mvcb.views[v] = prep[v].gpuParams;
+            }
+            D3D11_MAPPED_SUBRESOURCE mm{};
+            if (FAILED(ctx->Map(m_mvCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mm))) {
+                if (slot) {
+                    ctx->End(slot->afterCull.Get());
+                    for (std::uint32_t v = 0; v < viewCount; ++v) {
+                        ctx->End(slot->afterView[v].Get());
+                    }
+                    ctx->End(slot->disjoint.Get());
+                }
+                return false;
+            }
+            std::memcpy(mm.pData, &mvcb, sizeof(mvcb));
+            ctx->Unmap(m_mvCB.Get(), 0);
+
+            const UINT zero[4] = { 0u, 0u, 0u, 0u };
+            ctx->ClearUnorderedAccessViewUint(m_mvCountersUav.Get(), zero);
+            ctx->ClearUnorderedAccessViewUint(m_mvArgsUav.Get(), zero);
+
+            ID3D11Buffer* csCbs[2] = { m_dagSceneCB.Get(), m_mvCB.Get() };
+            ctx->CSSetConstantBuffers(0, 2, csCbs);
+
+            // Pass 1: CSMultiViewInstanceCull -> coalesced view-masked 4-group packets (u0)
+            ID3D11ShaderResourceView* srvsP1[11] = {
+                m_dagInstancesSrv.Get(), m_dagAssetsSrv.Get(), m_hiddenMaskSrv.Get(), m_dagLevelsSrv.Get(),
+                m_dagSortedGroupsSrv.Get(), m_dagGroupsSrv.Get(),
+                sharedActiveCount > 0u ? m_activeIndicesSrv.Get() : nullptr,
+                m_dagClustersSrv.Get(), m_dagMaterialsSrv.Get(), m_dagPackedTrisSrv.Get(), nullptr
+            };
+            ID3D11UnorderedAccessView* uavsP1[4] = {
+                m_dagGroupChunksUav.Get(), m_mvCountersUav.Get(), m_mvArgsUav.Get(), nullptr
+            };
+            ctx->CSSetShaderResources(0, 11, srvsP1);
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP1, nullptr);
+            ctx->CSSetShader(m_csMvInstCull.Get(), nullptr, 0);
+            ctx->Dispatch(dispatchX, dispatchY, 1u);
+
+            // Pass 2: CSMultiViewBuildGroupArgs -> MvIndirectArgs[240]
+            ctx->CSSetShader(m_csMvBuildGroupArgs.Get(), nullptr, 0);
+            ctx->Dispatch(1u, 1u, 1u);
+
+            // Pass 3: CSMultiViewGroupClusterCull (unbind MvIndirectArgs UAV before DispatchIndirect)
+            ID3D11UnorderedAccessView* uavsP3[4] = {
+                m_dagSurvivorsUav.Get(), m_mvCountersUav.Get(), nullptr, nullptr
+            };
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP3, nullptr);
+            ID3D11ShaderResourceView* chunksSrv = m_dagGroupChunksSrv.Get();
+            ctx->CSSetShaderResources(10, 1, &chunksSrv);
+            ctx->CSSetShader(m_csMvGroupClusterCull.Get(), nullptr, 0);
+            ctx->DispatchIndirect(m_mvArgs.Get(), 240u);
+
+            // Pass 4: CSMultiViewPrefixAndArgs -> 12x DrawIndirect[0..239] + Emit[240] + Retry[256]
+            ID3D11ShaderResourceView* nullSrv1 = nullptr;
+            ctx->CSSetShaderResources(10, 1, &nullSrv1);
+            ID3D11UnorderedAccessView* uavsP4[4] = {
+                nullptr, m_mvCountersUav.Get(), m_mvArgsUav.Get(), nullptr
+            };
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP4, nullptr);
+            ctx->CSSetShader(m_csMvPrefixArgs.Get(), nullptr, 0);
+            ctx->Dispatch(1u, 1u, 1u);
+
+            // Pass 5: CSMultiViewCoarseFallback (0 groups on normal frames; root-only crack-free fallback on overflow)
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP3, nullptr);
+            ctx->CSSetShader(m_csMvCoarseFallback.Get(), nullptr, 0);
+            ctx->DispatchIndirect(m_mvArgs.Get(), 256u);
+
+            // Pass 6: CSMultiViewFinalizeRetry (immediate 1-thread no-op when normal pass succeeded)
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP4, nullptr);
+            ctx->CSSetShader(m_csMvFinalizeRetry.Get(), nullptr, 0);
+            ctx->Dispatch(1u, 1u, 1u);
+
+            // Pass 7: CSMultiViewEmitIndices -> VisibleShadowIndices (u3) across all 12 view*bucket spans
+            ID3D11UnorderedAccessView* uavsP7[4] = {
+                nullptr, m_mvCountersUav.Get(), nullptr, m_dagVisibleIndicesUav.Get()
+            };
+            ctx->CSSetUnorderedAccessViews(0, 4, uavsP7, nullptr);
+            ID3D11ShaderResourceView* survSrv = m_dagSurvivorsSrv.Get();
+            ctx->CSSetShaderResources(10, 1, &survSrv);
+            ctx->CSSetShader(m_csMvEmitIndices.Get(), nullptr, 0);
+            ctx->DispatchIndirect(m_mvArgs.Get(), 240u);
+
+            ID3D11UnorderedAccessView* nullUavs[4] = {};
+            ID3D11ShaderResourceView* nullSrvs[11] = {};
+            ID3D11Buffer* nullCbs[2] = {};
+            ctx->CSSetUnorderedAccessViews(0, 4, nullUavs, nullptr);
+            ctx->CSSetShaderResources(0, 11, nullSrvs);
+            ctx->CSSetConstantBuffers(0, 2, nullCbs);
+            ctx->CSSetShader(nullptr, nullptr, 0);
+        }
+        if (slot) {
+            ctx->End(slot->afterCull.Get());
+        }
+
+        // ---- Back-to-back per-view HW shadow draws (zero CS<->VS ping-pong between views!) ---------------
+        auto uploadVsmCB = [&](const PerViewPrep& pv) -> bool {
+            ShadowVsmCB vcb{};
+            std::memcpy(vcb.pageDirtyMask, pv.evictMask.data(), sizeof(vcb.pageDirtyMask));
+            vcb.shiftPxX = pv.vsmShiftX;
+            vcb.shiftPxY = pv.vsmShiftY;
+            vcb.shiftZ = 0.0f;
+            vcb.clearDepth = pv.clearDepth;
+            vcb.quadOriginX = 0u;
+            vcb.quadOriginY = 0u;
+            vcb.quadWidth = pv.quadW;
+            vcb.quadHeight = pv.quadH;
+            D3D11_MAPPED_SUBRESOURCE vm{};
+            if (FAILED(ctx->Map(m_vsmCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &vm))) {
+                return false;
+            }
+            std::memcpy(vm.pData, &vcb, sizeof(vcb));
+            ctx->Unmap(m_vsmCB.Get(), 0);
+            return true;
+        };
+        auto runVsmShift = [&](std::uint32_t ci, const PerViewPrep& pv) {
+            VsmQuadTarget& qt = m_vsmQuads[ci];
+            const D3D11_VIEWPORT localVp{ 0.0f, 0.0f, static_cast<float>(pv.quadW), static_cast<float>(pv.quadH), 0.0f, 1.0f };
+            const D3D11_RECT localFull{ 0L, 0L, static_cast<LONG>(pv.quadW), static_cast<LONG>(pv.quadH) };
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+            ctx->HSSetShader(nullptr, nullptr, 0);
+            ctx->DSSetShader(nullptr, nullptr, 0);
+            ctx->GSSetShader(nullptr, nullptr, 0);
+            ctx->RSSetViewports(1, &localVp);
+            ctx->RSSetScissorRects(1, &localFull);
+            ctx->RSSetState(m_rsFullscreenScissor.Get());
+            ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+            ctx->OMSetDepthStencilState(m_dssAlways.Get(), 0u);
+            ctx->OMSetRenderTargets(0, nullptr, m_vsmScratch.dsv.Get());
+            ctx->VSSetShader(m_vsVsmFullscreen.Get(), nullptr, 0);
+            ctx->PSSetShader(m_psVsmShift.Get(), nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, m_vsmCB.GetAddressOf());
+            ID3D11ShaderResourceView* prevSrv = qt.srv.Get();
+            ctx->PSSetShaderResources(0, 1, &prevSrv);
+            ctx->Draw(3u, 0u);
+            ctx->PSSetShaderResources(0, 1, &nullSrv);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            std::swap(qt, m_vsmScratch);
+        };
+        auto runVsmComposite = [&](const ShadowCascadeDesc& cascade, const PerViewPrep& pv) {
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+            ctx->HSSetShader(nullptr, nullptr, 0);
+            ctx->DSSetShader(nullptr, nullptr, 0);
+            ctx->GSSetShader(nullptr, nullptr, 0);
+            ctx->VSSetShader(m_vsVsmFullscreen.Get(), nullptr, 0);
+            ctx->PSSetShader(m_psVsmComposite.Get(), nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, m_vsmCB.GetAddressOf());
+            ID3D11ShaderResourceView* cacheSrv = m_vsmQuads[cascade.cascadeIndex].srv.Get();
+            ctx->PSSetShaderResources(0, 1, &cacheSrv);
+            ctx->RSSetViewports(1, &cascade.viewport);
+            ctx->RSSetScissorRects(1, &pv.scissor);
+            ctx->RSSetState(m_rsFullscreenScissor.Get());
+            ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+            ctx->OMSetDepthStencilState(pv.reverseDepth ? m_dssGreater.Get() : m_dssLess.Get(), 0u);
+            ctx->OMSetRenderTargets(0, nullptr, cascade.shadowDSV);
+            ctx->Draw(3u, 0u);
+            ctx->PSSetShaderResources(0, 1, &nullSrv);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        };
+
+        ID3D11ShaderResourceView* vsSrvs[6] = {
+            m_dagInstancesSrv.Get(), m_dagClustersSrv.Get(), m_dagVerticesSrv.Get(),
+            m_dagMaterialsSrv.Get(), m_dagSurvivorsSrv.Get(), m_dagAssetsSrv.Get()
+        };
+        ID3D11ShaderResourceView* nullSrvs6[6] = {};
+        std::array<std::uint32_t, kMaxMultiViews> drawsPerView{};
+
+        for (std::uint32_t v = 0; v < viewCount; ++v) {
+            const ShadowCascadeDesc& cascade = views[v];
+            const PerViewPrep& pv = prep[v];
+            const std::uint32_t ci = cascade.cascadeIndex;
+            std::uint32_t draws = 0u;
+
+            if (pv.useVsm && pv.dirtyPages == 0u) {
+                if (!uploadVsmCB(pv)) {
+                    for (std::uint32_t r = v; r < viewCount; ++r) {
+                        m_vsmStates[views[r].cascadeIndex].valid = false;
+                        if (slot) ctx->End(slot->afterView[r].Get());
+                    }
+                    if (slot) ctx->End(slot->disjoint.Get());
+                    return false;
+                }
+                if (pv.vsmShiftNeeded) {
+                    runVsmShift(ci, pv);
+                    ++draws;
+                }
+                runVsmComposite(cascade, pv);
+                ++draws;
+            } else {
+                ID3D11DepthStencilView* targetDsv = cascade.shadowDSV;
+                D3D11_VIEWPORT targetVp = cascade.viewport;
+                std::array<D3D11_RECT, 2> drawScissors{ pv.scissor, pv.scissor };
+                std::uint32_t drawScissorCount = 1u;
+
+                if (pv.useVsm) {
+                    if (!uploadVsmCB(pv)) {
+                        for (std::uint32_t r = v; r < viewCount; ++r) {
+                            m_vsmStates[views[r].cascadeIndex].valid = false;
+                            if (slot) ctx->End(slot->afterView[r].Get());
+                        }
+                        if (slot) ctx->End(slot->disjoint.Get());
+                        return false;
+                    }
+                    targetVp = { 0.0f, 0.0f, static_cast<float>(pv.quadW), static_cast<float>(pv.quadH), 0.0f, 1.0f };
+                    const D3D11_RECT localFull{ 0L, 0L, static_cast<LONG>(pv.quadW), static_cast<LONG>(pv.quadH) };
+                    drawScissors[0] = localFull;
+                    drawScissors[1] = localFull;
+                    if (pv.dirtyPages >= pv.totalPages) {
+                        ctx->ClearDepthStencilView(m_vsmQuads[ci].dsv.Get(), D3D11_CLEAR_DEPTH, pv.clearDepth, 0);
+                    } else if (pv.vsmShiftNeeded) {
+                        runVsmShift(ci, pv);
+                        ++draws;
+                    } else {
+                        ctx->IASetInputLayout(nullptr);
+                        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+                        ctx->HSSetShader(nullptr, nullptr, 0);
+                        ctx->DSSetShader(nullptr, nullptr, 0);
+                        ctx->GSSetShader(nullptr, nullptr, 0);
+                        ctx->RSSetViewports(1, &targetVp);
+                        ctx->RSSetScissorRects(1, &localFull);
+                        ctx->RSSetState(m_rsFullscreenScissor.Get());
+                        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                        ctx->OMSetDepthStencilState(m_dssAlways.Get(), 0u);
+                        ctx->OMSetRenderTargets(0, nullptr, m_vsmQuads[ci].dsv.Get());
+                        ctx->VSSetShader(m_vsVsmClearPages.Get(), nullptr, 0);
+                        ctx->VSSetConstantBuffers(0, 1, m_vsmCB.GetAddressOf());
+                        ctx->PSSetShader(nullptr, nullptr, 0);
+                        ctx->Draw(256u * 6u, 0u);
+                        ++draws;
+                    }
+                    targetDsv = m_vsmQuads[ci].dsv.Get();
+                    if (pv.dirtyPages < pv.totalPages) {
+                        if (pv.evictPages == 0u) {
+                            drawScissorCount = 0u;
+                            if (pv.exposeRect0[0] < pv.exposeRect0[2] && pv.exposeRect0[1] < pv.exposeRect0[3]) {
+                                drawScissors[drawScissorCount++] = {
+                                    static_cast<LONG>(pv.exposeRect0[0]), static_cast<LONG>(pv.exposeRect0[1]),
+                                    static_cast<LONG>(pv.exposeRect0[2]), static_cast<LONG>(pv.exposeRect0[3])
+                                };
+                            }
+                            if (pv.exposeRect1[0] < pv.exposeRect1[2] && pv.exposeRect1[1] < pv.exposeRect1[3]) {
+                                drawScissors[drawScissorCount++] = {
+                                    static_cast<LONG>(pv.exposeRect1[0]), static_cast<LONG>(pv.exposeRect1[1]),
+                                    static_cast<LONG>(pv.exposeRect1[2]), static_cast<LONG>(pv.exposeRect1[3])
+                                };
+                            }
+                            if (drawScissorCount == 0u) {
+                                drawScissors[0] = localFull;
+                                drawScissorCount = 1u;
+                            }
+                        } else if (pv.exposedPx == 0u) {
+                            drawScissorCount = VsmBuildDirtyScissorRects(pv.evictMask, 0u, 0u, pv.quadW, pv.quadH, drawScissors);
+                            if (drawScissorCount == 0u) {
+                                drawScissors[0] = localFull;
+                                drawScissorCount = 1u;
+                            }
+                        } else {
+                            LONG bx0 = static_cast<LONG>(pv.quadW), by0 = static_cast<LONG>(pv.quadH), bx1 = 0L, by1 = 0L;
+                            auto expand = [&](LONG x0, LONG y0, LONG x1, LONG y1) {
+                                if (x0 < x1 && y0 < y1) {
+                                    bx0 = std::min(bx0, x0); by0 = std::min(by0, y0);
+                                    bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
+                                }
+                            };
+                            expand(static_cast<LONG>(pv.exposeRect0[0]), static_cast<LONG>(pv.exposeRect0[1]),
+                                   static_cast<LONG>(pv.exposeRect0[2]), static_cast<LONG>(pv.exposeRect0[3]));
+                            expand(static_cast<LONG>(pv.exposeRect1[0]), static_cast<LONG>(pv.exposeRect1[1]),
+                                   static_cast<LONG>(pv.exposeRect1[2]), static_cast<LONG>(pv.exposeRect1[3]));
+                            for (std::uint32_t r = 0u; r < pv.numRows; ++r) {
+                                for (std::uint32_t c = 0u; c < pv.numCols; ++c) {
+                                    if (VsmGetPageBit(pv.evictMask, c, r)) {
+                                        expand(static_cast<LONG>(c * 64u), static_cast<LONG>(r * 64u),
+                                               static_cast<LONG>(std::min((c + 1u) * 64u, pv.quadW)),
+                                               static_cast<LONG>(std::min((r + 1u) * 64u, pv.quadH)));
+                                    }
+                                }
+                            }
+                            drawScissors[0] = (bx0 < bx1 && by0 < by1) ? D3D11_RECT{ bx0, by0, bx1, by1 } : localFull;
+                            drawScissorCount = 1u;
+                        }
+                    }
+                }
+
+                // Draw view v using its [v*3 + 0..2] indirect draw args (only when view participated in cull).
+                if ((activeViewsMask & (1u << v)) != 0u) {
+                    ShadowDagCascadeCB drawCb{};
+                    drawCb.viewProjRel = cascade.viewProjRel;
+                    drawCb.posAdjust[0] = cascade.posAdjust.x;
+                    drawCb.posAdjust[1] = cascade.posAdjust.y;
+                    drawCb.posAdjust[2] = cascade.posAdjust.z;
+                    drawCb.clampedPancake = cascade.clampedPancake ? 1u : 0u;
+                    drawCb.isParabolic = cascade.isParabolic ? 1u : 0u;
+                    drawCb.parabolaParam[0] = cascade.parabolaParam.x;
+                    drawCb.parabolaParam[1] = cascade.parabolaParam.y;
+                    D3D11_MAPPED_SUBRESOURCE dm{};
+                    if (FAILED(ctx->Map(m_dagCascadeCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dm))) {
+                        for (std::uint32_t r = v; r < viewCount; ++r) {
+                            m_vsmStates[views[r].cascadeIndex].valid = false;
+                            if (slot) ctx->End(slot->afterView[r].Get());
+                        }
+                        if (slot) ctx->End(slot->disjoint.Get());
+                        return false;
+                    }
+                    std::memcpy(dm.pData, &drawCb, sizeof(drawCb));
+                    ctx->Unmap(m_dagCascadeCB.Get(), 0);
+
+                    ctx->IASetInputLayout(nullptr);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx->IASetIndexBuffer(m_dagVisibleIndices.Get(), DXGI_FORMAT_R32_UINT, 0);
+                    ctx->HSSetShader(nullptr, nullptr, 0);
+                    ctx->DSSetShader(nullptr, nullptr, 0);
+                    ctx->GSSetShader(nullptr, nullptr, 0);
+                    ctx->VSSetShaderResources(0, 6, vsSrvs);
+                    ctx->VSSetConstantBuffers(1, 1, m_dagCascadeCB.GetAddressOf());
+                    ctx->RSSetViewports(1, &targetVp);
+                    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                    ctx->OMSetDepthStencilState(cascade.liveCascadeDSS ? cascade.liveCascadeDSS : m_defaultDss.Get(),
+                        cascade.liveCascadeDSS ? cascade.stencilRef : 0u);
+                    ctx->OMSetRenderTargets(0, nullptr, targetDsv);
+
+                    bool alphaBound = false;
+                    for (std::uint32_t b = 0; b < kBucketCount; ++b) {
+                        if (!m_dagBucketUsed[b]) {
+                            continue;
+                        }
+                        ctx->RSSetState(b == 0u ? pv.rsBack : pv.rsNone);
+                        if (b == 2u) {
+                            ID3D11ShaderResourceView* atlas[] = {
+                                m_atlasSrv ? m_atlasSrv.Get() : m_whiteAtlasSrv.Get(),
+                                m_overflowAtlasSrv ? m_overflowAtlasSrv.Get() : m_whiteAtlasSrv.Get()
+                            };
+                            ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicAlpha.Get() : m_vsDagAlpha.Get(), nullptr, 0);
+                            ctx->PSSetShader(m_psDagAlpha.Get(), nullptr, 0);
+                            ctx->PSSetShaderResources(10, 2, atlas);
+                            ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
+                            alphaBound = true;
+                        } else {
+                            ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicDepth.Get() : m_vsDagDepth.Get(), nullptr, 0);
+                            ctx->PSSetShader(nullptr, nullptr, 0);
+                        }
+                        const UINT argOffset = (v * kBucketCount + b) * 20u;
+                        for (std::uint32_t r = 0u; r < drawScissorCount; ++r) {
+                            ctx->RSSetScissorRects(1, &drawScissors[r]);
+                            ctx->DrawIndexedInstancedIndirect(m_mvArgs.Get(), argOffset);
+                            ++draws;
+                        }
+                    }
+
+                    ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+                    ctx->VSSetShaderResources(0, 6, nullSrvs6);
+                    if (alphaBound) {
+                        ctx->PSSetShaderResources(10, 2, nullSrvs6);
+                    }
+                    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+                }
+
+                if (pv.useVsm) {
+                    runVsmComposite(cascade, pv);
+                    ++draws;
+                }
+            }
+
+            if (pv.commitVsmState) {
+                m_vsmStates[ci] = pv.nextVsmSt;
+                // Never commit a VSM redraw as valid without a query slot to monitor overflow readback.
+                if (pv.useVsm && pv.dirtyPages > 0u && !slot) {
+                    m_vsmStates[ci].valid = false;
+                }
+            }
+            drawsPerView[v] = draws;
+            if (slot) {
+                ctx->End(slot->afterView[v].Get());
+            }
+        }
+
+        if (slot) {
+            if (activeViewsMask != 0u) {
+                D3D11_BOX box{ 0u, 0u, 0u, kMvCounterReadbackBytes, 1u, 1u };
+                ctx->CopySubresourceRegion(slot->counters.Get(), 0, 0, 0, 0, m_mvCounters.Get(), 0, &box);
+            }
+            ctx->End(slot->disjoint.Get());
+            slot->viewCount = viewCount;
+            slot->activeViewsMask = activeViewsMask;
+            slot->sceneGeneration = m_sceneGeneration;
+            slot->skipReadback = (activeViewsMask == 0u);
+            for (std::uint32_t v = 0; v < viewCount; ++v) {
+                const ShadowCascadeDesc& cascade = views[v];
+                const PerViewPrep& pv = prep[v];
+                const std::uint32_t ci = cascade.cascadeIndex;
+                ShadowCascadeStats partial{};
+                partial.sourceFrame = cascade.sourceFrame;
+                partial.sourcePass = cascade.sourcePass;
+                partial.activeCount = static_cast<std::uint32_t>(cascade.activeInstanceIndices.size());
+                partial.totalInstances = m_instanceCount;
+                partial.indirectDraws = drawsPerView[v];
+                partial.vsmDirtyPages = pv.useVsm ? pv.dirtyPages : pv.totalPages;
+                partial.vsmCachedPages = pv.useVsm ? (pv.totalPages - std::min(pv.dirtyPages, pv.totalPages)) : 0u;
+                partial.vsmCacheHit = pv.useVsm && (pv.dirtyPages == 0u);
+                partial.dagMode = true;
+                slot->partials[v] = partial;
+                slot->cascadeIndices[v] = ci;
+                slot->sequences[v] = ++m_rings[ci].submitted;
+            }
+            slot->pending = true;
+            m_mvSlotNext = (m_mvSlotNext + 1u) % kQueryRingSize;
+        }
+
+        if (!outStats.empty()) {
+            if (!slot || !ResolveMvSlot(*slot, true, outStats)) {
+                for (std::uint32_t v = 0; v < viewCount && v < outStats.size(); ++v) {
+                    const PerViewPrep& pv = prep[v];
+                    outStats[v].totalInstances = m_instanceCount;
+                    outStats[v].indirectDraws = drawsPerView[v];
+                    outStats[v].vsmDirtyPages = pv.useVsm ? pv.dirtyPages : pv.totalPages;
+                    outStats[v].vsmCachedPages = pv.useVsm ? (pv.totalPages - std::min(pv.dirtyPages, pv.totalPages)) : 0u;
+                    outStats[v].vsmCacheHit = pv.useVsm && (pv.dirtyPages == 0u);
+                    outStats[v].dagMode = true;
+                }
             }
         }
         return true;

@@ -255,6 +255,119 @@ TEST_CASE("Small cards keep cutouts full size while forced half reduces every ba
     }
 }
 
+TEST_CASE("Small-card ActiveCellWhitelist promotes rock/cliff/mountain slices into Bank 0 with exact VRAM accounting and cap safety",
+          "[gpu][atlas-upload][active-cell-whitelist]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context, 0);
+    const auto width = [](const AtlasViews& views, uint32_t slice) {
+        const auto& srv = views.at(slice / kAtlasBankSize);
+        REQUIRE(srv);
+        ComPtr<ID3D11Resource> resource;
+        srv->GetResource(&resource);
+        ComPtr<ID3D11Texture2D> tex;
+        REQUIRE(SUCCEEDED(resource.As(&tex)));
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        REQUIRE(slice % kAtlasBankSize < desc.ArraySize);
+        return desc.Width;
+    };
+
+    // Part A: keepWhitelistFull=false vs true on both diffuse and normal atlases.
+    // Rock/cliff/mountain slices promote to full size; architecture & clutter stay half size (bounded VRAM, no mid-city cutoff).
+    for (const bool keepWhitelist : {false, true}) {
+        viewer::Scene scene;
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.resize(5);
+        asset.materials[4].flags = kMaterialFlagAlphaTest;
+        scene.assetDiffuseSlices = scene.assetNormalSlices = {{1, 2, 3, 4, 5}};
+
+        auto makeAtlas = [](AtlasKind kind) {
+            auto a = Source(6, kind);
+            a.paths[1] = "textures\\landscape\\mountains\\mountainslab01.dds";
+            a.paths[2] = "textures\\landscape\\rocks\\rockcliff02.dds";
+            a.paths[3] = "textures\\architecture\\whiterun\\wrstonewall01.dds";
+            a.paths[4] = "textures\\clutter\\woodbarrel01.dds";
+            a.paths[5] = "textures\\landscape\\trees\\treepine01.dds";
+            return a;
+        };
+
+        GrassLod lod;
+        viewer::WhitelistAtlasKeepStats diffStats{}, normStats{};
+        const auto diffuse = viewer::PrepareDiffuseUpload(makeAtlas(AtlasKind::Diffuse), scene, {}, lod,
+                                                          /*halfOpaque=*/true, keepWhitelist, &diffStats);
+        const auto normal = viewer::PrepareNormalUpload(makeAtlas(AtlasKind::Normal), scene,
+                                                        /*halfOpaque=*/true, keepWhitelist, &normStats);
+
+        CHECK(diffStats.rockCliffKept == (keepWhitelist ? 2u : 0u));
+        CHECK(normStats.rockCliffKept == (keepWhitelist ? 2u : 0u));
+        CHECK((diffStats.addedBytes > 0u) == keepWhitelist);
+        CHECK((normStats.addedBytes > 0u) == keepWhitelist);
+
+        for (const auto* atlas : {&diffuse, &normal}) {
+            const auto views = atlas->Upload(device.Get(), true);
+            CHECK(width(views, atlas->DeviceSlice(1)) == (keepWhitelist ? side : side / 2)); // mountain
+            CHECK(width(views, atlas->DeviceSlice(2)) == (keepWhitelist ? side : side / 2)); // rock/cliff
+            CHECK(width(views, atlas->DeviceSlice(3)) == side / 2);                          // architecture stays half
+            CHECK(width(views, atlas->DeviceSlice(4)) == side / 2);                          // clutter stays half
+            CHECK(width(views, atlas->DeviceSlice(5)) == side);                              // cutout stays full
+        }
+    }
+
+    // Part B: Bank-0 cap safety (<= 1536 slots, leaves Bank 1 intact for selective BC1 split).
+    // Slice 0 fallback occupies 1 Bank-0 slot; 1532 cutouts + slice 0 = 1533 slots used, leaving 3 slots before 1536.
+    {
+        constexpr UINT kCutouts = 1532;
+        constexpr UINT kRockCount = 5;
+        constexpr UINT kClutterCount = 4;
+        constexpr UINT kTotal = 1 + kCutouts + kRockCount + kClutterCount;
+        auto source = Source(kTotal, AtlasKind::Diffuse);
+        viewer::Scene scene;
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.resize(kTotal - 1);
+        scene.assetDiffuseSlices.emplace_back(kTotal - 1);
+        for (UINT i = 1; i < kTotal; ++i) {
+            scene.assetDiffuseSlices[0][i - 1] = i;
+            if (i <= kCutouts) {
+                asset.materials[i - 1].flags = kMaterialFlagAlphaTest;
+                source.paths[i] = "textures\\landscape\\trees\\cutout_" + std::to_string(i) + ".dds";
+            } else if (i <= kCutouts + kRockCount) {
+                source.paths[i] = "textures\\landscape\\mountains\\mtn_" + std::to_string(i) + ".dds";
+            } else {
+                source.paths[i] = "textures\\clutter\\misc_" + std::to_string(i) + ".dds";
+            }
+        }
+        GrassLod lod;
+        viewer::WhitelistAtlasKeepStats stats{};
+        const auto layout = viewer::PrepareDiffuseUpload(std::move(source), scene, {}, lod,
+                                                         /*halfOpaque=*/true, /*keepWhitelistFull=*/true, &stats);
+        CHECK(stats.existingFull == kCutouts);
+        CHECK(stats.rockCliffKept == 3u); // capped strictly at 1536 Bank-0 slots (1 + 1532 + 3)
+        CHECK(stats.addedBytes > 0u);
+        for (UINT i = kCutouts + 1; i <= kCutouts + 3; ++i)
+            CHECK(layout.DeviceSlice(i) < kAtlasBankSize);
+        UINT bank1Count = 0u;
+        for (UINT i = 1; i < kTotal; ++i)
+            if (layout.DeviceSlice(i) >= kAtlasBankSize) ++bank1Count;
+        CHECK(bank1Count >= 1u); // Bank 1 preserved for selective BC1 split
+    }
+
+    // Part C: keepWhitelistFull=true with halfOpaque=false is a clean no-op.
+    {
+        auto source = Source(3, AtlasKind::Diffuse);
+        source.paths[1] = "textures\\landscape\\rocks\\rock01.dds";
+        source.paths[2] = "textures\\landscape\\mountains\\mtn01.dds";
+        viewer::Scene scene;
+        GrassLod lod;
+        viewer::WhitelistAtlasKeepStats stats{};
+        (void)viewer::PrepareDiffuseUpload(std::move(source), scene, {}, lod,
+                                           /*halfOpaque=*/false, /*keepWhitelistFull=*/true, &stats);
+        CHECK(stats.rockCliffKept == 0u);
+        CHECK(stats.addedBytes == 0u);
+    }
+}
+
 TEST_CASE("Source photos upload the original DDS tail and retain the atlas for unsupported maps",
           "[gpu][photo][source-dds]")
 {

@@ -39,6 +39,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
 using namespace snan;
@@ -46,6 +47,15 @@ using namespace snan::pipeline;
 namespace fs = std::filesystem;
 namespace
 {
+std::string describeException(const char *stage, const std::exception &e)
+{
+    const char *what = e.what();
+    const bool opaque = !what || !*what || std::string_view(what) == "Unknown exception";
+    if (opaque)
+        return std::format("[{}] {} ({})", stage, (what && *what) ? what : "empty exception", typeid(e).name());
+    if (std::string_view(what).starts_with('[')) return what;
+    return std::format("[{}] {}", stage, what);
+}
 unsigned positive(const std::string &s)
 {
     unsigned value{};
@@ -615,7 +625,21 @@ try
 }
 catch (const std::exception &e)
 {
-    std::cerr << e.what() << '\n';
+    std::cout << std::flush;
+    std::clog << std::flush;
+    const char *what = e.what();
+    const bool opaque = !what || !*what || std::string_view(what) == "Unknown exception";
+    if (opaque)
+        std::cerr << ((what && *what) ? what : "empty exception") << " (" << typeid(e).name() << ")\n";
+    else
+        std::cerr << what << '\n';
+    return 2;
+}
+catch (...)
+{
+    std::cout << std::flush;
+    std::clog << std::flush;
+    std::cerr << "Unhandled non-standard exception\n";
     return 2;
 }
 namespace
@@ -1000,10 +1024,16 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         auto &sourcePaths = result.sources;
         std::ostringstream side;
         StageTimer sideTimer(side, scope);
-        result.fx = ExtractWorldFxAssets(world, meshes, opts.threads, profileMode ? &sourcePaths : nullptr,
-                                         &fallback, &result.fxStats);
+        try
+        {
+            result.fx = ExtractWorldFxAssets(world, meshes, opts.threads, profileMode ? &sourcePaths : nullptr,
+                                             &fallback, &result.fxStats);
+        }
+        catch (const std::exception &e) { throw std::runtime_error(describeException("effects", e)); }
+        catch (...) { throw std::runtime_error("[effects] non-standard exception"); }
         sideTimer.Mark("effects");
         if (groundNoise)
+        try
         {
             // One texture for every world. The winning copy, whichever mod it comes from.
             const std::string path = "textures\\terrain\\noise.dds";
@@ -1011,10 +1041,12 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             options.sliceSize = 1024;
             options.maxSlices = 2;
             const auto source = BakeDistantTextureAtlas(meshes, std::span(&path, 1), options, &fallback);
-            if (const auto slice = source.FindSlice(path))
+            const size_t stride = source.paths.empty() ? 0 : source.pixels.size() / source.paths.size();
+            constexpr size_t noiseMip0Bytes = size_t(1024) * 1024 * 4;
+            if (const auto slice = source.FindSlice(path);
+                slice && stride >= noiseMip0Bytes && slice * stride + noiseMip0Bytes <= source.pixels.size())
             {
-                const size_t stride = source.pixels.size() / source.paths.size();
-                const auto texels = std::span(source.pixels).subspan(slice * stride, 1024 * 1024 * 4);
+                const auto texels = std::span(source.pixels).subspan(slice * stride, noiseMip0Bytes);
                 const auto brightness = GroundNoiseBrightness(texels, 1024);
                 side << std::format("Distant ground noise leaves {:.0f}% of the brightness\n", brightness * 100);
                 // One tile from elsewhere is enough. Tools leave out the edges, where only the game has any.
@@ -1070,7 +1102,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                             sampleAtlas.paths.empty() ? 0 : sampleAtlas.pixels.size() / sampleAtlas.paths.size();
                         auto sliceAvgRgb = [&](const std::string& p, std::array<float, 3>& rgb) -> bool {
                             const auto s = sampleAtlas.FindSlice(p);
-                            if (!s || sampleStride < 64u * 64u * 4u) return false;
+                            if (!s || sampleStride < 64u * 64u * 4u ||
+                                s * sampleStride + 64u * 64u * 4u > sampleAtlas.pixels.size())
+                                return false;
                             const auto px = std::span(sampleAtlas.pixels).subspan(s * sampleStride, 64u * 64u * 4u);
                             double sr = 0, sg = 0, sb = 0;
                             for (size_t i = 0; i < 64u * 64u; ++i)
@@ -1150,6 +1184,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             // A private cache depends on the winning copy. The kit replaces that copy with its own output.
             if (onlyDarkNoise) sourcePaths.push_back(path);
         }
+        catch (const std::exception &e) { throw std::runtime_error(describeException("ground noise", e)); }
+        catch (...) { throw std::runtime_error("[ground noise] non-standard exception"); }
         if (groundNoise) sideTimer.Mark("ground noise");
         result.log = std::move(side).str();
         return result;
@@ -1217,7 +1253,11 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     }
     timer.Mark("animations");
     progress("Preparing grass");
-    auto [grass, grassStats, grassLog] = grassBeside.Get();
+    auto [grass, grassStats, grassLog] = [&] {
+        try { return grassBeside.Get(); }
+        catch (const std::exception &e) { throw std::runtime_error(describeException("grass", e)); }
+        catch (...) { throw std::runtime_error("[grass] non-standard exception"); }
+    }();
     const bool wantCards = grassLod && !grass.cells.empty();
     log << grassLog;
     if (rules->season == "win")
@@ -1326,7 +1366,11 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
 
     auto sourcePaths = std::move(grassStats.sources);
     sourcePaths.append_range(terrainSources);
-    auto extras = extrasBeside.Get();
+    auto extras = [&] {
+        try { return extrasBeside.Get(); }
+        catch (const std::exception &e) { throw std::runtime_error(describeException("extras", e)); }
+        catch (...) { throw std::runtime_error("[extras] non-standard exception"); }
+    }();
     log << extras.log;
     sourcePaths.append_range(extras.sources);
     // The seasons take most of their slices from the usual world, so theirs hold only the rest.
@@ -1426,7 +1470,12 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     {
         const bool diffuse = kind == AtlasKind::Diffuse;
         progress(diffuse ? "Preparing colors and foliage" : "Preparing surface textures");
-        const auto made = diffuse ? makeAtlas(kind) : normalsBeside.Get();
+        const auto made = [&] {
+            const char *stage = diffuse ? "colors" : "normals";
+            try { return diffuse ? makeAtlas(kind) : normalsBeside.Get(); }
+            catch (const std::exception &e) { throw std::runtime_error(describeException(stage, e)); }
+            catch (...) { throw std::runtime_error(std::format("[{}] non-standard exception", stage)); }
+        }();
         const auto &[atlas, reuse, inputs, ordered, ms, text] = made;
         log << text;
         dependencies.inputs.append_range(inputs.inputs);

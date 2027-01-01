@@ -232,9 +232,10 @@ struct NaniteRuntimeBackend::ExteriorUpload {
 
     // Per-pass lighting, grass range, visibility and material settings are
     // reapplied independently. These settings affect the upload itself.
-    bool Matches(std::uint32_t id, std::string_view wanted, const Config& cfg, bool streamedMaterialsReady) const {
+    bool Matches(std::uint32_t id, std::string_view wanted, const Config& cfg, bool streamedMaterialsAtStart,
+                 bool streamedMaterialsEffective, bool smallCard) const {
         return worldId == id && season == wanted && cfg.diskBackedStreaming &&
-               settings == UploadSettings(cfg, streamedMaterialsReady);
+               settings == UploadSettings(cfg, streamedMaterialsAtStart, streamedMaterialsEffective, smallCard);
     }
 
     bool UsesTerrain() const noexcept { return settings.virtualTerrain && worldId == 0x3cu; }
@@ -663,6 +664,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     const auto shaders = dataDir_ / "Shaders";
     nativeLightingError_.clear();
     streamedMaterialsAtStart_ = settings.streamedMaterials;
+    smallCard_ = SmallCard(device);
     initialized_ = renderer_.InitializeExternal(device, context, cfg, shaders, &error);
     if (initialized_)
         spdlog::info("Nanite renderer ready on {} (shaders {}, unifiedVisBuffer={}, streamedMaterials={}, matPoolMB={}, matBudgetMB={}, gpuBvhCull={}, compactStreamingPool={})",
@@ -688,9 +690,15 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     std::string shadowError;
     shadowInitialized_ = shadowBatcher_.Initialize(device, context, shaders, &shadowError);
     sunDagErrLogged_ = false;
+    {
+        std::scoped_lock lock(shadowDagLock_);
+        shadowDevice_ = (initialized_ || shadowInitialized_) ? device : nullptr;
+    }
     if (shadowInitialized_) {
         spdlog::info("Stage 3a shadow cascade batcher ready (shaders {})", autocook::Utf8(shaders));
-        if (settings.naniteShadowLod || settings.naniteShadowSwRaster || settings.naniteVsmPageCache) {
+        const bool startupDag = settings.naniteShadowLod || settings.naniteShadowSwRaster ||
+                                settings.naniteVsmPageCache || settings.multiViewCull;
+        if (startupDag) {
             std::string dagErr;
             if (!shadowBatcher_.PrewarmDagShaders(&dagErr)) {
                 spdlog::warn("Stage 3a Cluster-DAG shadow shader prewarm failed: {}", dagErr);
@@ -699,7 +707,13 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
                 !shadowBatcher_.PrewarmM2Shaders(settings.naniteShadowSwRaster, settings.naniteVsmPageCache, &dagErr)) {
                 spdlog::warn("Stage 3a M2 shadow shader prewarm failed: {}", dagErr);
             }
+            if (settings.multiViewCull && !shadowBatcher_.PrewarmMultiViewShaders(&dagErr)) {
+                spdlog::warn("Stage 3a M3 multi-view shadow shader prewarm failed: {}", dagErr);
+            }
         }
+        // Prevent synchronous shader compile / shader-dir disk scans on the render thread during live toggles;
+        // OnShadowModeChanged compiles & creates D3D11 shader objects off-thread and PollPendingShadowDag installs them.
+        shadowBatcher_.SetAllowSyncM2M3Compile(false);
     } else {
         spdlog::warn("Stage 3a shadow cascade batcher unavailable (vanilla shadows stay active): {}", shadowError);
     }
@@ -710,7 +724,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
             sunDagErrLogged_ = true;
         }
         shadowDagPrewarmRequested_.store(true, std::memory_order_release);
-        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+        shadowDagBlobsPrewarmed_.store(renderer_.HasSunDagShaders(), std::memory_order_release);
     }
     ready_.store(false);
     resumedReady_ = false;
@@ -877,6 +891,7 @@ std::vector<float> NaniteRuntimeBackend::ReadWaterHeights(std::uint32_t id, cons
 
 void NaniteRuntimeBackend::ReleaseExterior() {
     resumedReady_ = false;
+    uploadedKeepWhitelistFull_ = false;
     lastWasWorldMap_ = false;
     worldMapLogged_ = false;
     worldMapStatsLogged_ = false;
@@ -908,11 +923,15 @@ void NaniteRuntimeBackend::ReleaseExterior() {
 void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::string& editorId,
                                                const Config& settings, WorldChange change) {
     spdlog::info("Worldspace {:08X} {}", id, editorId);
+    const bool streamedMat = EffectiveStreamedMaterials(settings);
     const bool eligible = initialized_ && settings.enabled && upload_ && !renderer_.StreamingStats().diskReadErrors;
     const bool suspend = change == WorldChange::EnterInterior && !id && eligible && mainPasses_ &&
-                         uploadedWorld_ == requestedWorld_ && upload_->Matches(requestedWorld_, upload_->season, settings, streamedMaterialsAtStart_);
+                         uploadedWorld_ == requestedWorld_ &&
+                         upload_->Matches(requestedWorld_, upload_->season, settings, streamedMaterialsAtStart_, streamedMat, smallCard_);
     const bool resume = change == WorldChange::ReturnFromInterior && !requestedWorld_ && id && eligible &&
-                        upload_->Matches(id, season_, settings, streamedMaterialsAtStart_);
+                        upload_->Matches(id, season_, settings, streamedMaterialsAtStart_, streamedMat, smallCard_);
+    if (!resume && !suspend) streamedMaterialsMountFailed_ = false;
+    uploadedKeepWhitelistFull_ = false;
     // Invalidate temporal state even when prewarm is disabled. No queued
     // result from the old activation can represent the new camera.
     renderer_.InvalidateExternalHistory();
@@ -958,10 +977,15 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         return;
     const auto dir = SeasonDirectory(id);
     const bool resuming = bool(suspended);
-    const bool streamedMaterialsReady = streamedMaterialsAtStart_;
+    const bool streamedMaterialsAtStart = streamedMaterialsAtStart_;
+    const bool streamedMaterialsEffective = EffectiveStreamedMaterials(settings);
+    const bool smallCard = smallCard_;
     const bool halfOpaque = settings.geometryPoolMB && settings.halfTextures == Config::HalfTextures::SmallCards &&
-                            SmallCard(renderer_.Device());
-    auto load = [this, generation, id, dir, settings, streamedMaterialsReady, halfOpaque, season = season_, suspended = std::move(suspended)](std::stop_token stop)
+                            smallCard;
+    const bool keepWhitelistFull = halfOpaque && settings.activeCellWhitelist && !streamedMaterialsEffective;
+    auto load = [this, generation, id, dir, settings, streamedMaterialsAtStart, streamedMaterialsEffective,
+                 smallCard, halfOpaque, keepWhitelistFull,
+                 season = season_, suspended = std::move(suspended)](std::stop_token stop)
         -> std::unique_ptr<Dataset> {
         const auto start = std::chrono::steady_clock::now();
         const auto started = pipeline::ProfileTimestamp();
@@ -969,7 +993,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", autocook::Utf8(dir.filename()));
             return {};
         }
-        auto dataset = std::make_unique<Dataset>(settings, streamedMaterialsReady);
+        auto dataset = std::make_unique<Dataset>(settings, streamedMaterialsAtStart, streamedMaterialsEffective, smallCard);
         dataset->worldspaceFormId = id;
         dataset->generation = generation;
         std::error_code exists;
@@ -1168,13 +1192,26 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::warn("[Surface] using mean highlight: {}", e.what());
             }
         }
-        dataset->normals = viewer::PrepareNormalUpload(std::move(normalSource), dataset->scene, halfOpaque);
+        viewer::WhitelistAtlasKeepStats normKeep{}, diffKeep{};
+        dataset->normals = viewer::PrepareNormalUpload(std::move(normalSource), dataset->scene, halfOpaque,
+                                                       keepWhitelistFull, &normKeep);
         if (stop.stop_requested()) return {};
         try {
-            dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod, halfOpaque);
+            dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene,
+                                                          dataset->grassSlices, dataset->grassLod, halfOpaque,
+                                                          keepWhitelistFull, &diffKeep);
         } catch (const std::exception& e) {
             spdlog::error("[Error] {:08X} cannot prepare diffuse.satl. Keeping vanilla LOD. {}", id, e.what());
             return {};
+        }
+        if (keepWhitelistFull) {
+            const double diffMiB = static_cast<double>(diffKeep.addedBytes) / 1048576.0;
+            const double normMiB = static_cast<double>(normKeep.addedBytes) / 1048576.0;
+            spdlog::info("[Atlas] <=8 GB ActiveCellWhitelist full-res cliff/rock promotion: "
+                         "diffuse(rock/cliff={}, existing={}, +{:.2f} MiB) "
+                         "normal(rock/cliff={}, existing={}, +{:.2f} MiB) total=+{:.2f} MiB",
+                         diffKeep.rockCliffKept, diffKeep.existingFull, diffMiB,
+                         normKeep.rockCliffKept, normKeep.existingFull, normMiB, diffMiB + normMiB);
         }
         if (stop.stop_requested()) return {};
         // Load the small set of unique exterior window glow maps (*_g.dds) from Data/ + BSAs so
@@ -1289,7 +1326,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             spdlog::warn("[GlowAtlas] unavailable: {}", e.what());
         }
         if (stop.stop_requested()) return {};
-        if (dataset->settings.streamedMaterials && (!dataset->atlas.Paths().empty() || !dataset->normals.Paths().empty())) {
+        if (streamedMaterialsEffective && (!dataset->atlas.Paths().empty() || !dataset->normals.Paths().empty())) {
             try {
                 const auto data = dataDir_.parent_path().parent_path().parent_path();
                 auto vfs = std::make_shared<world::VirtualFileSystem>();
@@ -1335,6 +1372,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 }
             } catch (const std::exception& e) {
                 dataset->materialVfs.reset();
+                dataset->materialVfsFailed = true;
                 spdlog::warn("[StreamedMaterials] VFS unavailable (using .satl fallback): {}", e.what());
             }
         }
@@ -1593,7 +1631,8 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     const auto start = std::chrono::steady_clock::now();
     ready_.store(false);
     // A hot reload or a changed cache can invalidate work while the loader is busy.
-    if (dataset->restart || dataset->settings != UploadSettings(settings, streamedMaterialsAtStart_)) {
+    const bool streamedMat = EffectiveStreamedMaterials(settings);
+    if (dataset->restart || dataset->settings != UploadSettings(settings, streamedMaterialsAtStart_, streamedMat, smallCard_)) {
         dataset.reset();
         ReleaseExterior();
         StartLoad(requestedWorld_, settings);
@@ -1602,7 +1641,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     if (dataset->reuse) {
         // A settings reload can race verification. The upload is still
         // private at this point. Never draw with a differently sized pool.
-        if (!dataset->upload->Matches(requestedWorld_, season_, settings, streamedMaterialsAtStart_) ||
+        if (!dataset->upload->Matches(requestedWorld_, season_, settings, streamedMaterialsAtStart_, streamedMat, smallCard_) ||
             (dataset->scene.parents && !renderer_.SetConditionVisibilityMask(
                 viewer::InitialParentMask(*dataset->scene.parents, settings.trackEnableParents)))) {
             ReleaseExterior();
@@ -1617,6 +1656,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         mainPasses_ = reflectionPasses_ = 0;
         gpuStatsLogged_ = terrainActive_ = false;
         uploadedWorld_ = dataset->worldspaceFormId;
+        uploadedKeepWhitelistFull_ = dataset->upload->settings.keepWhitelistFull;
         parents_ = std::move(dataset->scene.parents);
         emittance_ = std::move(dataset->scene.emittance);
         upload_ = std::move(dataset->upload);
@@ -1725,10 +1765,14 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     mainPasses_ = reflectionPasses_ = 0;
     gpuStatsLogged_ = grassFallbackLogged_ = false;
     uploadedWorld_ = dataset->worldspaceFormId;
+    uploadedKeepWhitelistFull_ = dataset->settings.keepWhitelistFull;
+    if (dataset->settings.streamedMaterials && dataset->materialVfsFailed)
+        streamedMaterialsMountFailed_ = true;
     parents_ = std::move(dataset->scene.parents);
     emittance_ = std::move(dataset->scene.emittance);
     ++completedUploads_;
-    if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings, streamedMaterialsAtStart_))
+    if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings, streamedMaterialsAtStart_,
+                                                    EffectiveStreamedMaterials(settings), smallCard_))
         upload_ = std::move(dataset->upload);
     const auto& s = renderer_.Summary();
     spdlog::info(DescribeWorkBuffers(renderer_));
@@ -2019,9 +2063,10 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             throw std::runtime_error(std::format("the graphics device was already lost (0x{:08X}) before Main pass #1",
                                                  static_cast<unsigned>(lost)));
     }
-    if (params.naniteShadowLod && !shadowDagBlobsPrewarmed_.load(std::memory_order_acquire)) {
+    PollPendingShadowDag();
+    if (params.naniteShadowLod && !renderer_.HasSunDagShaders()) {
         RequestAsyncShadowShaderPrewarm();
-        params.naniteShadowLod = false; // Stay on legacy DistantSun until off-thread DXBC precompile completes.
+        params.naniteShadowLod = false; // Stay on legacy DistantSun until off-thread shaders are installed (0 render-thread disk scans).
     }
     const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
     if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
@@ -2352,6 +2397,9 @@ void NaniteRuntimeBackend::OnRenderWaterReflection(const SkyrimFrameSnapshot& fr
 
 void NaniteRuntimeBackend::OnShutdown() {
     streamedMaterialsAtStart_ = false;
+    streamedMaterialsMountFailed_ = false;
+    smallCard_ = false;
+    uploadedKeepWhitelistFull_ = false;
     lastParityMask_ = 0xFFFFFFFFu;
     photoSources_.Shutdown();
     sourceCatalog_.reset();
@@ -2373,6 +2421,14 @@ void NaniteRuntimeBackend::OnShutdown() {
     resumedReady_ = false;
     shadowReady_.store(false);
     atlasSlices_.clear();
+    {
+        std::scoped_lock lock(shadowDagLock_);
+        pendingShadowShaders_.clear();
+        pendingSunDagShaders_.clear();
+        shadowShadersReady_.store(false, std::memory_order_release);
+        sunDagShadersReady_.store(false, std::memory_order_release);
+        shadowDevice_.Reset();
+    }
     shadowBatcher_.Shutdown();
     shadowInitialized_ = false;
     renderer_.Shutdown();
@@ -2412,9 +2468,31 @@ bool NaniteRuntimeBackend::IsDatasetReady() const {
     return ready_.load();
 }
 
+bool NaniteRuntimeBackend::NeedsAtlasReload(const Config& settings) const {
+    if (!initialized_ || !smallCard_ || !settings.enabled || !requestedWorld_ ||
+        uploadedWorld_ != requestedWorld_ || !ready_.load())
+        return false;
+    const UploadSettings wanted(settings, streamedMaterialsAtStart_, EffectiveStreamedMaterials(settings), smallCard_);
+    return uploadedKeepWhitelistFull_ != wanted.keepWhitelistFull;
+}
+
 void NaniteRuntimeBackend::PollPendingDataset(const Config& settings) {
-    if (initialized_ && requestedWorld_)
+    if (initialized_ && requestedWorld_) {
         UploadPendingDataset(settings);
+        if (NeedsAtlasReload(settings) && !HasPendingDataset()) {
+            const UploadSettings wanted(settings, streamedMaterialsAtStart_, EffectiveStreamedMaterials(settings), smallCard_);
+            spdlog::info("[Atlas] <=8 GB ActiveCellWhitelist full-res cliff promotion changed ({} -> {}); "
+                         "reloading exterior {:08X}",
+                         uploadedKeepWhitelistFull_, wanted.keepWhitelistFull, requestedWorld_);
+            ready_.store(false);
+            resumedReady_ = false;
+            uploadedWorld_ = 0;
+            parents_.reset();
+            emittance_.reset();
+            ReleaseExterior();
+            StartLoad(requestedWorld_, settings);
+        }
+    }
     PollPendingShadowDag();
 }
 
@@ -2467,7 +2545,7 @@ std::size_t NaniteRuntimeBackend::EstimateShadowAssetBytes(const SnanAsset& a) n
 }
 
 void NaniteRuntimeBackend::RequestAsyncShadowShaderPrewarm() {
-    if (shadowDagBlobsPrewarmed_.load(std::memory_order_acquire) ||
+    if (renderer_.HasSunDagShaders() ||
         shadowDagPrewarmRequested_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -2477,14 +2555,13 @@ void NaniteRuntimeBackend::RequestAsyncShadowShaderPrewarm() {
             shadowDagStopRequested_ = false;
             shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
         }
+        shadowWantSunDagShader_ = true;
         shadowDagPrewarmOnly_ = true;
     } catch (const std::exception& e) {
-        spdlog::warn("Stage 3a shadow shader prewarm thread start failed ({}); falling back to inline compile", e.what());
-        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+        spdlog::warn("Stage 3a shadow shader prewarm thread start failed ({}); keeping legacy DistantSun", e.what());
         return;
     } catch (...) {
-        spdlog::warn("Stage 3a shadow shader prewarm thread start failed; falling back to inline compile");
-        shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+        spdlog::warn("Stage 3a shadow shader prewarm thread start failed; keeping legacy DistantSun");
         return;
     }
     shadowDagCv_.notify_one();
@@ -2506,10 +2583,19 @@ void NaniteRuntimeBackend::ShutdownShadowDagWorker() {
         std::scoped_lock lock(shadowDagLock_);
         shadowDagStopRequested_ = true;
         shadowDagPrewarmOnly_ = false;
+        shadowWantDagShader_ = false;
+        shadowWantSwShader_ = false;
+        shadowWantVsmShader_ = false;
+        shadowWantMvShader_ = false;
+        shadowWantSunDagShader_ = false;
         queuedShadowDagJob_.reset();
         pendingShadowDag_.reset();
+        pendingShadowShaders_.clear();
+        pendingSunDagShaders_.clear();
         shadowPendingEvictions_.clear();
         shadowDagReady_.store(false, std::memory_order_release);
+        shadowShadersReady_.store(false, std::memory_order_release);
+        sunDagShadersReady_.store(false, std::memory_order_release);
         shadowDagInFlight_.store(false, std::memory_order_release);
     }
     shadowDagCv_.notify_all();
@@ -2525,10 +2611,14 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
     for (;;) {
         std::unique_ptr<ShadowDagJob> job;
         bool prewarmOnly = false;
+        bool wantDag = false, wantSw = false, wantVsm = false, wantMv = false, wantSunDag = false;
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
         {
             std::unique_lock lock(shadowDagLock_);
             shadowDagCv_.wait(lock, [&] {
-                return shadowDagStopRequested_ || queuedShadowDagJob_ != nullptr || shadowDagPrewarmOnly_;
+                return shadowDagStopRequested_ || queuedShadowDagJob_ != nullptr || shadowDagPrewarmOnly_ ||
+                       shadowWantDagShader_ || shadowWantSwShader_ || shadowWantVsmShader_ || shadowWantMvShader_ ||
+                       shadowWantSunDagShader_;
             });
             if (shadowDagStopRequested_) {
                 return;
@@ -2536,6 +2626,12 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
             job = std::move(queuedShadowDagJob_);
             prewarmOnly = shadowDagPrewarmOnly_;
             shadowDagPrewarmOnly_ = false;
+            wantDag = std::exchange(shadowWantDagShader_, false);
+            wantSw = std::exchange(shadowWantSwShader_, false);
+            wantVsm = std::exchange(shadowWantVsmShader_, false);
+            wantMv = std::exchange(shadowWantMvShader_, false);
+            wantSunDag = std::exchange(shadowWantSunDagShader_, false);
+            dev = shadowDevice_;
             shadowDagWorkerBusy_ = true;
         }
 
@@ -2546,22 +2642,38 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
         };
 
         try {
-            // Precompile DAG & DistantSun shader bytecode into the process-local DXBC cache off the render
-            // thread so even a live F8 toggle incurs near-zero shader compile hitch on the render thread.
-            if (!shadowDagBlobsPrewarmed_.load(std::memory_order_acquire)) {
-                const auto shaderDir = dataDir_ / "Shaders";
-                std::string blobErr;
-                if (!viewer::ShadowCascadeBatcher::PrecompileDagShaderBlobs(shaderDir, &blobErr, true)) {
-                    spdlog::warn("Stage 3a async DAG shader precompile failed: {}", blobErr);
+            const auto shaderDir = dataDir_ / "Shaders";
+            // Prepare D3D11 shadow shader objects off the render thread (0 disk scans / 0 FXC on render thread).
+            if (wantDag || wantSw || wantVsm || wantMv) {
+                std::string prepErr;
+                auto prepared = viewer::ShadowCascadeBatcher::PrepareShadowShadersOffThread(
+                    dev.Get(), shaderDir, wantDag, wantSw, wantVsm, wantMv, &prepErr);
+                if (!prepErr.empty()) {
+                    spdlog::warn("Stage 3a async shadow shader preparation warnings: {}", prepErr);
                 }
+                if (prepared) {
+                    std::scoped_lock lock(shadowDagLock_);
+                    if (!shadowDagStopRequested_) {
+                        pendingShadowShaders_.push_back(std::move(prepared));
+                        shadowShadersReady_.store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if ((wantSunDag || prewarmOnly) && !shadowDagBlobsPrewarmed_.load(std::memory_order_acquire)) {
                 std::string sunErr;
-                if (!viewer::D3D11NaniteRenderer::PrecompileSunDagBlobs(shaderDir, &sunErr)) {
-                    spdlog::warn("DistantSun async DAG shader precompile failed: {}", sunErr);
+                auto sunPrepared = viewer::D3D11NaniteRenderer::PrepareSunDagShadersOffThread(
+                    dev.Get(), shaderDir, &sunErr);
+                if (sunPrepared) {
+                    std::scoped_lock lock(shadowDagLock_);
+                    if (!shadowDagStopRequested_) {
+                        pendingSunDagShaders_.push_back(std::move(sunPrepared));
+                        sunDagShadersReady_.store(true, std::memory_order_release);
+                    }
+                } else {
+                    spdlog::warn("DistantSun async DAG shader preparation failed: {}", sunErr);
                 }
-                shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
             }
             if (!job) {
-                (void)prewarmOnly;
                 clearBusy();
                 continue;
             }
@@ -2715,7 +2827,45 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
 }
 
 void NaniteRuntimeBackend::PollPendingShadowDag() {
-    if (!shadowDagReady_.load(std::memory_order_acquire) || !shadowInitialized_)
+    if (initialized_ && sunDagShadersReady_.load(std::memory_order_acquire)) {
+        std::vector<viewer::PreparedSunDagShadersPtr> sunPrepared;
+        {
+            std::scoped_lock lock(shadowDagLock_);
+            sunPrepared = std::move(pendingSunDagShaders_);
+            pendingSunDagShaders_.clear();
+            sunDagShadersReady_.store(false, std::memory_order_release);
+        }
+        for (auto& prepared : sunPrepared) {
+            if (!prepared)
+                continue;
+            std::string sunErr;
+            if (renderer_.InstallPreparedSunDagShaders(*prepared, &sunErr)) {
+                shadowDagBlobsPrewarmed_.store(true, std::memory_order_release);
+            } else {
+                spdlog::warn("DistantSun async DAG shader install failed: {}", sunErr);
+            }
+        }
+    }
+    if (!shadowInitialized_)
+        return;
+    if (shadowShadersReady_.load(std::memory_order_acquire)) {
+        std::vector<viewer::PreparedShadowShadersPtr> preparedShaders;
+        {
+            std::scoped_lock lock(shadowDagLock_);
+            preparedShaders = std::move(pendingShadowShaders_);
+            pendingShadowShaders_.clear();
+            shadowShadersReady_.store(false, std::memory_order_release);
+        }
+        for (auto& prepared : preparedShaders) {
+            if (!prepared)
+                continue;
+            std::string shaderErr;
+            if (!shadowBatcher_.InstallPreparedShadowShaders(*prepared, &shaderErr)) {
+                spdlog::warn("Stage 3a async shadow shader install failed: {}", shaderErr);
+            }
+        }
+    }
+    if (!shadowDagReady_.load(std::memory_order_acquire))
         return;
     std::unique_ptr<PendingShadowDag> pending;
     std::vector<std::uint32_t> evictions;
@@ -2761,11 +2911,44 @@ bool NaniteRuntimeBackend::WaitForPendingShadowDagForTests() {
     {
         std::unique_lock lock(shadowDagLock_);
         shadowDagIdleCv_.wait(lock, [&] {
-            return !shadowDagWorkerBusy_ && queuedShadowDagJob_ == nullptr && !shadowDagPrewarmOnly_;
+            return !shadowDagWorkerBusy_ && queuedShadowDagJob_ == nullptr && !shadowDagPrewarmOnly_ &&
+                   !shadowWantDagShader_ && !shadowWantSwShader_ && !shadowWantVsmShader_ && !shadowWantMvShader_ &&
+                   !shadowWantSunDagShader_;
         });
     }
     PollPendingShadowDag();
     return shadowBatcher_.IsDagMode();
+}
+
+void NaniteRuntimeBackend::OnShadowModeChanged(bool wantDag, bool wantSw, bool wantVsm, bool wantMv) {
+    if (shadowInitialized_)
+        shadowBatcher_.InvalidateVsmCache();
+    const bool needDag = shadowInitialized_ && (wantDag || wantSw || wantVsm || wantMv) && !shadowBatcher_.HasDagShaders();
+    const bool needSw = shadowInitialized_ && wantSw && !shadowBatcher_.HasSwShaders();
+    const bool needVsm = shadowInitialized_ && wantVsm && !shadowBatcher_.HasVsmShaders();
+    const bool needMv = shadowInitialized_ && wantMv && !shadowBatcher_.HasMultiViewShaders();
+    const bool needSunDag = initialized_ && wantDag && !renderer_.HasSunDagShaders();
+    if (!needDag && !needSw && !needVsm && !needMv && !needSunDag)
+        return;
+    try {
+        std::scoped_lock lock(shadowDagLock_);
+        if (!shadowDagWorker_.joinable()) {
+            shadowDagStopRequested_ = false;
+            shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
+        }
+        shadowWantDagShader_ = shadowWantDagShader_ || needDag;
+        shadowWantSwShader_ = shadowWantSwShader_ || needSw;
+        shadowWantVsmShader_ = shadowWantVsmShader_ || needVsm;
+        shadowWantMvShader_ = shadowWantMvShader_ || needMv;
+        shadowWantSunDagShader_ = shadowWantSunDagShader_ || needSunDag;
+    } catch (const std::exception& e) {
+        spdlog::warn("Stage 3a async shadow shader prewarm thread start failed ({})", e.what());
+        return;
+    } catch (...) {
+        spdlog::warn("Stage 3a async shadow shader prewarm thread start failed");
+        return;
+    }
+    shadowDagCv_.notify_one();
 }
 
 void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData> meshes,
@@ -2801,12 +2984,14 @@ void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMe
         return;
 
     const std::uint64_t gen = shadowDagGeneration_.load(std::memory_order_acquire);
+    const bool needDagShaders = !shadowBatcher_.HasDagShaders();
     try {
         std::scoped_lock lock(shadowDagLock_);
         if (!shadowDagWorker_.joinable()) {
             shadowDagStopRequested_ = false;
             shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
         }
+        shadowWantDagShader_ = shadowWantDagShader_ || needDagShaders;
         queuedShadowDagJob_ = std::make_unique<ShadowDagJob>(ShadowDagJob{gen, std::move(meshes), std::move(instances)});
         shadowDagInFlight_.store(true, std::memory_order_release);
     } catch (const std::exception& e) {
@@ -2923,6 +3108,78 @@ void NaniteRuntimeBackend::OnRenderShadowCascade(const ShadowCascadeSnapshot& ca
                      desc.viewport.TopLeftX, desc.viewport.TopLeftY, desc.viewport.Width, desc.viewport.Height,
                      desc.scissorRect.left, desc.scissorRect.top, desc.scissorRect.right, desc.scissorRect.bottom,
                      desc.clampedPancake, desc.isParabolic, st.sourceFrame, st.sourcePass, st.activeCount);
+    }
+}
+
+void NaniteRuntimeBackend::OnRenderShadowCascadesMultiView(std::span<const ShadowCascadeSnapshot> cascades) {
+    if (cascades.empty() || !shadowInitialized_ || !shadowReady_.load())
+        return;
+    if (cascades.size() == 1u || cascades.size() > viewer::ShadowCascadeBatcher::kMaxMultiViews) {
+        for (const auto& c : cascades)
+            OnRenderShadowCascade(c);
+        return;
+    }
+    PollPendingShadowDag();
+    std::array<viewer::ShadowCascadeDesc, viewer::ShadowCascadeBatcher::kMaxMultiViews> descs{};
+    std::uint32_t count = 0u;
+    std::array<std::size_t, viewer::ShadowCascadeBatcher::kMaxMultiViews> srcIdx{};
+    for (std::size_t i = 0; i < cascades.size(); ++i) {
+        const auto& cascade = cascades[i];
+        if (!cascade.shadowDSV)
+            continue;
+        auto& desc = descs[count];
+        desc.cascadeIndex = std::min(cascade.cascadeIndex, kMaxShadowCascades - 1u);
+        desc.viewProjRel = cascade.viewProjRel;
+        desc.posAdjust = cascade.posAdjust;
+        desc.hasClipPlanes = cascade.hasClipPlanes;
+        if (cascade.hasClipPlanes) {
+            std::copy_n(cascade.clipPlanes, 6, desc.clipPlanes);
+            if (cascade.clampedPancake)
+                desc.clipPlanes[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+        } else {
+            desc.hasClipPlanes = ExtractCascadeWorldPlanes(cascade.viewProjRel, cascade.posAdjust,
+                                                           cascade.clampedPancake, desc.clipPlanes);
+        }
+        desc.viewport = cascade.viewport;
+        desc.scissorRect = cascade.scissorRect;
+        desc.shadowDSV = cascade.shadowDSV;
+        desc.liveCascadeRS = cascade.liveCascadeRS;
+        desc.liveCascadeDSS = cascade.liveCascadeDSS;
+        desc.stencilRef = cascade.stencilRef;
+        desc.clampedPancake = cascade.clampedPancake;
+        desc.isParabolic = cascade.isParabolic;
+        desc.parabolaParam = cascade.parabolaParam;
+        desc.activeInstanceIndices = cascade.suppressedInstanceIndices;
+        desc.sourceFrame = cascade.frameNumber;
+        desc.sourcePass = shadowPasses_[desc.cascadeIndex] + 1;
+        desc.errorTexels = cascade.settings.naniteShadowErrorTexels;
+        desc.enableSwRaster = cascade.settings.naniteShadowSwRaster;
+        desc.enableVsmPageCache = cascade.settings.naniteVsmPageCache;
+        srcIdx[count++] = i;
+    }
+    if (count == 0u)
+        return;
+    if (!shadowBatcher_.RenderCascadesMultiView({descs.data(), count}))
+        return;
+    for (std::uint32_t v = 0; v < count; ++v) {
+        const auto& cascade = cascades[srcIdx[v]];
+        const auto& desc = descs[v];
+        const auto ci = desc.cascadeIndex;
+        const auto passNum = ++shadowPasses_[ci];
+        shadowSuppressedTotal_[ci] += cascade.suppressedDrawsThisCascade;
+        if (passNum == 1 || passNum % 600 == 0) {
+            const auto st = shadowBatcher_.ReadbackLatestStats(ci);
+            spdlog::info("Shadow cascade(MV) #{} pass #{} (frame {}): suppressed={} (unique={}, avg {:.1f}), "
+                         "indirectDraws={}, vis={}, chunks={}/{}/{}, gpu={:.3f} ms (cull={:.3f}, draw={:.3f}, valid={}), "
+                         "overflow=0x{:X}, evictions={}, viewport=({:.0f},{:.0f} {:.0f}x{:.0f})",
+                         ci, passNum, cascade.frameNumber, cascade.suppressedDrawsThisCascade,
+                         cascade.suppressedInstanceIndices.size(),
+                         static_cast<double>(shadowSuppressedTotal_[ci]) / static_cast<double>(passNum),
+                         st.indirectDraws, st.visibleOpaqueInstances, st.opaqueChunks, st.doubleSidedChunks,
+                         st.alphaTestChunks, st.gpuMs, st.cullMs, st.drawMs, st.valid, st.overflowFlags,
+                         shadowEvictionsTotal_, desc.viewport.TopLeftX, desc.viewport.TopLeftY, desc.viewport.Width,
+                         desc.viewport.Height);
+        }
     }
 }
 

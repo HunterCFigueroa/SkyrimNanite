@@ -104,11 +104,13 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         hash = (hash ^ activeCellWhitelistScope) * 1099511628211ull;
         hash = (hash ^ static_cast<std::uint32_t>(activeCellWhitelistAllowEnvMap)) * 1099511628211ull;
         hash = (hash ^ activeCellWhitelistMinRing) * 1099511628211ull;
+        if (activeCellWhitelistAllowTwoSided) hash = (hash ^ 0x32534944u) * 1099511628211ull;
     }
     if (naniteShadowLod) hash = (hash ^ 0x4E534C31u) * 1099511628211ull;
     if (naniteShadowSwRaster) hash = (hash ^ 0x4E535732u) * 1099511628211ull;
     if (naniteVsmPageCache) hash = (hash ^ 0x4E565332u) * 1099511628211ull;
-    if (naniteShadowLod || naniteShadowSwRaster || naniteVsmPageCache)
+    if (multiViewCull) hash = (hash ^ 0x4E4D5633u) * 1099511628211ull;
+    if (naniteShadowLod || naniteShadowSwRaster || naniteVsmPageCache || multiViewCull)
         hash = (hash ^ std::bit_cast<std::uint32_t>(naniteShadowErrorTexels)) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (virtualTerrain) hash = (hash ^ 0x53565432u) * 1099511628211ull;
@@ -517,6 +519,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     if (wlScope >= 1 && wlScope <= 2)
         c.activeCellWhitelistScope = static_cast<std::uint32_t>(wlScope);
     c.activeCellWhitelistAllowEnvMap = ini.GetBoolValue(section, "ActiveCellWhitelistAllowEnvMap", c.activeCellWhitelistAllowEnvMap);
+    c.activeCellWhitelistAllowTwoSided = ini.GetBoolValue(section, "ActiveCellWhitelistAllowTwoSided", c.activeCellWhitelistAllowTwoSided);
     const auto wlRing = ini.GetLongValue(section, "ActiveCellWhitelistMinRing", static_cast<long>(c.activeCellWhitelistMinRing));
     if (wlRing >= 0 && wlRing <= 2)
         c.activeCellWhitelistMinRing = static_cast<std::uint32_t>(wlRing);
@@ -661,6 +664,27 @@ bool Config::DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std
     return excludeTrees ? (filter & objectsBit) != 0 : filter == (objectsBit | treesBit);
 }
 
+static std::string NgioOverlapWarning(int dyndolodMode, bool extendDistance) {
+    if (dyndolodMode == 2)
+        return "NGIO DynDOLOD-Grass-Mode=2 draws grass past active cells and can overlap SkyrimNanite. "
+               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
+    if (dyndolodMode == 0 && extendDistance)
+        return "NGIO Extend-grass-distance=true draws grass past active cells and can overlap SkyrimNanite. "
+               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
+    return {};
+}
+
+// NGIO-NG uses SimpleIni on GrassControl.ini. Keep the older sectionless format separate.
+std::string DetectNgioNgOverlap(std::string_view text) {
+    CSimpleIniA ini;
+    ini.SetUnicode();
+    ini.SetMultiLine();
+    if (text.empty() || text.contains('\0') || ini.LoadData(text.data(), text.size()) < 0) return {};
+    const auto mode = static_cast<int>(ini.GetLongValue("GrassConfig", "DynDOLOD-Grass-Mode", 0));
+    const bool extend = ini.GetBoolValue("GrassConfig", "Extend-grass-distance", false);
+    return NgioOverlapWarning(mode == 1 || mode == 2 ? mode : 0, extend);
+}
+
 std::string DetectNgioExtendedGrassOverlap(std::string_view text) {
     auto trim = [](std::string_view s) {
         while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
@@ -712,12 +736,6 @@ std::string DetectNgioExtendedGrassOverlap(std::string_view text) {
             if (const auto b = parseBool(val)) extendDistance = *b;
         }
     }
-    if (dyndolodMode == 2)
-        return "NGIO DynDOLOD-Grass-Mode=2 draws grass past active cells and can overlap SkyrimNanite. "
-               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
-    if (dyndolodMode == 0 && extendDistance)
-        return "NGIO Extend-grass-distance=true draws grass past active cells and can overlap SkyrimNanite. "
-               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
-    return {};
+    return NgioOverlapWarning(dyndolodMode, extendDistance);
 }
 } // namespace snan::skse

@@ -16,6 +16,7 @@
 #include "pipeline/WorldFxExtractor.h"
 #include "pipeline/ModelGeometryCache.h"
 #include "pipeline/ProfileSources.h"
+#include "pipeline/ProfileFileInfo.h"
 #include "pipeline/ReadAhead.h"
 #include "pipeline/StaticLightCache.h"
 #include "pipeline/LandscapeMaterials.h"
@@ -265,6 +266,207 @@ TEST_CASE("Batched profile checks retain manifest order, failures and cancellati
     std::ofstream(dir / "997.nif") << "unexpected loose file";
     CHECK_THROWS_WITH(CheckLiveSourcesAndMeshes(inputs, scratch.path, {}, {}, files, actual, ProfileTimestamp()),
                       "Stale SkyrimNanite cache. Rebuild for the current profile. First mismatch: meshes\\997.nif");
+}
+
+TEST_CASE("Serial startup stops at the first changed dependency on the caller", "[synthetic][profile-sources][startup-cache]")
+{
+    Scratch temp;
+    ProfileSources sources;
+    for (size_t i = 0; i < 1024; ++i)
+        sources.assets.push_back({std::format("meshes\\{}.nif", i)});
+    fs::create_directory(temp.path / "meshes");
+    std::ofstream(temp.path / "meshes/1.nif") << "loose";
+    std::ofstream(temp.path / "meshes/512.nif") << "also loose";
+    const auto caller = std::this_thread::get_id();
+    std::vector<std::string> checked;
+    const auto reason = FirstChangedSource(sources, temp.path, InspectionMode::SerialStartup,
+        [&](size_t i, std::string_view path) {
+            CHECK(std::this_thread::get_id() == caller);
+            CHECK(i == checked.size());
+            checked.emplace_back(path);
+        });
+    CHECK(checked == std::vector<std::string>{"meshes\\0.nif", "meshes\\1.nif"});
+    CHECK(reason.ends_with("meshes\\1.nif"));
+}
+
+TEST_CASE("Weak source IDs use full content fingerprints in SSRC v2", "[synthetic][profile-sources][fallback-id]")
+{
+    using namespace snan::pipeline::detail;
+    Scratch temp;
+    const auto file = temp.path / "skyrim.esm";
+    const auto guard = temp.path / "world.ssrc";
+    std::ofstream(temp.path / "world.sman") << "geometry";
+    std::ofstream(temp.path / "world.swld") << "placements";
+    std::ofstream(file, std::ios::binary) << "TES4" << std::string(131072, 'a') << 'x';
+    const auto time = fs::last_write_time(file);
+    FileInfoApi api;
+    const auto fault = GENERATE(0, 1, 2, 3, 4);
+    CAPTURE(fault);
+    if (fault == 0 || fault == 4)
+        api.info = [](HANDLE, BY_HANDLE_FILE_INFORMATION*) -> BOOL {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        };
+    if (fault == 1 || fault == 4)
+        api.basic = [](HANDLE, FILE_INFO_BY_HANDLE_CLASS, void*, DWORD) -> BOOL {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        };
+    if (fault == 2)
+        api.info = [](HANDLE h, BY_HANDLE_FILE_INFORMATION* info) -> BOOL {
+            if (!GetFileInformationByHandle(h, info)) return FALSE;
+            info->nFileIndexLow = info->nFileIndexHigh = 0;
+            return TRUE;
+        };
+    if (fault == 3)
+        api.basic = [](HANDLE h, FILE_INFO_BY_HANDLE_CLASS kind, void* data, DWORD bytes) -> BOOL {
+            if (!GetFileInformationByHandleEx(h, kind, data, bytes)) return FALSE;
+            static_cast<FILE_BASIC_INFO*>(data)->ChangeTime.QuadPart = 0;
+            return TRUE;
+        };
+    PluginHeader header{};
+    const auto capture = [&] { return InspectInput("skyrim.esm", file, false, &header, api); };
+    const auto entry = capture();
+    REQUIRE(entry.ContentIdentified());
+    CHECK(entry.index != 0);
+    CHECK(entry.size == fs::file_size(file));
+    CHECK(entry.written != 0);
+    CHECK(entry.changed == entry.written);
+    CHECK(entry.changed <= ProfileTimestamp());
+    CHECK(entry == capture());
+    CHECK(entry == InspectInput("skyrim.esm", file, false, nullptr, api));
+    ProfileSources sources;
+    sources.world = 60;
+    sources.full = {entry.path};
+    sources.plugins = {entry};
+    SaveProfileSources(guard, sources);
+    const auto loaded = LoadProfileSources(guard);
+    REQUIRE(loaded.plugins == sources.plugins);
+    CHECK_NOTHROW(CheckLiveSources(loaded, temp.path, sources.full, {}));
+    CHECK(FirstChangedSource(loaded, temp.path, InspectionMode::SerialStartup).empty());
+
+    fs::rename(file, temp.path / "old.esm");
+    std::ofstream(file, std::ios::binary) << "TES4" << std::string(131072, 'a') << 'y';
+    fs::last_write_time(file, time);
+    const auto replacement = capture();
+    CHECK(replacement.size == entry.size);
+    CHECK(replacement.written == entry.written);
+    CHECK(replacement.index != entry.index);
+    CHECK_THROWS(CheckLiveSources(loaded, temp.path, sources.full, {}));
+    CHECK(FirstChangedSource(loaded, temp.path, InspectionMode::SerialStartup).empty());
+    CHECK_NOTHROW(CheckLiveSources(loaded, temp.path, sources.full, {}, {}, SourceMatch::SizeAndTime));
+
+    // The same metadata failure on cooked outputs must disable reuse.
+    const char* reasons[]{"GetFileInformationByHandle error 50", "GetFileInformationByHandleEx(FileBasicInfo) error 87",
+                          "fileIndex==0", "changeTime==0",
+                          "GetFileInformationByHandle error 50, GetFileInformationByHandleEx(FileBasicInfo) error 87"};
+    CHECK_THROWS_WITH(InspectInput("meshes\\rock.snan", file, false, nullptr, api),
+                      std::format("Cannot identify cache input meshes\\rock.snan: strong identity required for reuse ({})", reasons[fault]));
+    std::ofstream(file) << "BAD!12345678";
+    CHECK_THROWS_WITH(capture(), "Missing TES4 in skyrim.esm");
+    std::ofstream(file) << "TES4";
+    CHECK_THROWS_WITH(capture(), "Missing TES4 in skyrim.esm");
+    fs::remove(file);
+    CHECK_THROWS(capture());
+    fs::create_directory(file);
+    CHECK_THROWS(capture());
+}
+
+TEST_CASE("Weak loose file IDs require readable content and reject access errors", "[synthetic][profile-sources][fallback-id]")
+{
+    using namespace snan::pipeline::detail;
+    Scratch temp;
+    fs::create_directory(temp.path / "meshes");
+    const auto file = temp.path / "meshes/rock.nif";
+    std::ofstream(file) << "original";
+    const auto time = fs::last_write_time(file);
+    FileInfoApi api;
+    api.info = [](HANDLE, BY_HANDLE_FILE_INFORMATION*) -> BOOL {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    };
+    const auto capture = [&] { return InspectInput("meshes\\rock.nif", file, true, nullptr, api); };
+    ProfileSources sources;
+    sources.assets.push_back(capture());
+    REQUIRE(sources.assets.front().ContentIdentified());
+    CHECK(FirstChangedSource(sources, temp.path).empty());
+    fs::rename(file, temp.path / "old.nif");
+    std::ofstream(file) << "modified";
+    fs::last_write_time(file, time);
+    CHECK(FirstChangedSource(sources, temp.path, InspectionMode::SerialStartup).empty());
+    CHECK_THROWS(CheckLiveSources(sources, temp.path, {}, {}));
+    fs::last_write_time(file, time - std::chrono::seconds(10));
+    CHECK(FirstChangedSource(sources, temp.path, InspectionMode::SerialStartup).ends_with("meshes\\rock.nif"));
+
+    const auto locked = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    CHECK_THROWS(capture());
+    CloseHandle(locked);
+    api.info = [](HANDLE, BY_HANDLE_FILE_INFORMATION*) -> BOOL {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    };
+    CHECK_THROWS_WITH(capture(), "Cannot identify cache input meshes\\rock.nif: access denied (GetFileInformationByHandle error 5)");
+}
+
+TEST_CASE("Automatic cache checks never read fallback archive contents", "[synthetic][profile-sources][fallback-id]")
+{
+    using namespace snan::pipeline::detail;
+    Scratch temp;
+    const auto file = temp.path / "skyrim.bsa";
+    std::ofstream(file) << "archive";
+    FileInfoApi api;
+    api.basic = [](HANDLE, FILE_INFO_BY_HANDLE_CLASS, void*, DWORD) -> BOOL {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    };
+    ProfileSources sources;
+    sources.archives.push_back(InspectInput("skyrim.bsa", file, false, nullptr, api));
+    REQUIRE(sources.archives.front().ContentIdentified());
+    // A sharing violation on any payload open makes unintended hashing observable.
+    const auto locked = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    CHECK(FirstChangedSource(sources, temp.path, InspectionMode::SerialStartup).empty());
+    CHECK(CheckLiveSourcesAndMeshes(sources, temp.path, {}, {}, {}, {}, ProfileTimestamp(), {}, SourceMatch::SizeAndTime));
+    CHECK_THROWS(CheckLiveSources(sources, temp.path, {}, {}));
+    CloseHandle(locked);
+    std::ofstream(file, std::ios::app) << "changed";
+    CHECK(FirstChangedSource(sources, temp.path).ends_with("skyrim.bsa"));
+}
+
+TEST_CASE("Only unchanged pre-existing future mtimes are exempt on fallback drives", "[synthetic][profile-sources][fallback-id]")
+{
+    using namespace snan::pipeline::detail;
+    Scratch temp;
+    fs::create_directory(temp.path / "meshes");
+    const auto file = temp.path / "meshes/rock.nif";
+    std::ofstream(file) << "original";
+    const auto future = fs::file_time_type::clock::now() + std::chrono::hours(24);
+    fs::last_write_time(file, future);
+    const auto started = ProfileTimestamp();
+    world::VirtualFileSystem vfs;
+    vfs.MountIndexedLooseRoots(std::array{temp.path}, std::array<std::string_view, 1>{"meshes"});
+    FileInfoApi api;
+    api.basic = [](HANDLE, FILE_INFO_BY_HANDLE_CLASS, void*, DWORD) -> BOOL {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    };
+    const auto capture = [&] { return InspectInput("meshes\\rock.nif", file, false, nullptr, api); };
+    auto entry = capture();
+    REQUIRE(entry.ContentIdentified());
+    REQUIRE(entry.changed > started);
+    CHECK_FALSE(ChangedDuringCook(entry, started, vfs));
+    entry.volume = 1;
+    CHECK(ChangedDuringCook(entry, started, vfs)); // Native change time is authoritative.
+    fs::last_write_time(file, future + std::chrono::hours(1));
+    CHECK(ChangedDuringCook(capture(), started, vfs));
+    std::ofstream(file) << "new size and content";
+    fs::last_write_time(file, future);
+    CHECK(ChangedDuringCook(capture(), started, vfs));
+    entry = capture();
+    entry.changed = entry.written = started + 1;
+    CHECK(ChangedDuringCook(entry, started, vfs));
+    CHECK_FALSE(ChangedDuringCook(entry, 0, vfs));
 }
 
 TEST_CASE("Profile source checks bind both engine slot classes, interleaved order and virtual assets", "[synthetic][profile-sources]")

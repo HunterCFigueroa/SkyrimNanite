@@ -284,6 +284,158 @@ namespace snan::viewer
         return true;
     }
 
+    struct PreparedSunDagShaders
+    {
+        template <class T>
+        using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+        ComPtr<ID3D11ComputeShader> csInstCull, csBuildArgs, csGroupCull, csPrefixArgs;
+        ComPtr<ID3D11ComputeShader> csCoarseFallback, csFinalizeRetry, csEmitIndices;
+        ComPtr<ID3D11VertexShader> vsDepth, vsAlpha;
+        ComPtr<ID3D11PixelShader> psAlpha;
+        std::array<std::vector<std::uint8_t>, 10> dxbc;
+    };
+
+    void PreparedSunDagShadersDeleter::operator()(PreparedSunDagShaders* p) const noexcept
+    {
+        delete p;
+    }
+
+    PreparedSunDagShadersPtr D3D11NaniteRenderer::PrepareSunDagShadersOffThread(
+        ID3D11Device* device, const std::filesystem::path& shaderDir, std::string* outError)
+    {
+        if (shaderDir.empty()) {
+            if (outError) *outError = "PrepareSunDagShadersOffThread: empty shaderDir.";
+            return nullptr;
+        }
+        PreparedSunDagShadersPtr out(new PreparedSunDagShaders());
+        const bool mtDevice = device && ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0u);
+        const D3D_SHADER_MACRO csDefs[] = { { "NANITE_INDEXED", "1" }, { "SUN_DAG_DRAW", "0" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO vsOpaqueDefs[] = { { "NANITE_INDEXED", "1" }, { "SUN_DAG_DRAW", "1" }, { "SUN_DAG_ALPHA_TEST", "0" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO vsAlphaDefs[] = { { "NANITE_INDEXED", "1" }, { "SUN_DAG_DRAW", "1" }, { "SUN_DAG_ALPHA_TEST", "1" }, { nullptr, nullptr } };
+
+        auto compileCs = [&](const char* entry, const D3D_SHADER_MACRO* macros,
+                             Microsoft::WRL::ComPtr<ID3D11ComputeShader>& dst, std::vector<std::uint8_t>& blob) -> bool {
+            std::vector<std::uint8_t> bc;
+            if (!CompileCachedShaderFile(shaderDir, L"NaniteSunShadowDag.hlsl", entry, "cs_5_0", macros, bc, outError)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreateComputeShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()))) {
+                    if (outError) *outError = std::string("CreateComputeShader failed for ") + entry;
+                    return false;
+                }
+            } else {
+                blob = std::move(bc);
+            }
+            return true;
+        };
+        auto compileVs = [&](const char* entry, const D3D_SHADER_MACRO* macros,
+                             Microsoft::WRL::ComPtr<ID3D11VertexShader>& dst, std::vector<std::uint8_t>& blob) -> bool {
+            std::vector<std::uint8_t> bc;
+            if (!CompileCachedShaderFile(shaderDir, L"NaniteSunShadowDag.hlsl", entry, "vs_5_0", macros, bc, outError)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreateVertexShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()))) {
+                    if (outError) *outError = std::string("CreateVertexShader failed for ") + entry;
+                    return false;
+                }
+            } else {
+                blob = std::move(bc);
+            }
+            return true;
+        };
+        auto compilePs = [&](const char* entry, const D3D_SHADER_MACRO* macros,
+                             Microsoft::WRL::ComPtr<ID3D11PixelShader>& dst, std::vector<std::uint8_t>& blob) -> bool {
+            std::vector<std::uint8_t> bc;
+            if (!CompileCachedShaderFile(shaderDir, L"NaniteSunShadowDag.hlsl", entry, "ps_5_0", macros, bc, outError)) {
+                return false;
+            }
+            if (mtDevice) {
+                if (FAILED(device->CreatePixelShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()))) {
+                    if (outError) *outError = std::string("CreatePixelShader failed for ") + entry;
+                    return false;
+                }
+            } else {
+                blob = std::move(bc);
+            }
+            return true;
+        };
+
+        if (!compileCs("CSSunDagInstanceCull", csDefs, out->csInstCull, out->dxbc[0]) ||
+            !compileCs("CSSunDagBuildGroupArgs", csDefs, out->csBuildArgs, out->dxbc[1]) ||
+            !compileCs("CSSunDagGroupClusterCull", csDefs, out->csGroupCull, out->dxbc[2]) ||
+            !compileCs("CSSunDagPrefixAndArgs", csDefs, out->csPrefixArgs, out->dxbc[3]) ||
+            !compileCs("CSSunDagCoarseFallback", csDefs, out->csCoarseFallback, out->dxbc[4]) ||
+            !compileCs("CSSunDagFinalizeRetry", csDefs, out->csFinalizeRetry, out->dxbc[5]) ||
+            !compileCs("CSSunDagEmitIndices", csDefs, out->csEmitIndices, out->dxbc[6]) ||
+            !compileVs("VSSunDag", vsOpaqueDefs, out->vsDepth, out->dxbc[7]) ||
+            !compileVs("VSSunDag", vsAlphaDefs, out->vsAlpha, out->dxbc[8]) ||
+            !compilePs("PSSunDagAlpha", vsAlphaDefs, out->psAlpha, out->dxbc[9])) {
+            return nullptr;
+        }
+        return out;
+    }
+
+    bool D3D11NaniteRenderer::InstallPreparedSunDagShaders(PreparedSunDagShaders& prepared, std::string* outError)
+    {
+        if (m_sunDagShadersCompiled) return true;
+        if (!m_device) {
+            if (outError) *outError = "InstallPreparedSunDagShaders called before device init.";
+            return false;
+        }
+        ID3D11Device* dev = m_device.Get();
+        auto takeCs = [&](Microsoft::WRL::ComPtr<ID3D11ComputeShader>& src, const std::vector<std::uint8_t>& bc,
+                          Microsoft::WRL::ComPtr<ID3D11ComputeShader>& dst) -> bool {
+            if (src) { dst = std::move(src); return true; }
+            return !bc.empty() && SUCCEEDED(dev->CreateComputeShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+        auto takeVs = [&](Microsoft::WRL::ComPtr<ID3D11VertexShader>& src, const std::vector<std::uint8_t>& bc,
+                          Microsoft::WRL::ComPtr<ID3D11VertexShader>& dst) -> bool {
+            if (src) { dst = std::move(src); return true; }
+            return !bc.empty() && SUCCEEDED(dev->CreateVertexShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+        auto takePs = [&](Microsoft::WRL::ComPtr<ID3D11PixelShader>& src, const std::vector<std::uint8_t>& bc,
+                          Microsoft::WRL::ComPtr<ID3D11PixelShader>& dst) -> bool {
+            if (src) { dst = std::move(src); return true; }
+            return !bc.empty() && SUCCEEDED(dev->CreatePixelShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+
+        Microsoft::WRL::ComPtr<ID3D11ComputeShader> c0, c1, c2, c3, c4, c5, c6;
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> v0, v1;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> p0;
+        if (!takeCs(prepared.csInstCull, prepared.dxbc[0], c0) ||
+            !takeCs(prepared.csBuildArgs, prepared.dxbc[1], c1) ||
+            !takeCs(prepared.csGroupCull, prepared.dxbc[2], c2) ||
+            !takeCs(prepared.csPrefixArgs, prepared.dxbc[3], c3) ||
+            !takeCs(prepared.csCoarseFallback, prepared.dxbc[4], c4) ||
+            !takeCs(prepared.csFinalizeRetry, prepared.dxbc[5], c5) ||
+            !takeCs(prepared.csEmitIndices, prepared.dxbc[6], c6) ||
+            !takeVs(prepared.vsDepth, prepared.dxbc[7], v0) ||
+            !takeVs(prepared.vsAlpha, prepared.dxbc[8], v1) ||
+            !takePs(prepared.psAlpha, prepared.dxbc[9], p0)) {
+            m_sunDagLastError = "InstallPreparedSunDagShaders: CreateShader failed.";
+            if (outError) *outError = m_sunDagLastError;
+            m_sunDagShadersFailed = true;
+            return false;
+        }
+        m_csSunDagInstCull = std::move(c0);
+        m_csSunDagBuildArgs = std::move(c1);
+        m_csSunDagGroupCull = std::move(c2);
+        m_csSunDagPrefixArgs = std::move(c3);
+        m_csSunDagCoarseFallback = std::move(c4);
+        m_csSunDagFinalizeRetry = std::move(c5);
+        m_csSunDagEmitIndices = std::move(c6);
+        m_vsSunDagDepth = std::move(v0);
+        m_vsSunDagAlpha = std::move(v1);
+        m_psSunDagAlpha = std::move(p0);
+        m_sunDagLastError.clear();
+        m_sunDagShadersFailed = false;
+        m_sunDagShadersCompiled = true;
+        return true;
+    }
+
     bool D3D11NaniteRenderer::PrecompileSunDagBlobs(const std::filesystem::path& shaderDir, std::string* outError)
     {
         if (shaderDir.empty()) return false;

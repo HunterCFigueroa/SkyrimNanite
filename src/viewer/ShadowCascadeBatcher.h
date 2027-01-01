@@ -37,6 +37,10 @@ namespace snan::viewer
     struct PreparedDagScene;
     struct PreparedDagSceneDeleter { void operator()(PreparedDagScene* p) const noexcept; };
     using PreparedDagScenePtr = std::unique_ptr<PreparedDagScene, PreparedDagSceneDeleter>;
+
+    struct PreparedShadowShaders;
+    struct PreparedShadowShadersDeleter { void operator()(PreparedShadowShaders* p) const noexcept; };
+    using PreparedShadowShadersPtr = std::unique_ptr<PreparedShadowShaders, PreparedShadowShadersDeleter>;
     struct ShadowCascadeDesc
     {
         std::uint32_t cascadeIndex = 0;              // 0..kMaxShadowCascades-1 (timing ring / stats slot)
@@ -129,8 +133,20 @@ namespace snan::viewer
         // (pure CPU, thread-safe, zero D3D device calls) or prewarm D3D shader objects on the device.
         static bool PrecompileDagShaderBlobs(const std::filesystem::path& shaderDir, std::string* outError = nullptr,
             bool includeM2 = false);
+        // Thread-safe off-thread shader compilation + D3D11 shader object creation (eliminates render-thread
+        // compile & disk-scan hitches on live F8 / Shift+Home toggles).
+        static PreparedShadowShadersPtr PrepareShadowShadersOffThread(ID3D11Device* device,
+            const std::filesystem::path& shaderDir, bool wantDag, bool wantSw, bool wantVsm, bool wantMv,
+            std::string* outError = nullptr);
+        bool InstallPreparedShadowShaders(PreparedShadowShaders& prepared, std::string* outError = nullptr);
+        void SetAllowSyncM2M3Compile(bool allow) noexcept { m_allowSyncM2M3Compile = allow; }
+        bool HasDagShaders() const noexcept { return m_dagShadersCompiled; }
+        bool HasSwShaders() const noexcept { return m_swShadersCompiled; }
+        bool HasVsmShaders() const noexcept { return m_vsmShadersCompiled; }
+        bool HasMultiViewShaders() const noexcept { return m_mvShadersCompiled; }
         bool PrewarmDagShaders(std::string* outError = nullptr) { return EnsureDagShaders(outError); }
         bool PrewarmM2Shaders(bool swRaster, bool vsmCache, std::string* outError = nullptr);
+        bool PrewarmMultiViewShaders(std::string* outError = nullptr) { return EnsureMultiViewResources(0u, outError); }
         // Thread-safe O(N) CPU-side packing of Cluster-DAG GPU buffers (callable on a background worker so the
         // render thread only runs D3D buffer creation in UploadPreparedDagScene).
         static PreparedDagScenePtr PrepareDagSceneCpu(std::span<const std::shared_ptr<const SnanAsset>> assets,
@@ -175,6 +191,14 @@ namespace snan::viewer
         // in which case the GPU counters/timestamps of THIS cascade are read back synchronously (tests / debug).
         bool RenderCascade(const ShadowCascadeDesc& cascade, ShadowCascadeStats* outStats = nullptr);
 
+        // Track A M3 (opt-in MultiViewCull=true): collapses 1..4 directional cascades or generic ortho/perspective
+        // views (including VR stereo left/right eyes) into ONE single-pass GPU multi-view cull + index emission
+        // followed by back-to-back per-view draws. Falls back cleanly to sequential RenderCascade when not in DAG
+        // mode, when SW raster is requested on any view, when > 4 views are supplied, or while async M3 shaders
+        // are still compiling off-thread.
+        bool RenderCascadesMultiView(std::span<const ShadowCascadeDesc> views,
+            std::span<ShadowCascadeStats> outStats = {});
+
         // Non-blocking: newest resolved stats of a cascade (valid == false until one resolves).
         ShadowCascadeStats ReadbackLatestStats(std::uint32_t cascadeIndex);
 
@@ -191,6 +215,7 @@ namespace snan::viewer
 
         static constexpr std::uint32_t kBucketCount = 3u;
         static constexpr std::uint32_t kQueryRingSize = 4u;
+        static constexpr std::uint32_t kMaxMultiViews = 4u;
 
     private:
         template <class T>
@@ -205,6 +230,7 @@ namespace snan::viewer
             ComPtr<ID3D11Buffer> counters;   // staging copy of the bucket counters
             ShadowCascadeStats partial{};    // CPU-known fields (total instances, draws)
             std::uint64_t sequence = 0;      // submission order: only a newer slot may replace `latest`
+            std::uint64_t sceneGeneration = 0;
             bool dagMode = false;
             bool vsmSkipReadback = false;    // stationary VSM hit: no CS counter copy needed
             bool pending = false;
@@ -250,14 +276,38 @@ namespace snan::viewer
             ShadowCascadeStats latest{};
         };
 
+        struct MvQuerySlot
+        {
+            ComPtr<ID3D11Query> disjoint;
+            ComPtr<ID3D11Query> begin;
+            ComPtr<ID3D11Query> afterCull;
+            std::array<ComPtr<ID3D11Query>, kMaxMultiViews> afterView{};
+            ComPtr<ID3D11Buffer> counters;
+            std::array<ShadowCascadeStats, kMaxMultiViews> partials{};
+            std::array<std::uint32_t, kMaxMultiViews> cascadeIndices{};
+            std::array<std::uint64_t, kMaxMultiViews> sequences{};
+            std::uint64_t sceneGeneration = 0;
+            std::uint32_t viewCount = 0;
+            std::uint32_t activeViewsMask = 0;
+            bool skipReadback = false;
+            bool pending = false;
+        };
+
         bool CompileShaders(const std::filesystem::path& shaderDir, std::string* outError);
         bool EnsureDagShaders(std::string* outError);
+        bool EnsureDagStaticBuffers(std::string* outError);
         bool EnsureSwRasterResources(std::uint32_t quadW, std::uint32_t quadH, std::string* outError);
         bool EnsureVsmResources(std::uint32_t cascadeIndex, std::uint32_t quadW, std::uint32_t quadH,
             std::string* outError);
+        bool EnsureMultiViewResources(std::uint32_t viewCount, std::string* outError);
+        bool EnsureMultiViewStaticBuffers(std::string* outError);
+        bool EnsureMultiViewScratchCapacity(std::uint32_t viewCount);
+        bool EnsureM2CommonStates();
+        void RecomputeAuxBytes() noexcept;
         bool CreateStaticResources(std::string* outError);
         bool RenderCascadeDag(const ShadowCascadeDesc& cascade, ShadowCascadeStats* outStats);
         bool ResolveSlot(std::uint32_t cascadeIndex, QuerySlot& slot, bool blocking);
+        bool ResolveMvSlot(MvQuerySlot& slot, bool blocking, std::span<ShadowCascadeStats> outStats = {});
         ID3D11RasterizerState* GetRasterizerState(const D3D11_RASTERIZER_DESC& desc);
         void UploadHiddenMaskIfDirty();
         bool EnsureActiveIndicesCapacity(std::uint32_t count);
@@ -330,10 +380,14 @@ namespace snan::viewer
         std::uint32_t m_dagTestGroupChunkCap = 0;
         std::uint32_t m_dagTestSurvivorCap = 0;
         std::uint32_t m_dagTestIndexTriCap = 0;
+        std::uint64_t m_dagSumLevelChunks = 0;
+        std::uint64_t m_dagSumLeafClusters = 0;
+        std::uint64_t m_dagSumLeafTris = 0;
         std::array<bool, kBucketCount> m_dagBucketUsed{};
         std::vector<std::array<float, 4>> m_dagWorldSpheres;
 
         // Track A M2: lazily allocated SW micro-tri shadow depth rasterizer (0 VRAM when default-OFF).
+        bool m_allowSyncM2M3Compile = true;
         bool m_swShadersCompiled = false;
         ComPtr<ID3D11ComputeShader> m_csSwRaster;
         ComPtr<ID3D11VertexShader> m_vsSwCopyTiles;
@@ -371,6 +425,26 @@ namespace snan::viewer
         std::array<VsmQuadTarget, kMaxShadowCascades> m_vsmQuads{};
         VsmQuadTarget m_vsmScratch{};
         std::array<VsmCascadeState, kMaxShadowCascades> m_vsmStates{};
+
+        // Track A M3: lazily allocated Multi-View Single-Pass Culling (0 VRAM when default-OFF).
+        bool m_mvShadersCompiled = false;
+        bool m_mvOverflowFallback = false;
+        ComPtr<ID3D11ComputeShader> m_csMvInstCull;
+        ComPtr<ID3D11ComputeShader> m_csMvBuildGroupArgs;
+        ComPtr<ID3D11ComputeShader> m_csMvGroupClusterCull;
+        ComPtr<ID3D11ComputeShader> m_csMvPrefixArgs;
+        ComPtr<ID3D11ComputeShader> m_csMvCoarseFallback;
+        ComPtr<ID3D11ComputeShader> m_csMvFinalizeRetry;
+        ComPtr<ID3D11ComputeShader> m_csMvEmitIndices;
+        ComPtr<ID3D11Buffer> m_mvCB;
+        ComPtr<ID3D11Buffer> m_mvCounters;
+        ComPtr<ID3D11UnorderedAccessView> m_mvCountersUav;
+        ComPtr<ID3D11Buffer> m_mvArgs;
+        ComPtr<ID3D11UnorderedAccessView> m_mvArgsUav;
+        std::array<MvQuerySlot, kQueryRingSize> m_mvSlots{};
+        std::uint32_t m_mvSlotNext = 0;
+        std::vector<std::uint32_t> m_mvPackedActiveScratch;
+        std::vector<std::uint8_t> m_mvInstMaskScratch;
 
         ComPtr<ID3D11Buffer> m_cascadeCB;
         ComPtr<ID3D11Buffer> m_counters;
@@ -414,8 +488,10 @@ namespace snan::viewer
         std::uint32_t m_dispatchX = 0;
         std::uint32_t m_dispatchY = 0;
         std::uint64_t m_sceneBytes = 0;
+        std::uint64_t m_sceneGeneration = 0;
         std::uint64_t m_staticBytes = 0;
         std::uint64_t m_m2Bytes = 0;
+        std::uint64_t m_m3Bytes = 0;
         std::uint64_t m_gpuBytes = 0;
 
         std::vector<std::pair<D3D11_RASTERIZER_DESC, ComPtr<ID3D11RasterizerState>>> m_rsCache;
