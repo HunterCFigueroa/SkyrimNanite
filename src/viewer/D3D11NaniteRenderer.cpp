@@ -5976,6 +5976,7 @@ namespace snan::viewer
                 const D3D11_BOX feedbackBox{ kStreamFeedbackBaseBytes, 0u, 0u, kStreamFeedbackBaseBytes + bytes, 1u, 1u };
                 m_context->CopySubresourceRegion(rb.staging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &feedbackBox);
                 rb.pending = true;
+                rb.eye = m_eye;
                 rb.frameIndex = m_frameIndex;
             }
         }
@@ -8298,6 +8299,7 @@ namespace snan::viewer
             m_streamStats.prefetchRequests = static_cast<std::uint32_t>(st.predicted.size());
             m_context->Unmap(rb.staging.Get(), 0);
             st.lastFeedbackFrame = st.haveFeedback ? std::max(st.lastFeedbackFrame, rb.frameIndex) : rb.frameIndex;
+            st.eyeFeedback[rb.eye] = rb.frameIndex;
             st.haveFeedback = true;
             ++m_streamStats.feedbackReadbacks;
         }
@@ -8593,7 +8595,7 @@ namespace snan::viewer
             while (x != kNoGroup && st.freeSlots.size() < slotsNeeded) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
                     EvictGroup(x);
                 }
                 x = prev;
@@ -8623,7 +8625,7 @@ namespace snan::viewer
             while (x != kNoGroup) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
                     EvictGroup(x);
                     evictedAny = true;
                     if (fits()) {

@@ -7420,8 +7420,7 @@ TEST_CASE("Stereo finish draws surfaces once and respects host lighting fallback
         bool host{};
         bool UsesHost() const { return host; }
     } lighting;
-    unsigned finished{};
-    const auto unexpected = [&] { ++finished; return false; };
+    const auto unexpected = [] { FAIL("No host pass to finish"); return false; };
     CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
     CHECK(vr::LateStage(lighting, true, false, true, unexpected) == Stage::Skip);
     lighting.host = true;
@@ -7433,24 +7432,32 @@ TEST_CASE("Stereo finish draws surfaces once and respects host lighting fallback
     const auto fallback = [&] { lighting.host = false; return false; };
     CHECK(vr::LateStage(lighting, true, true, true, fallback) == Stage::Complete);
     CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
-    CHECK(finished == 0);
 }
 
 TEST_CASE("Skyrim VR turns off everything that knows only one camera", "[vr][config]") {
     Config c;
     CHECK_FALSE(c.stereo);
     c.predictiveStreaming = c.groundShadows = c.distantSunShadows = c.landSurface = c.nativeLighting = true;
-    c.activeCellWhitelist = c.activeCellWhitelistCensus = c.softwareRasterMasked = c.unifiedVisBuffer = true;
-    c.streamedMaterials = c.gpuBvhCull = c.naniteShadowLod = c.naniteShadowSwRaster = c.naniteVsmPageCache = true;
     c.distantRenderScale = .67f;
+    c.softwareRaster = c.softwareRasterMasked = c.forceSm5Raster = c.unifiedVisBuffer = c.streamedMaterials = true;
+    c.gpuBvhCull = c.sceneDepthHiZ = c.debugSplitSweep = true;
+    c.naniteShadowLod = c.naniteShadowSwRaster = c.naniteVsmPageCache = c.multiViewCull = true;
+    c.activeCellWhitelist = c.activeCellWhitelistCensus = c.activeCellWhitelistAllowEnvMap = true;
+    c.shadowBatchIncludeAlphaTest = c.terrainShadows = true;
+    c.freezeHandoffOnLoad = c.activeCellWhitelistAllowTwoSided = true;
     c.RestrictToStereoSurfaces();
+    CHECK_FALSE(c.freezeHandoffOnLoad);
+    CHECK_FALSE(c.activeCellWhitelistAllowTwoSided);
+    CHECK_FALSE((c.softwareRaster || c.softwareRasterMasked || c.forceSm5Raster || c.unifiedVisBuffer || c.streamedMaterials));
+    CHECK_FALSE((c.gpuBvhCull || c.sceneDepthHiZ || c.debugSplitSweep));
+    CHECK_FALSE((c.naniteShadowLod || c.naniteShadowSwRaster || c.naniteVsmPageCache || c.multiViewCull));
+    CHECK_FALSE((c.activeCellWhitelist || c.activeCellWhitelistCensus || c.activeCellWhitelistAllowEnvMap));
+    CHECK_FALSE((c.shadowBatchIncludeAlphaTest || c.terrainShadows));
     CHECK(c.stereo);
     CHECK(c.MenuKeys().empty());
     CHECK(c.distantRenderScale == 1.f);
     CHECK_FALSE((c.predictiveStreaming || c.UsesPrewarm() || c.worldMap || c.virtualTerrain || c.enableWaterReflections));
     CHECK_FALSE((c.groundShadows || c.distantSunShadows || c.landSurface || c.matchImageFog || c.reuseDistantGrass));
-    CHECK_FALSE((c.activeCellWhitelist || c.activeCellWhitelistCensus || c.softwareRasterMasked || c.unifiedVisBuffer));
-    CHECK_FALSE((c.streamedMaterials || c.gpuBvhCull || c.naniteShadowLod || c.naniteShadowSwRaster || c.naniteVsmPageCache));
     CHECK((c.enabled && c.nativeLighting && c.objectHandoff && c.enableDistantGrass && c.enableDistantFx));
 }
 

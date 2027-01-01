@@ -657,6 +657,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     cfg.materialStreamBudgetMBPerFrame = settings.materialStreamBudgetMBPerFrame;
     cfg.gpuBvhCull = settings.gpuBvhCull;
     cfg.compactStreamingPool = settings.compactStreamingPool;
+    cfg.stereoFeedback = settings.stereo;
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;

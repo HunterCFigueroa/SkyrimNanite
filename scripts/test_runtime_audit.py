@@ -204,6 +204,13 @@ class PrologueTest(unittest.TestCase):
         self.assertEqual(ra.safe_prologue_length(bytes([0x40, 0x53, 0x48, 0x83, 0xEC, 0x20])), 6)
         self.assertEqual(ra.safe_prologue_length(b"\x48\xB8\x01"), 0)  # truncated immediate
 
+    def test_vr_member_offsets(self):
+        hooks = (ROOT / "src/skse/SkyrimHookLayer.cpp").read_text(encoding="utf-8")
+        self.assertIn("kFlagsOffsetVR = 0x150", hooks)
+        self.assertIn("RelocateMember<Accumulator::RUNTIME_FLAGS>(&accumulator, 0x128, kFlagsOffsetVR)", hooks)
+        self.assertNotIn("GetRuntimeFlags()", hooks)
+        self.assertIn("RelocateMember<std::uint32_t>(main, 0x28, 0x20)", hooks)
+
     def test_inventory_matches_the_cpp_sources(self):
         # The IDs in the Python inventory must be the ones the plugin uses.
         sources = "".join((ROOT / "src/skse" / n).read_text(encoding="utf-8")

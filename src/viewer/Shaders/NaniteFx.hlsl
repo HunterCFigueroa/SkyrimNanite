@@ -54,6 +54,7 @@ struct FxDrawInstance // 64 bytes (mirrors viewer::FxDrawInstanceGpu)
 
 StructuredBuffer<FxDrawInstance> FxInstances : register(t2);
 #if FX_CULL
+#include "StereoCommon.hlsli"
 struct FxBatch
 {
     float3 lo; uint first;
@@ -100,7 +101,7 @@ bool CanSeeFx(FxBatch batch, FxDrawInstance inst)
     [loop] for (int y = start.y; y < end.y; ++y)
         [loop] for (int x = start.x; x < end.x; ++x)
         {
-            const int3 at = int3(int2(x, y) + int2(FxCorner), 0);
+            const int3 at = EyeDepthTexel(int2(x, y), int2(FxCorner));
             const float a = MainDepth.Load(at), b = CopyDepth.Load(at);
             if (FxReversed ? min(a,b) <= nearest + 2e-6f : max(a,b) >= nearest - 2e-6f)
                 return true;

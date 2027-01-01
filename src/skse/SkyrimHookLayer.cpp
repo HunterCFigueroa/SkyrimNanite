@@ -119,9 +119,11 @@ class NullTelemetryBackend final : public IRuntimeNaniteBackend {
     }
 };
 
-// CommonLib reads these flags at 0x128 on every runtime. Skyrim VR keeps them at 0x150.
+// Pinned CommonLibSSE-NG reads 0x128 even on VR. Upstream CommonLibVR confirms
+// firstPerson is at 0x150 on Skyrim VR 1.4.15.
 const Accumulator::RUNTIME_FLAGS& Flags(const Accumulator& accumulator) {
-    return REL::RelocateMember<Accumulator::RUNTIME_FLAGS>(&accumulator, 0x128, 0x150);
+    constexpr auto kFlagsOffsetVR = 0x150;
+    return REL::RelocateMember<Accumulator::RUNTIME_FLAGS>(&accumulator, 0x128, kFlagsOffsetVR);
 }
 
 using BeginFn = void (*)(Renderer*, std::uint32_t);
@@ -4679,7 +4681,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         pass->geometry && !resetPending.load(std::memory_order_relaxed) &&
         !parentLoadPending.load(std::memory_order_relaxed)) {
         auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-        const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+        const bool fp = acc && Flags(*acc).firstPerson;
         const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
         if (acc && !fp && photo::ShouldSuppressHandoffRenderMode(mode)) {
             auto* mgr = Manager::GetActiveManager();
@@ -4849,7 +4851,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             runtime.ClearSnowCoverSrvs();
         if (whitelist_census::sampling && pass && pass->geometry) {
             auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-            const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+            const bool fp = acc && Flags(*acc).firstPerson;
             const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
             const auto t0 = std::chrono::steady_clock::now();
             original(pass, technique, alphaTest, flags);
@@ -6471,12 +6473,11 @@ void Finish(Accumulator* self, std::uint32_t flags) {
             if (stereo) {
                 preFinishShadow = eyes.emplace(ShadowEyes::Read(*shadow)).eye[0];
                 worldTargets = TargetSlots(*shadow)[0] == RE::RENDER_TARGETS::kMAIN;
+                isAuxNormal = isMainWorld && !worldTargets;
             } else {
                 auto& d = shadow->GetRuntimeData();
                 preFinishShadow = {d.cameraData.getEye(0), d.posAdjust.getEye(0), d.previousPosAdjust.getEye(0), true};
-            }
-            if (isMainWorld && TargetSlots(*shadow)[0] != RE::RENDER_TARGETS::kMAIN) {
-                isAuxNormal = true;
+                isAuxNormal = isMainWorld && d.renderTargets[0] != RE::RENDER_TARGETS::kMAIN;
             }
             if (isMainWorld && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() &&
                 (runtime.settings.enabled || (runtime.activeAtStart && census::CaptureRequested())) &&

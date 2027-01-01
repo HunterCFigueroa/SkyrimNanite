@@ -470,6 +470,8 @@ namespace snan::viewer
         bool compactStreamingPool = false; // Opt-in segregated page-slab geometry streaming pool packing.
         // A game hook must not wait for a GPU query to recycle a telemetry slot.
         bool nonblockingReadback = false;
+        bool stereoFeedback = false; // Each eye submits a separate geometry feedback index.
+
         [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
             return !pending || !nonblockingReadback;
         }
@@ -1260,6 +1262,17 @@ namespace snan::viewer
         [[nodiscard]] const GpuFrameStats& LatestMainStats() const noexcept { return m_latestMainStats; }
         // Delimit a burst of submissions with no intervening GPU polling.
         void DeferReadbacksForTests(bool defer) { CollectQueryResults(true); m_deferReadbacks = defer; }
+        // Standalone RenderFrame has no eye parameter. Label or drop its pending copy before flushing.
+        bool SetFeedbackForTests(bool rightEye, bool drop) {
+            auto& rb = m_stream.readback[(m_stream.readbackCursor - 1u) % kQueryRingSize];
+            if (!rb.pending) return false;
+            rb.eye = rightEye ? 1u : 0u;
+            if (drop) {
+                rb.pending = false;
+                ++m_streamStats.feedbackDropped;
+            }
+            return true;
+        }
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
@@ -1540,6 +1553,7 @@ namespace snan::viewer
             std::uint64_t predictionEpoch = 0;
             ComPtr<ID3D11Buffer> staging;
             bool pending = false;
+            std::uint32_t eye = 0;
             std::uint64_t frameIndex = 0;
         };
 
@@ -1606,6 +1620,11 @@ namespace snan::viewer
             std::uint32_t lruTail = kNoGroup;             // least recently used
             std::uint64_t lastFeedbackFrame = 0;
             bool haveFeedback = false;
+            // A missing readback must never age the other eye's visible groups.
+            std::array<std::uint64_t, 2> eyeFeedback{};
+            [[nodiscard]] bool IsCold(std::uint64_t used, bool stereo) const noexcept {
+                return stereo ? used < eyeFeedback[0] && used < eyeFeedback[1] : used < lastFeedbackFrame;
+            }
             bool residencyDirty = false;
             std::array<StreamReadbackSlot, kQueryRingSize> readback{};
             std::uint32_t readbackCursor = 0;

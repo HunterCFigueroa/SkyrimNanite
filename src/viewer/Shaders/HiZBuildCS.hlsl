@@ -9,6 +9,8 @@
 //
 // Map a full-resolution pixel p to min(p >> (level + 1), lastTexel).
 
+#include "StereoCommon.hlsli"
+
 Texture2D<float>   SrcDepth : register(t0);
 Texture2D<float>   SceneDepth : register(t1);
 StructuredBuffer<uint> SoftwareZ : register(t2);
@@ -55,7 +57,7 @@ float ReduceDepth(uint2 dst)
     float z = (Phase & 8u) != 0 ? 1.0f : 0.0f;
     [branch] if (all(p + 1u < size) && all(p + 3u != size))
     {
-        const int3 origin = int3(p + corner, 0);
+        const int3 origin = EyeDepthTexel(p, corner);
         float4 d = ReadDepthQuad(SrcDepth, origin);
         if (Phase & 1u)
         {
@@ -90,7 +92,7 @@ float ReduceDepth(uint2 dst)
         {
             [loop] for (uint x = p.x; x <= last.x; ++x)
             {
-                const int3 q = int3(uint2(x, y) + corner, 0);
+                const int3 q = EyeDepthTexel(int2(x, y), corner);
                 float d = SrcDepth.Load(q);
                 if (Phase & 1u)
                     d = MergeSceneDepth(d, SceneDepth.Load(q));

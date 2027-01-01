@@ -297,6 +297,12 @@ struct Config {
     // Skyrim VR draws each frame for two eyes. Everything here knows only one camera, or belongs to a pass that VR never runs.
     void RestrictToStereoSurfaces() noexcept {
         stereo = true;
+        freezeHandoffOnLoad = activeCellWhitelistAllowTwoSided = false;
+        softwareRaster = softwareRasterMasked = forceSm5Raster = unifiedVisBuffer = streamedMaterials = false;
+        gpuBvhCull = sceneDepthHiZ = debugSplitSweep = false;
+        naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
+        activeCellWhitelist = activeCellWhitelistCensus = activeCellWhitelistAllowEnvMap = false;
+        shadowBatchIncludeAlphaTest = terrainShadows = false;
         menuKey = compactMenuKey = {};
         prewarmBeforeSuppression = predictiveStreaming = false;
         distantRenderScale = 1.f;
@@ -309,9 +315,7 @@ struct Config {
         enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
         enbLighting = enbShading = false;
         worldMap = false;
-        virtualTerrain = activeCellStaticNanite = activeCellWhitelist = activeCellWhitelistCensus = false;
-        softwareRasterMasked = unifiedVisBuffer = streamedMaterials = gpuBvhCull = false;
-        naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
+        virtualTerrain = activeCellStaticNanite = false;
         debugMode = 0;
         captureFrame = 0;
         captureSceneColor = false;
