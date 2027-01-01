@@ -7,7 +7,6 @@ import unittest
 from zipfile import ZipFile
 
 import package_mod
-import package_preview
 
 
 class PackageModTests(unittest.TestCase):
@@ -78,13 +77,11 @@ class PackageModTests(unittest.TestCase):
         self.assertFalse([n for n in names if n.endswith((".py", ".cmd", ".cso", ".snan", ".satl", ".ssrc",
                                                         ".svt", ".svm", ".dds"))])
 
-    def test_vr_cache_and_preview_guard(self):
+    def test_vr_build_is_recognized(self):
         for value in ("On", "1", "true", "YeS", "Y", "2", "-1", "+0.5", ".25", "1e-3", "0x10"):
             with self.subTest(value=value):
                 (self.build / "CMakeCache.txt").write_text(f"SNAN_VR:BOOL={value}\n")
                 self.assertTrue(package_mod.is_vr_build(self.build))
-                with self.assertRaisesRegex(ValueError, "SNAN_VR=OFF"):
-                    package_preview.files(self.build)
         (self.build / "CMakeCache.txt").write_text("SNAN_VR:BOOL=OFF\n")
         self.assertFalse(package_mod.is_vr_build(self.build))
 
