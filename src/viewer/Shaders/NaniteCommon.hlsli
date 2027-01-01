@@ -313,6 +313,7 @@ cbuffer NaniteFrameCB : register(b0)
     float4 FrameSunPrevious[4];
     float4 TreeWind;              // xy = normalized wind dir, z = sway amplitude (world units, 0 = off), w = time (s)
     float4 FoliageColorAdjust;    // x = treeBrightness, y = treeSaturation, z = grassBrightness, w = grassSaturation
+    float4 ObjectColorAdjust;     // x = objectBrightness, y = objectSaturation, zw = unused
 };
 
 // Render distance follows the camera in world space. No dependency on

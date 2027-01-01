@@ -3,6 +3,7 @@
 #include "RasterStatus.h"
 #include "SeasonTracker.h"
 #include <d3d11.h>
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -17,12 +18,19 @@ class SettingsPanel {
     // Drags affect the next frame. Only released values reach the player's INI.
     struct Preview {
         std::optional<float> grassBrightness, grassSaturation, treeBrightness, treeSaturation,
-            treeSwayStrength, debugSplit, debugSplitFeatherPx;
+            objectBrightness, objectSaturation, treeSwayStrength, debugSplit, debugSplitFeatherPx;
+    };
+    struct CacheCleanRequest {
+        std::vector<std::string> names;
+        std::uint64_t snapshotToken{};
     };
     struct Result {
         std::vector<Change> changes;
         Preview preview;
         bool toggle{}, rebuild{}, keepBuild{}, reset{};
+        bool cacheStorageOpen{};
+        bool refreshCacheStorage{};
+        std::optional<CacheCleanRequest> cleanStaleCache;
         std::optional<std::uint32_t> debugMode;
         std::optional<unsigned> seasonAction;
         void ToggleRebuild(bool queued) { keepBuild = queued; rebuild = !queued; }
@@ -45,7 +53,31 @@ class SettingsPanel {
         LiveWorldCooker::Status liveCook;
         SeasonPanel seasons;
         std::string_view seasonNotice;
+        const autocook::CacheInventory* cacheStorage{};
+        bool cacheStorageBusy{};
+        bool cacheStorageCleaning{};
+        std::string_view cacheCleanMessage;
     };
+    struct LayoutMetrics {
+        float uiScale{};
+        float topY{};
+        float panelWidth{};
+        float maxWindowHeight{};
+        float maxBodyHeight{};
+    };
+    static float ComputeMaxBodyHeight(float maxWindowHeight, float uiScale, float bodyTopY, float footerReserve) noexcept {
+        return std::max(80.f * uiScale, maxWindowHeight - bodyTopY - footerReserve);
+    }
+    static LayoutMetrics ComputeLayoutMetrics(float displayHeight) noexcept {
+        const float safeH = std::max(displayHeight, 480.f);
+        const float scale = std::clamp(safeH / 1080.f, .8f, 3.f);
+        const float topY = safeH * .06f;
+        const float maxWindowH = safeH * .88f;
+        // Baseline reserve for title bar, master toggle + short status note, tab bar, and pinned Undo/Close footer.
+        // At draw time, Contents() recomputes the exact remaining space from ImGui::GetCursorPosY() and footer height.
+        const float maxBodyH = std::max(160.f * scale, ComputeMaxBodyHeight(maxWindowH, scale, 160.f * scale, 80.f * scale));
+        return {scale, topY, 520.f * scale, maxWindowH, maxBodyH};
+    }
     // Once, before other mods read input. False if the game has no input devices yet.
     static bool ListenToInput();
     static bool Open();

@@ -3557,3 +3557,595 @@ TEST_CASE("ShadowCascadeBatcher M3 Multi-View Single-Pass Culling matches sequen
 
     RequireCleanDebugLayer(g, "m3-multiview");
 }
+
+TEST_CASE("ShadowCascadeBatcher 2048x2048 VSM-Lite single-view & 4-cascade multi-view parity, dynamic invalidation, SW honesty, and 4096 fallback",
+          "[stage3a][gpu][shadow-vsm-2048]")
+{
+    Gpu g = MakeGpu();
+    ID3D11Device* dev = g.device.Get();
+    ID3D11DeviceContext* ctx = g.ctx.Get();
+
+    // 2-slice 64x64 diffuse atlas: slice 0 opaque white, slice 1 crisp checkerboard cutout.
+    std::vector<std::uint32_t> slice0(64u * 64u, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> slice1(64u * 64u, 0x00FFFFFFu);
+    for (UINT y = 0; y < 64u; ++y)
+        for (UINT x = 0; x < 64u; ++x)
+            slice1[y * 64u + x] = ((x < 32u) == (y < 32u)) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+    D3D11_TEXTURE2D_DESC atd{};
+    atd.Width = atd.Height = 64u;
+    atd.MipLevels = 1u;
+    atd.ArraySize = 2u;
+    atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    atd.SampleDesc.Count = 1u;
+    atd.Usage = D3D11_USAGE_IMMUTABLE;
+    atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init[2] = { { slice0.data(), 64u * 4u, 0u }, { slice1.data(), 64u * 4u, 0u } };
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&atd, init, atlasTex.GetAddressOf())));
+    D3D11_SHADER_RESOURCE_VIEW_DESC asd{};
+    asd.Format = atd.Format;
+    asd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    asd.Texture2DArray.MipLevels = 1u;
+    asd.Texture2DArray.ArraySize = 2u;
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(atlasTex.Get(), &asd, atlasSrv.GetAddressOf())));
+
+    // Helper: arbitrary W x H x ArraySize D32_FLOAT target with per-slice DSVs and staging readback.
+    struct DepthArrayTarget
+    {
+        UINT width = 0;
+        UINT height = 0;
+        UINT slices = 0;
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11Texture2D> staging;
+        std::vector<ComPtr<ID3D11DepthStencilView>> dsvs;
+
+        void Create(ID3D11Device* d, UINT w, UINT h, UINT arrSize)
+        {
+            width = w;
+            height = h;
+            slices = arrSize;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = w;
+            td.Height = h;
+            td.MipLevels = 1u;
+            td.ArraySize = arrSize;
+            td.Format = DXGI_FORMAT_R32_TYPELESS;
+            td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+            REQUIRE(SUCCEEDED(d->CreateTexture2D(&td, nullptr, tex.ReleaseAndGetAddressOf())));
+            dsvs.resize(arrSize);
+            for (UINT s = 0; s < arrSize; ++s) {
+                D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+                dd.Format = DXGI_FORMAT_D32_FLOAT;
+                if (arrSize > 1u) {
+                    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+                    dd.Texture2DArray.FirstArraySlice = s;
+                    dd.Texture2DArray.ArraySize = 1u;
+                } else {
+                    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                }
+                REQUIRE(SUCCEEDED(d->CreateDepthStencilView(tex.Get(), &dd, dsvs[s].ReleaseAndGetAddressOf())));
+            }
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0u;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            REQUIRE(SUCCEEDED(d->CreateTexture2D(&td, nullptr, staging.ReleaseAndGetAddressOf())));
+        }
+
+        void ClearSlice(ID3D11DeviceContext* c, UINT s, float depth = 1.0f) const
+        {
+            c->ClearDepthStencilView(dsvs[s].Get(), D3D11_CLEAR_DEPTH, depth, 0u);
+        }
+
+        void ClearAll(ID3D11DeviceContext* c, float depth = 1.0f) const
+        {
+            for (UINT s = 0; s < slices; ++s) {
+                ClearSlice(c, s, depth);
+            }
+        }
+
+        std::vector<float> ReadSlice(ID3D11DeviceContext* c, UINT s) const
+        {
+            c->CopySubresourceRegion(staging.Get(), s, 0u, 0u, 0u, tex.Get(), s, nullptr);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            REQUIRE(SUCCEEDED(c->Map(staging.Get(), s, D3D11_MAP_READ, 0u, &m)));
+            std::vector<float> out(static_cast<std::size_t>(width) * height);
+            for (UINT y = 0; y < height; ++y) {
+                std::memcpy(&out[static_cast<std::size_t>(y) * width],
+                    static_cast<const std::uint8_t*>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch,
+                    width * sizeof(float));
+            }
+            c->Unmap(staging.Get(), s);
+            return out;
+        }
+    };
+
+    // Scene exercising all 3 buckets (opaque spheres, double-sided boxes, alpha-tested cutout quad).
+    std::vector<ShadowMeshData> meshes;
+    meshes.push_back(MakeSphereShadowMesh(24, 16));
+    meshes.push_back(MakeBoxMesh(4, true));
+    ShadowMeshData cutout = MakeQuadMesh();
+    cutout.isAlphaTest = true;
+    cutout.diffuseAtlasSlice = 1u;
+    cutout.alphaThreshold = 0.5f;
+    meshes.push_back(cutout);
+
+    std::vector<ShadowInstanceData> instances;
+    for (int gy = -2; gy <= 2; ++gy) {
+        for (int gx = -2; gx <= 2; ++gx) {
+            Xform x{};
+            x.tx = gx * 420.0;
+            x.ty = gy * 420.0;
+            x.tz = 200.0 + ((gx + gy) & 1) * 60.0;
+            x.sx = x.sy = x.sz = ((gx + gy) % 3 == 0) ? 40.0f : 65.0f;
+            const std::uint32_t mIdx = ((gx == 1 && gy == 1) || (gx == -1 && gy == 0)) ? 1u : 0u;
+            instances.push_back(MakeInstance(mIdx, meshes[mIdx], x));
+        }
+    }
+    {
+        Xform xq{};
+        xq.tx = -160.0; xq.ty = 260.0; xq.tz = 220.0;
+        xq.sx = xq.sy = 180.0f; xq.sz = 1.0f;
+        instances.push_back(MakeInstance(2u, meshes[2], xq));
+    }
+
+    ShadowCascadeBatcher refBatcher, vsmBatcher;
+    InitBatcherOrFail(g, refBatcher);
+    InitBatcherOrFail(g, vsmBatcher);
+    refBatcher.SetDiffuseAtlas(atlasSrv.Get());
+    vsmBatcher.SetDiffuseAtlas(atlasSrv.Get());
+
+    std::string err;
+    REQUIRE(refBatcher.UploadSceneWithDag(meshes, instances, &err));
+    REQUIRE(vsmBatcher.UploadSceneWithDag(meshes, instances, &err));
+
+    auto makeDescWH = [&](std::uint32_t ci, UINT w, UINT h, float worldW, XMFLOAT3 cam, XMFLOAT3 lightDirIn,
+                          ID3D11DepthStencilView* dsv, bool vsm, bool sw = false) {
+        const XMVECTOR lightDir = XMVector3Normalize(XMLoadFloat3(&lightDirIn));
+        const XMVECTOR up = std::abs(lightDirIn.z) > 0.98f ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                                                           : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+        const float worldH = worldW * (static_cast<float>(h) / static_cast<float>(w));
+        const float texelX = worldW / static_cast<float>(w);
+        const float texelY = worldH / static_cast<float>(h);
+        const XMMATRIX lightBasis = XMMatrixLookAtLH(XMVectorScale(lightDir, -2048.0f), XMVectorZero(), up);
+        const XMVECTOR camLS = XMVector3TransformCoord(XMLoadFloat3(&cam), lightBasis);
+        const float snapX = XMVectorGetX(camLS) - std::floor(XMVectorGetX(camLS) / texelX) * texelX;
+        const float snapY = XMVectorGetY(camLS) - std::floor(XMVectorGetY(camLS) / texelY) * texelY;
+        const float snapZ = XMVectorGetZ(XMVector3TransformNormal(XMLoadFloat3(&cam), lightBasis));
+        const XMMATRIX viewRel = XMMatrixMultiply(lightBasis, XMMatrixTranslation(snapX, snapY, snapZ));
+        const XMMATRIX proj = XMMatrixOrthographicLH(worldW, worldH, 1.0f, 4096.0f);
+        XMFLOAT4X4 vpRel{};
+        XMStoreFloat4x4(&vpRel, XMMatrixMultiply(viewRel, proj));
+
+        ShadowCascadeDesc d{};
+        d.cascadeIndex = ci;
+        d.viewProjRel = vpRel;
+        d.posAdjust = cam;
+        d.clampedPancake = true;
+        d.hasClipPlanes = true;
+        auto makePlane = [&](float nx, float ny, float nz, float dRel) {
+            const float len = std::hypot(nx, ny, nz);
+            const float dWorld = dRel - (nx * cam.x + ny * cam.y + nz * cam.z);
+            return XMFLOAT4{ nx / len, ny / len, nz / len, dWorld / len };
+        };
+        d.clipPlanes[0] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        d.clipPlanes[1] = makePlane(vpRel._14 - vpRel._13, vpRel._24 - vpRel._23, vpRel._34 - vpRel._33, vpRel._44 - vpRel._43);
+        d.clipPlanes[2] = makePlane(vpRel._14 + vpRel._11, vpRel._24 + vpRel._21, vpRel._34 + vpRel._31, vpRel._44 + vpRel._41);
+        d.clipPlanes[3] = makePlane(vpRel._14 - vpRel._11, vpRel._24 - vpRel._21, vpRel._34 - vpRel._31, vpRel._44 - vpRel._41);
+        d.clipPlanes[4] = makePlane(vpRel._14 - vpRel._12, vpRel._24 - vpRel._22, vpRel._34 - vpRel._32, vpRel._44 - vpRel._42);
+        d.clipPlanes[5] = makePlane(vpRel._14 + vpRel._12, vpRel._24 + vpRel._22, vpRel._34 + vpRel._32, vpRel._44 + vpRel._42);
+        d.viewport = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f };
+        d.scissorRect = { 0L, 0L, static_cast<LONG>(w), static_cast<LONG>(h) };
+        d.shadowDSV = dsv;
+        d.errorTexels = 1.0f;
+        d.enableVsmPageCache = vsm;
+        d.enableSwRaster = sw;
+        d.swMaxClusterExtentPx = 32.0f;
+        return d;
+    };
+
+    auto checkSliceParity = [&](const std::vector<float>& refD, const std::vector<float>& vsmD,
+                                UINT w, UINT h, float tol = 1e-4f) {
+        auto at = [&](const std::vector<float>& buf, UINT x, UINT y) {
+            return buf[static_cast<std::size_t>(y) * w + x];
+        };
+        std::uint32_t shadowed = 0u, interiorHoles = 0u, exteriorPhantoms = 0u, outliers = 0u, edgeTies = 0u;
+        for (UINT y = 1u; y + 1u < h; ++y) {
+            for (UINT x = 1u; x + 1u < w; ++x) {
+                const float rz = at(refD, x, y);
+                const float vz = at(vsmD, x, y);
+                const bool refHit = (rz < 1.0f);
+                const bool vsmHit = (vz < 1.0f);
+                if (refHit) ++shadowed;
+                if (refHit && vsmHit) {
+                    if (std::fabs(vz - rz) > tol) ++outliers;
+                } else if (refHit != vsmHit) {
+                    bool allSame = true;
+                    for (int dy = -1; dy <= 1 && allSame; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const bool nHit = at(refD, static_cast<UINT>(int(x) + dx),
+                                                 static_cast<UINT>(int(y) + dy)) < 1.0f;
+                            if (nHit != refHit) { allSame = false; break; }
+                        }
+                    }
+                    if (allSame) {
+                        if (refHit) ++interiorHoles;
+                        else ++exteriorPhantoms;
+                    } else {
+                        ++edgeTies;
+                    }
+                }
+            }
+        }
+        CHECK(shadowed > 1500u);
+        CHECK(interiorHoles == 0u);
+        CHECK(exteriorPhantoms == 0u);
+        CHECK(outliers == 0u);
+        CHECK(edgeTies <= 16u);
+    };
+
+    const XMFLOAT3 sunDir{ -0.25f, 0.15f, -0.95f };
+    const XMFLOAT3 cam0{ 0.0f, 0.0f, 200.0f };
+    const std::array<float, 4> widths{ 1024.0f, 3072.0f, 8192.0f, 20480.0f };
+
+    DepthArrayTarget refArr, vsmArr;
+    refArr.Create(dev, 2048u, 2048u, 4u);
+    vsmArr.Create(dev, 2048u, 2048u, 4u);
+
+    // ---- 1. Single-view 2048x2048 VSM-Lite lifecycle (cold -> stationary -> diagonal pan -> eviction -> combined -> sun turn -> SW honesty) ----
+    {
+        vsmBatcher.InvalidateVsmCache();
+
+        // 1a. Cold populate (2048x2048, 16x16 grid of 128x128 pages) + SW raster honesty (stays off at 2048!)
+        refArr.ClearSlice(ctx, 0u);
+        vsmArr.ClearSlice(ctx, 0u);
+        auto dRef0 = makeDescWH(0u, 2048u, 2048u, widths[1], cam0, sunDir, refArr.dsvs[0].Get(), false);
+        auto dVsm0 = makeDescWH(0u, 2048u, 2048u, widths[1], cam0, sunDir, vsmArr.dsvs[0].Get(), true, /*sw=*/true);
+        ShadowCascadeStats sCold{};
+        REQUIRE(refBatcher.RenderCascade(dRef0, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsm0, &sCold));
+        CHECK(sCold.valid);
+        CHECK(sCold.overflowFlags == 0u);
+        CHECK(sCold.vsmDirtyPages == 256u);
+        CHECK(sCold.vsmCachedPages == 0u);
+        CHECK_FALSE(sCold.vsmCacheHit);
+        CHECK(sCold.swChunks == 0u);
+        CHECK(sCold.swTris == 0u);
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // 1b. Stationary 0-dirty-page skip (1 composite draw, 0 compute dispatches, exact parity!)
+        vsmArr.ClearSlice(ctx, 0u);
+        ShadowCascadeStats sHit{};
+        REQUIRE(vsmBatcher.RenderCascade(dVsm0, &sHit));
+        CHECK(sHit.valid);
+        CHECK(sHit.vsmCacheHit);
+        CHECK(sHit.vsmDirtyPages == 0u);
+        CHECK(sHit.vsmCachedPages == 256u);
+        CHECK(sHit.indirectDraws == 1u);
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // 1c. Dynamic actor depth preservation on 2048x2048 (close depth 0.05f stays untouched!)
+        vsmArr.ClearSlice(ctx, 0u, 0.05f);
+        REQUIRE(vsmBatcher.RenderCascade(dVsm0, nullptr));
+        const auto dynD = vsmArr.ReadSlice(ctx, 0u);
+        std::uint32_t clobbered = 0u;
+        for (float z : dynD) {
+            if (z > 0.05001f) ++clobbered;
+        }
+        CHECK(clobbered == 0u);
+
+        // 1d. Diagonal pan across 3 frames on 2048x2048 (exact border strip invalidation + 128x128 page math)
+        XMFLOAT3 camCur = cam0;
+        for (int step = 1; step <= 3; ++step) {
+            camCur = { cam0.x + step * 48.0f, cam0.y + step * 30.0f, cam0.z };
+            refArr.ClearSlice(ctx, 0u);
+            vsmArr.ClearSlice(ctx, 0u);
+            auto dRefP = makeDescWH(0u, 2048u, 2048u, widths[1], camCur, sunDir, refArr.dsvs[0].Get(), false);
+            auto dVsmP = makeDescWH(0u, 2048u, 2048u, widths[1], camCur, sunDir, vsmArr.dsvs[0].Get(), true);
+            ShadowCascadeStats sPan{};
+            REQUIRE(refBatcher.RenderCascade(dRefP, nullptr));
+            REQUIRE(vsmBatcher.RenderCascade(dVsmP, &sPan));
+            CHECK(sPan.valid);
+            CHECK(sPan.overflowFlags == 0u);
+            CHECK_FALSE(sPan.vsmCacheHit);
+            CHECK(sPan.vsmDirtyPages > 0u);
+            CHECK(sPan.vsmDirtyPages < 64u); // small pan exposes only a narrow L-strip of 128x128-equivalent pages!
+            CHECK(sPan.vsmCachedPages > 192u);
+            checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+        }
+
+        // 1e. Dynamic sphere dirty page invalidation on 2048x2048 (evict center sphere -> localized 128x128 pages!)
+        REQUIRE(refBatcher.SetInstanceHidden(12u, true));
+        REQUIRE(vsmBatcher.SetInstanceHidden(12u, true));
+        refArr.ClearSlice(ctx, 0u);
+        vsmArr.ClearSlice(ctx, 0u);
+        auto dRefE = makeDescWH(0u, 2048u, 2048u, widths[1], camCur, sunDir, refArr.dsvs[0].Get(), false);
+        auto dVsmE = makeDescWH(0u, 2048u, 2048u, widths[1], camCur, sunDir, vsmArr.dsvs[0].Get(), true);
+        ShadowCascadeStats sEvict{};
+        REQUIRE(refBatcher.RenderCascade(dRefE, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsmE, &sEvict));
+        CHECK(sEvict.valid);
+        CHECK_FALSE(sEvict.vsmCacheHit);
+        CHECK(sEvict.vsmDirtyPages > 0u);
+        CHECK(sEvict.vsmDirtyPages < 32u); // strictly localized 128x128 pages!
+        CHECK(sEvict.vsmCachedPages > 224u);
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // 1f. Combined pan + un-hide eviction on the same 2048x2048 frame (exercises shift-carry + PSShadowVsmShift >> 7!)
+        REQUIRE(refBatcher.SetInstanceHidden(12u, false));
+        REQUIRE(vsmBatcher.SetInstanceHidden(12u, false));
+        const XMFLOAT3 camComb{ camCur.x + 60.0f, camCur.y - 36.0f, camCur.z };
+        refArr.ClearSlice(ctx, 0u);
+        vsmArr.ClearSlice(ctx, 0u);
+        auto dRefC = makeDescWH(0u, 2048u, 2048u, widths[1], camComb, sunDir, refArr.dsvs[0].Get(), false);
+        auto dVsmC = makeDescWH(0u, 2048u, 2048u, widths[1], camComb, sunDir, vsmArr.dsvs[0].Get(), true);
+        ShadowCascadeStats sComb{};
+        REQUIRE(refBatcher.RenderCascade(dRefC, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsmC, &sComb));
+        CHECK(sComb.valid);
+        CHECK(sComb.vsmDirtyPages > 0u);
+        CHECK(sComb.vsmDirtyPages < 96u);
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // 1g. Sun rotation -> direct-to-atlas bypass (3 draws, no composite), then settled repopulate -> hit!
+        const XMFLOAT3 sunRot{ -0.45f, 0.35f, -0.82f };
+        refArr.ClearSlice(ctx, 0u);
+        vsmArr.ClearSlice(ctx, 0u);
+        auto dRefR = makeDescWH(0u, 2048u, 2048u, widths[1], camComb, sunRot, refArr.dsvs[0].Get(), false);
+        auto dVsmR = makeDescWH(0u, 2048u, 2048u, widths[1], camComb, sunRot, vsmArr.dsvs[0].Get(), true);
+        ShadowCascadeStats sRot{}, sRepop{}, sRotHit{};
+        REQUIRE(refBatcher.RenderCascade(dRefR, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsmR, &sRot));
+        CHECK(sRot.vsmDirtyPages == 256u);
+        CHECK_FALSE(sRot.vsmCacheHit);
+        CHECK(sRot.indirectDraws == 3u); // bypassed VSM composite while sun rotated
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+        vsmArr.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dVsmR, &sRepop));
+        CHECK(sRepop.vsmDirtyPages == 256u);
+        vsmArr.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dVsmR, &sRotHit));
+        CHECK(sRotHit.vsmCacheHit);
+        CHECK(sRotHit.vsmDirtyPages == 0u);
+        CHECK(sRotHit.indirectDraws == 1u);
+        checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+    }
+
+    // ---- 2. Multi-View 4-Cascade 2048x2048 VSM-Lite (cold -> 0-dispatch stationary -> diagonal pan -> partial eviction) ----
+    {
+        vsmBatcher.InvalidateVsmCache();
+        auto build4 = [&](XMFLOAT3 cam, const DepthArrayTarget& tgt, bool vsm) {
+            std::array<ShadowCascadeDesc, 4> d{};
+            for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+                d[ci] = makeDescWH(ci, 2048u, 2048u, widths[ci], cam, sunDir, tgt.dsvs[ci].Get(), vsm);
+            }
+            return d;
+        };
+
+        // 2a. Cold 4-cascade 2048x2048 MV VSM
+        refArr.ClearAll(ctx);
+        vsmArr.ClearAll(ctx);
+        auto refD0 = build4(cam0, refArr, false);
+        auto mvD0 = build4(cam0, vsmArr, true);
+        std::array<ShadowCascadeStats, 4> mvSt0{};
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) REQUIRE(refBatcher.RenderCascade(refD0[ci], nullptr));
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvD0, mvSt0));
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            CHECK(mvSt0[ci].valid);
+            CHECK(mvSt0[ci].overflowFlags == 0u);
+            CHECK(mvSt0[ci].vsmDirtyPages == 256u);
+            CHECK_FALSE(mvSt0[ci].vsmCacheHit);
+            checkSliceParity(refArr.ReadSlice(ctx, ci), vsmArr.ReadSlice(ctx, ci), 2048u, 2048u);
+        }
+
+        // 2b. Stationary 4-cascade 2048x2048 MV VSM -> ALL 4 cache hits (0 compute dispatches!)
+        vsmArr.ClearAll(ctx);
+        std::array<ShadowCascadeStats, 4> mvSt1{};
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvD0, mvSt1));
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            CHECK(mvSt1[ci].valid);
+            CHECK(mvSt1[ci].vsmCacheHit);
+            CHECK(mvSt1[ci].vsmDirtyPages == 0u);
+            CHECK(mvSt1[ci].vsmCachedPages == 256u);
+            CHECK(mvSt1[ci].indirectDraws == 1u);
+            checkSliceParity(refArr.ReadSlice(ctx, ci), vsmArr.ReadSlice(ctx, ci), 2048u, 2048u);
+        }
+
+        // 2c. Diagonal pan across all 4 2048x2048 cascades
+        const XMFLOAT3 camPan{ cam0.x + 48.0f, cam0.y + 30.0f, cam0.z };
+        refArr.ClearAll(ctx);
+        vsmArr.ClearAll(ctx);
+        auto refDP = build4(camPan, refArr, false);
+        auto mvDP = build4(camPan, vsmArr, true);
+        std::array<ShadowCascadeStats, 4> mvStP{};
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) REQUIRE(refBatcher.RenderCascade(refDP[ci], nullptr));
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvDP, mvStP));
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            CHECK(mvStP[ci].valid);
+            CHECK(mvStP[ci].overflowFlags == 0u);
+            CHECK(mvStP[ci].vsmDirtyPages > 0u);
+            CHECK(mvStP[ci].vsmDirtyPages < 128u);
+            checkSliceParity(refArr.ReadSlice(ctx, ci), vsmArr.ReadSlice(ctx, ci), 2048u, 2048u);
+        }
+
+        // 2d. Localized outer-caster eviction (instance 0 at (-840,-840,200)): C0 stays stationary hit, C2 updates dirty 128x128 pages!
+        REQUIRE(refBatcher.SetInstanceHidden(0u, true));
+        REQUIRE(vsmBatcher.SetInstanceHidden(0u, true));
+        refArr.ClearAll(ctx);
+        vsmArr.ClearAll(ctx);
+        std::array<ShadowCascadeStats, 4> mvStE{};
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) REQUIRE(refBatcher.RenderCascade(refDP[ci], nullptr));
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvDP, mvStE));
+        CHECK(mvStE[0].vsmCacheHit);
+        CHECK_FALSE(mvStE[2].vsmCacheHit);
+        CHECK(mvStE[2].vsmDirtyPages > 0u);
+        CHECK(mvStE[2].vsmDirtyPages < 64u);
+        for (std::uint32_t ci = 0; ci < 4u; ++ci) {
+            checkSliceParity(refArr.ReadSlice(ctx, ci), vsmArr.ReadSlice(ctx, ci), 2048u, 2048u);
+        }
+        REQUIRE(refBatcher.SetInstanceHidden(0u, false));
+        REQUIRE(vsmBatcher.SetInstanceHidden(0u, false));
+    }
+
+    // ---- 3. Mixed-size Multi-View VSM pan (2048x2048 + 1024x1024 -> EnsureVsmScratch safety) & asymmetric 2048x1024 ----
+    {
+        vsmBatcher.InvalidateVsmCache();
+        DepthArrayTarget ref1024, vsm1024, refRect, vsmRect;
+        ref1024.Create(dev, 1024u, 1024u, 1u);
+        vsm1024.Create(dev, 1024u, 1024u, 1u);
+        refRect.Create(dev, 2048u, 1024u, 1u);
+        vsmRect.Create(dev, 2048u, 1024u, 1u);
+
+        // Mixed-size MV: cascade 0 = 2048x2048, cascade 1 = 1024x1024, cold -> pan!
+        for (int f = 0; f < 2; ++f) {
+            const XMFLOAT3 camF{ cam0.x + f * 48.0f, cam0.y + f * 24.0f, cam0.z };
+            refArr.ClearSlice(ctx, 0u);
+            vsmArr.ClearSlice(ctx, 0u);
+            ref1024.ClearSlice(ctx, 0u);
+            vsm1024.ClearSlice(ctx, 0u);
+            auto r0 = makeDescWH(0u, 2048u, 2048u, widths[1], camF, sunDir, refArr.dsvs[0].Get(), false);
+            auto r1 = makeDescWH(1u, 1024u, 1024u, widths[2], camF, sunDir, ref1024.dsvs[0].Get(), false);
+            std::array<ShadowCascadeDesc, 2> mvMixed{
+                makeDescWH(0u, 2048u, 2048u, widths[1], camF, sunDir, vsmArr.dsvs[0].Get(), true),
+                makeDescWH(1u, 1024u, 1024u, widths[2], camF, sunDir, vsm1024.dsvs[0].Get(), true)
+            };
+            std::array<ShadowCascadeStats, 2> stMixed{};
+            REQUIRE(refBatcher.RenderCascade(r0, nullptr));
+            REQUIRE(refBatcher.RenderCascade(r1, nullptr));
+            REQUIRE(vsmBatcher.RenderCascadesMultiView(mvMixed, stMixed));
+            if (f == 1) {
+                CHECK(stMixed[0].vsmDirtyPages > 0u);
+                CHECK(stMixed[0].vsmDirtyPages < 128u);
+                CHECK(stMixed[1].vsmDirtyPages > 0u);
+                CHECK(stMixed[1].vsmDirtyPages < 128u);
+            }
+            checkSliceParity(refArr.ReadSlice(ctx, 0u), vsmArr.ReadSlice(ctx, 0u), 2048u, 2048u);
+            checkSliceParity(ref1024.ReadSlice(ctx, 0u), vsm1024.ReadSlice(ctx, 0u), 1024u, 1024u);
+        }
+
+        // Asymmetric 2048x1024 (128x64 pages: shiftX=7, shiftY=6): cold -> stationary hit -> eviction!
+        vsmBatcher.InvalidateVsmCache();
+        refRect.ClearSlice(ctx, 0u);
+        vsmRect.ClearSlice(ctx, 0u);
+        auto dRefRect = makeDescWH(0u, 2048u, 1024u, widths[1], cam0, sunDir, refRect.dsvs[0].Get(), false);
+        auto dVsmRect = makeDescWH(0u, 2048u, 1024u, widths[1], cam0, sunDir, vsmRect.dsvs[0].Get(), true);
+        ShadowCascadeStats sRCold{}, sRHit{}, sREvict{};
+        REQUIRE(refBatcher.RenderCascade(dRefRect, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsmRect, &sRCold));
+        CHECK(sRCold.vsmDirtyPages == 256u);
+        checkSliceParity(refRect.ReadSlice(ctx, 0u), vsmRect.ReadSlice(ctx, 0u), 2048u, 1024u);
+
+        vsmRect.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dVsmRect, &sRHit));
+        CHECK(sRHit.vsmCacheHit);
+        CHECK(sRHit.vsmDirtyPages == 0u);
+        checkSliceParity(refRect.ReadSlice(ctx, 0u), vsmRect.ReadSlice(ctx, 0u), 2048u, 1024u);
+
+        REQUIRE(refBatcher.SetInstanceHidden(12u, true));
+        REQUIRE(vsmBatcher.SetInstanceHidden(12u, true));
+        refRect.ClearSlice(ctx, 0u);
+        vsmRect.ClearSlice(ctx, 0u);
+        REQUIRE(refBatcher.RenderCascade(dRefRect, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dVsmRect, &sREvict));
+        CHECK_FALSE(sREvict.vsmCacheHit);
+        CHECK(sREvict.vsmDirtyPages > 0u);
+        CHECK(sREvict.vsmDirtyPages < 64u);
+        checkSliceParity(refRect.ReadSlice(ctx, 0u), vsmRect.ReadSlice(ctx, 0u), 2048u, 1024u);
+        REQUIRE(refBatcher.SetInstanceHidden(12u, false));
+        REQUIRE(vsmBatcher.SetInstanceHidden(12u, false));
+    }
+
+    // ---- 4. >2048 (4096x4096) gracefully falls back to Cluster-DAG without enabling VSM cache ----
+    {
+        vsmBatcher.InvalidateVsmCache();
+        DepthArrayTarget tgt4k;
+        tgt4k.Create(dev, 4096u, 4096u, 1u);
+        auto d4k = makeDescWH(0u, 4096u, 4096u, widths[1], cam0, sunDir, tgt4k.dsvs[0].Get(), true);
+        ShadowCascadeStats s4k0{}, s4k1{};
+        tgt4k.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(d4k, &s4k0));
+        tgt4k.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(d4k, &s4k1));
+        CHECK(s4k1.valid);
+        CHECK(s4k1.overflowFlags == 0u);
+        CHECK_FALSE(s4k1.vsmCacheHit);
+        CHECK(s4k1.opaqueTris > 0u);
+    }
+
+    // ---- 5. Forced VSM scratch allocation failure during pan: safe fallback & zero stale shadow ----
+    {
+        // Single-view 2048x2048: populate -> pan with forced scratch failure -> stop camera -> recover.
+        vsmBatcher.InvalidateVsmCache();
+        DepthArrayTarget refFailTgt, vsmFailTgt;
+        refFailTgt.Create(dev, 2048u, 2048u, 1u);
+        vsmFailTgt.Create(dev, 2048u, 2048u, 1u);
+        const DirectX::XMFLOAT3 camPanFail{ cam0.x + 128.0f, cam0.y + 64.0f, cam0.z };
+        auto dFailCold = makeDescWH(0u, 2048u, 2048u, widths[1], cam0, sunDir, vsmFailTgt.dsvs[0].Get(), true);
+        auto dFailPanRef = makeDescWH(0u, 2048u, 2048u, widths[1], camPanFail, sunDir, refFailTgt.dsvs[0].Get(), false);
+        auto dFailPanVsm = makeDescWH(0u, 2048u, 2048u, widths[1], camPanFail, sunDir, vsmFailTgt.dsvs[0].Get(), true);
+        ShadowCascadeStats sCold{}, sFailPan{}, sAfterFail{}, sRecovered{};
+        vsmFailTgt.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dFailCold, &sCold));
+        CHECK(sCold.vsmDirtyPages == 256u);
+
+        vsmBatcher.SetForceVsmScratchFailureForTests(true);
+        refFailTgt.ClearSlice(ctx, 0u);
+        vsmFailTgt.ClearSlice(ctx, 0u);
+        REQUIRE(refBatcher.RenderCascade(dFailPanRef, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dFailPanVsm, &sFailPan));
+        CHECK_FALSE(sFailPan.vsmCacheHit);
+        checkSliceParity(refFailTgt.ReadSlice(ctx, 0u), vsmFailTgt.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // Camera stops on the next frame: must NOT composite stale unshifted cache; must cold-redraw!
+        vsmBatcher.SetForceVsmScratchFailureForTests(false);
+        vsmFailTgt.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dFailPanVsm, &sAfterFail));
+        CHECK_FALSE(sAfterFail.vsmCacheHit);
+        CHECK(sAfterFail.vsmDirtyPages == 256u);
+        checkSliceParity(refFailTgt.ReadSlice(ctx, 0u), vsmFailTgt.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // Subsequent stationary frame cleanly resumes VSM cache hit.
+        vsmFailTgt.ClearSlice(ctx, 0u);
+        REQUIRE(vsmBatcher.RenderCascade(dFailPanVsm, &sRecovered));
+        CHECK(sRecovered.vsmCacheHit);
+        CHECK(sRecovered.vsmDirtyPages == 0u);
+        checkSliceParity(refFailTgt.ReadSlice(ctx, 0u), vsmFailTgt.ReadSlice(ctx, 0u), 2048u, 2048u);
+
+        // Multi-view 4x 2048x2048: populate -> pan with forced scratch failure -> all 4 cascades still draw!
+        vsmBatcher.InvalidateVsmCache();
+        DepthArrayTarget refMvFail, vsmMvFail;
+        refMvFail.Create(dev, 2048u, 2048u, 4u);
+        vsmMvFail.Create(dev, 2048u, 2048u, 4u);
+        std::array<ShadowCascadeDesc, 4> mvCold{}, mvPanRef{}, mvPanVsm{};
+        for (std::uint32_t c = 0; c < 4u; ++c) {
+            mvCold[c] = makeDescWH(c, 2048u, 2048u, widths[c], cam0, sunDir, vsmMvFail.dsvs[c].Get(), true);
+            mvPanRef[c] = makeDescWH(c, 2048u, 2048u, widths[c], camPanFail, sunDir, refMvFail.dsvs[c].Get(), false);
+            mvPanVsm[c] = makeDescWH(c, 2048u, 2048u, widths[c], camPanFail, sunDir, vsmMvFail.dsvs[c].Get(), true);
+        }
+        std::array<ShadowCascadeStats, 4> stCold{}, stFail{}, stRecov{};
+        vsmMvFail.ClearAll(ctx);
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvCold, stCold));
+
+        vsmBatcher.SetForceVsmScratchFailureForTests(true);
+        refMvFail.ClearAll(ctx);
+        vsmMvFail.ClearAll(ctx);
+        REQUIRE(refBatcher.RenderCascadesMultiView(mvPanRef));
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvPanVsm, stFail));
+        for (std::uint32_t c = 0; c < 4u; ++c) {
+            CHECK_FALSE(stFail[c].vsmCacheHit);
+            checkSliceParity(refMvFail.ReadSlice(ctx, c), vsmMvFail.ReadSlice(ctx, c), 2048u, 2048u);
+        }
+        vsmBatcher.SetForceVsmScratchFailureForTests(false);
+        vsmMvFail.ClearAll(ctx);
+        REQUIRE(vsmBatcher.RenderCascadesMultiView(mvPanVsm, stRecov));
+        for (std::uint32_t c = 0; c < 4u; ++c) {
+            CHECK_FALSE(stRecov[c].vsmCacheHit);
+            CHECK(stRecov[c].vsmDirtyPages == 256u);
+            checkSliceParity(refMvFail.ReadSlice(ctx, c), vsmMvFail.ReadSlice(ctx, c), 2048u, 2048u);
+        }
+    }
+
+    RequireCleanDebugLayer(g, "vsm-2048");
+}

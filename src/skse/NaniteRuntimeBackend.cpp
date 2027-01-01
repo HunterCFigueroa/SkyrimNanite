@@ -227,6 +227,7 @@ struct NaniteRuntimeBackend::ExteriorUpload {
     std::shared_ptr<const viewer::DiskBackingStore> disk;
     std::shared_ptr<const world::ParentCatalog> catalog;
     std::shared_ptr<const world::EmittanceCatalog> emittance;
+    std::shared_ptr<const NativeLodTileCoverage> tileCoverage;
     std::shared_ptr<const pipeline::ProfileSources> sources;
     std::vector<pipeline::ProfileSources::Entry> files;
 
@@ -730,6 +731,8 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     resumedReady_ = false;
     shadowReady_.store(false);
     requestedWorld_ = uploadedWorld_ = 0;
+    requestedEditorId_.clear();
+    tileCoverage_.reset();
     upload_.reset();
     parents_.reset();
     handoff_ = {};
@@ -903,6 +906,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     sourceCatalog_.reset();
     spins_ = {};
     upload_.reset();
+    tileCoverage_.reset();
     emittance_.reset();
     atlasSlices_.clear();
     if (!initialized_) return;
@@ -946,8 +950,10 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     lastParityMask_ = 0xFFFFFFFFu;
     uploadedWorld_ = 0;
     parents_.reset();
+    tileCoverage_.reset();
     emittance_.reset();
     requestedWorld_ = id;
+    requestedEditorId_ = editorId;
     try {
         if (suspend)
             spdlog::info("[ExteriorCache] suspended {:08X} for interior", upload_->worldId);
@@ -983,7 +989,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
     const bool halfOpaque = settings.geometryPoolMB && settings.halfTextures == Config::HalfTextures::SmallCards &&
                             smallCard;
     const bool keepWhitelistFull = halfOpaque && settings.activeCellWhitelist && !streamedMaterialsEffective;
-    auto load = [this, generation, id, dir, settings, streamedMaterialsAtStart, streamedMaterialsEffective,
+    auto load = [this, generation, id, editorId = requestedEditorId_, dir, settings, streamedMaterialsAtStart, streamedMaterialsEffective,
                  smallCard, halfOpaque, keepWhitelistFull,
                  season = season_, suspended = std::move(suspended)](std::stop_token stop)
         -> std::unique_ptr<Dataset> {
@@ -1050,6 +1056,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                         dataset->scene.parents = std::make_shared<const world::ParentCatalog>(*suspended->catalog);
                     if (suspended->emittance)
                         dataset->scene.emittance = suspended->emittance;
+                    dataset->tileCoverage = suspended->tileCoverage;
                     dataset->loadMs = verifyMs;
                     return dataset;
                 }
@@ -1070,6 +1077,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                     dataset->scene.parents = std::make_shared<const world::ParentCatalog>(*suspended->catalog);
                 if (suspended->emittance)
                     dataset->scene.emittance = suspended->emittance;
+                dataset->tileCoverage = suspended->tileCoverage;
                 dataset->loadMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - start).count();
                 return dataset;
@@ -1089,6 +1097,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             if (ok) {
                 std::ifstream cityReport(dir / "city-buildings.txt");
                 dataset->spins = BindSpins(id, dataset->scene.instances, dynamicLod_, &cityReport);
+                dataset->tileCoverage = BuildNativeLodTileCoverageFromScene(id, editorId, dataset->scene);
             }
             if (ok && checkedOrder && *checkedOrder != dataset->scene.loadOrderHash) {
                 ok = false;
@@ -1387,6 +1396,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             upload->disk = dataset->scene.diskStore;
             upload->catalog = dataset->scene.parents;
             upload->emittance = dataset->scene.emittance;
+            upload->tileCoverage = dataset->tileCoverage;
             upload->sources = std::move(loadedSources);
             upload->files = upload->Snapshot(stop, started);
             if (stop.stop_requested()) return {};
@@ -1659,6 +1669,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         uploadedKeepWhitelistFull_ = dataset->upload->settings.keepWhitelistFull;
         parents_ = std::move(dataset->scene.parents);
         emittance_ = std::move(dataset->scene.emittance);
+        tileCoverage_ = std::move(dataset->tileCoverage);
         upload_ = std::move(dataset->upload);
         if (!settings.UsesPrewarm()) {
             ready_.store(true);
@@ -1770,6 +1781,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         streamedMaterialsMountFailed_ = true;
     parents_ = std::move(dataset->scene.parents);
     emittance_ = std::move(dataset->scene.emittance);
+    tileCoverage_ = std::move(dataset->tileCoverage);
     ++completedUploads_;
     if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings, streamedMaterialsAtStart_,
                                                     EffectiveStreamedMaterials(settings), smallCard_))
@@ -1896,6 +1908,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     renderer_.SetGrassLod(frame.settings.enableGrassLod);
     renderer_.SetFoliageColorAdjust(frame.settings.grassBrightness, frame.settings.grassSaturation,
                                      frame.settings.treeBrightness, frame.settings.treeSaturation);
+    renderer_.SetObjectColorAdjust(frame.settings.objectBrightness, frame.settings.objectSaturation);
     renderer_.SetMaterialDetail(frame.settings.enableDistantNormals, frame.settings.enableDirectionalSnow,
                                 frame.settings.opaqueDetail, frame.settings.directionalSnowStrength,
                                 frame.settings.treeCanopyFadeDistance);
@@ -2434,6 +2447,8 @@ void NaniteRuntimeBackend::OnShutdown() {
     renderer_.Shutdown();
     initialized_ = false;
     requestedWorld_ = uploadedWorld_ = 0;
+    requestedEditorId_.clear();
+    tileCoverage_.reset();
     lastWasWorldMap_ = false;
     worldMapLogged_ = false;
     worldMapStatsLogged_ = false;

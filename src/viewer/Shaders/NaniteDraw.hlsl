@@ -65,6 +65,7 @@ StructuredBuffer<InstanceBounds> Bounds      : register(t8);
 // procedural material also has slice zero but keeps its vertex colour.
 #define MATERIAL_MISSING_DIFFUSE 1024u
 #define DRAW_MISSING_DIFFUSE 0x20000u
+#define DRAW_DISTANT_OBJECT  0x40000u
 #include "NaniteDiffuse.hlsli"
 Texture2DArray<float4> GlowAtlas : register(t9);
 Texture2DArray<float4> NormalAtlas : register(t12);
@@ -136,26 +137,36 @@ float2 CanopyLighting(NaniteInstance inst, uint packed, float density, bool isLe
     const float3 wq = float3(dot(inst.world0.xyz, q), dot(inst.world1.xyz, q), dot(inst.world2.xyz, q));
     const float invScale = rsqrt(max(dot(inst.world0.xyz, inst.world0.xyz), 1e-8f));
     const float3 wqUnit = wq * invScale;
+    float2 result = float2(1.0f, 1.0f);
     if (isLeaf)
     {
-        const float3 wqSoft = float3(wqUnit.xy, wqUnit.z * 0.45f);
+        // Narrow upper conical spires (pine treetops) taper inward well inside the wide lower-bough
+        // AABB with no canopy above or beside them; broad deciduous upper rims keep full horizontal
+        // self-shadowing, and mid/lower crown and inner core stay unchanged.
+        const float spire = smoothstep(0.30f, 0.90f, q.z) * (1.0f - smoothstep(0.25f, 0.65f, length(q.xy)));
+        const float3 wqSoft = float3(wqUnit.xy, wqUnit.z * lerp(0.45f, 1.0f, spire));
         const float sunSide = dot(wqSoft * rsqrt(dot(wqSoft, wqSoft) + 0.25f), SunDir);
         const float sunRamp = saturate(sunSide * 0.65f + 0.55f);
-        const float dirShadow = lerp(1.0f, lerp(0.28f, 1.0f, sunRamp), density * 0.85f);
-        const float outer = saturate(length(float3(q.xy, max(0.0f, q.z))));
+        float dirShadow = lerp(1.0f, lerp(0.28f, 1.0f, sunRamp), density * 0.85f);
+        dirShadow = lerp(dirShadow, 1.0f, spire * saturate(SunDir.z * 4.0f) * 0.65f);
+        const float outer = saturate(length(float3(q.xy, max(0.0f, q.z) * (1.0f + 0.45f * spire))));
         const float coreOcc = density * saturate((1.0f - outer) * (1.0f - 0.35f * height));
-        return float2(clamp((1.0f - coreOcc * 0.56f) * dirShadow, 0.18f, 1.0f),
-                      clamp(1.0f - coreOcc * 0.38f, 0.62f, 1.0f));
+        result = float2(clamp((1.0f - coreOcc * 0.56f) * dirShadow, 0.18f, 1.0f),
+                        clamp(1.0f - coreOcc * 0.38f, 0.62f, 1.0f));
     }
-    // Soften negative q.z on bare lower trunks without stripping forest/cliff cast-shadow cover.
-    const float3 barkWq = float3(wqUnit.xy, max(-0.25f, wqUnit.z) * 0.45f);
-    const float barkSunSide = dot(barkWq * rsqrt(dot(barkWq, barkWq) + 0.25f), SunDir);
-    const float barkSunRamp = saturate(barkSunSide * 0.65f + 0.55f);
-    const float barkDirShadow = lerp(1.0f, lerp(0.46f, 1.0f, barkSunRamp), density * 0.85f);
-    const float radial = saturate(length(q.xy));
-    const float barkCover = density * saturate(1.0f - radial * 0.65f - 0.18f * height);
-    return float2(clamp((1.0f - barkCover * 0.58f) * barkDirShadow, 0.16f, 0.95f),
-                  clamp(1.0f - barkCover * 0.40f, 0.56f, 0.95f));
+    else
+    {
+        // Soften negative q.z on bare lower trunks without stripping forest/cliff cast-shadow cover.
+        const float3 barkWq = float3(wqUnit.xy, max(-0.25f, wqUnit.z) * 0.45f);
+        const float barkSunSide = dot(barkWq * rsqrt(dot(barkWq, barkWq) + 0.25f), SunDir);
+        const float barkSunRamp = saturate(barkSunSide * 0.65f + 0.55f);
+        const float barkDirShadow = lerp(1.0f, lerp(0.46f, 1.0f, barkSunRamp), density * 0.85f);
+        const float radial = saturate(length(q.xy));
+        const float barkCover = density * saturate(1.0f - radial * 0.65f - 0.18f * height);
+        result = float2(clamp((1.0f - barkCover * 0.58f) * barkDirShadow, 0.16f, 0.95f),
+                        clamp(1.0f - barkCover * 0.40f, 0.56f, 0.95f));
+    }
+    return result;
 }
 
 #ifdef NANITE_RESOLVE
@@ -351,8 +362,13 @@ VSOut VSMain(uint vertexId : SV_VertexID)
         (MaterialFlags(material) & MATERIAL_FLAG_FOLIAGE))
         o.position = 0.f;
 #endif
-    // Bit 17 is free between the tree-leaf bit and the emittance index.
+    // Bits 17 and 18 are free between the tree-leaf bit (16) and the emittance index (24..31).
     if (MaterialFlags(material) & MATERIAL_MISSING_DIFFUSE) o.mat.z |= DRAW_MISSING_DIFFUSE;
+    const uint instCell = Bounds[instanceIndex].cellIndex;
+    const bool isLoadedCell = (instCell != NANITE_INVALID_CELL) &&
+        (((CellMask[instCell >> 5u] >> (instCell & 31u)) & 1u) == 0u);
+    if (!isTree && !isSwayTree && ((MaterialFlags(material) & MATERIAL_FLAG_FOLIAGE) == 0u) && !isLoadedCell)
+        o.mat.z |= DRAW_DISTANT_OBJECT;
     const float3 t = DecodeOctahedralSnorm16(v.octTangent);
 #if NANITE_INDEXED && NANITE_ALPHA_TEST
     // Pass the endpoints through unused high bits. No extra interpolator.
@@ -455,7 +471,7 @@ float3 StaticIrradiance(float3 pos, float3 n)
 }
 
 float3 ShadeLit(float3 albedo, float3 n, float3 worldPos, float canopySun, float canopyAmbient, bool isTreeLeaf,
-                float3 emission, float highlight)
+                bool isDistantObject, float3 emission, float highlight)
 {
     const float terrain = TerrainLight(worldPos);
     // Leaf atlas sheets pack bare brown twigs alongside green needles; damp desaturated twig
@@ -472,6 +488,8 @@ float3 ShadeLit(float3 albedo, float3 n, float3 worldPos, float canopySun, float
     float3 litAlbedo = albedo * lerp(float3(1.0f, 1.0f, 1.0f), float3(0.950f, 1.030f, 1.000f), isGreenNeedle);
     if (isTreeLeaf)
         litAlbedo = AdjustFoliageColor(litAlbedo, FoliageColorAdjust.x, FoliageColorAdjust.y);
+    else if (isDistantObject)
+        litAlbedo = AdjustFoliageColor(litAlbedo, ObjectColorAdjust.x, ObjectColorAdjust.y);
     const float effSun = canopySun * lerp(1.0f, 0.52f, isWoodTwig);
     const float rawNdl = dot(n, SunDir);
     // Lift deeply shadowed, back-facing crown interiors under strong sun without
@@ -1043,11 +1061,14 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         spec = UnpackHalf2(input.surfaceGloss);
     spec.x *= bareSurface;
 #endif
+    const bool distantObject = (input.mat.z & DRAW_DISTANT_OBJECT) != 0u;
     // The cooked strength already includes the mean gloss of the normal sheet.
     const float gloss = saturate(spec.x);
     PSOut material;
-    // Class in A: solid objects = 1.0 (255), treeLeaf = 248/255, landscape = 242/255, grass < 0.9.
-    material.albedo = float4(saturate(authored), treeLeaf ? (248.0f / 255.0f) : 1.0f);
+    // Class in A: distant non-foliage objects = 1.0 (255), non-distant/tree-trunk/foliage solid = 252/255,
+    // treeLeaf = 248/255, landscape = 242/255, grass < 0.9.
+    material.albedo = float4(saturate(authored),
+                             treeLeaf ? (248.0f / 255.0f) : (distantObject ? 1.0f : (252.0f / 255.0f)));
     material.normals = float4(EncodeOctahedral(n), EncodeOctahedral(vertexNormal));
     material.emission = float4(windowEmission, 0.0f);
     material.vertex = float4(saturate(input.albedo.rgb), gloss);
@@ -1059,8 +1080,9 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 #endif
     return material;
 #else
+    const bool distantObject = (input.mat.z & DRAW_DISTANT_OBJECT) != 0u;
 #if NANITE_LIT_MAIN || NANITE_INSPECT
-    float3 color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
+    float3 color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, distantObject, windowEmission, highlight);
 #if defined(NANITE_RESOLVE) && !NANITE_INSPECT
     if (DebugMode == DEBUG_TRIANGLES)
         color = TriangleColor(visibleIds, dot(n, SunDir));
@@ -1093,7 +1115,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         break;
     case DEBUG_WIREFRAME:
     {
-        const float3 shaded = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
+        const float3 shaded = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, distantObject, windowEmission, highlight);
         const float3 d = fwidth(input.bary);
         const float3 a = smoothstep(float3(0.0f, 0.0f, 0.0f), d * 1.25f, input.bary);
         const float edge = min(a.x, min(a.y, a.z));
@@ -1101,7 +1123,7 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         break;
     }
     default:
-        color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
+        color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, distantObject, windowEmission, highlight);
         break;
     }
 #endif

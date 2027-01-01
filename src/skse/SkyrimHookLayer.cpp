@@ -19,6 +19,7 @@
 #include "FrameBenchmark.h"
 #include "FrameHitch.h"
 #include "GrassHandoff.h"
+#include "NativeLodTileCoverage.h"
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
 #include "SessionDiagnostics.h"
@@ -48,10 +49,12 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <shared_mutex>
 #include <span>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
@@ -687,6 +690,8 @@ struct Runtime {
             if (preview.grassSaturation) frame.grassSaturation = *preview.grassSaturation;
             if (preview.treeBrightness) frame.treeBrightness = *preview.treeBrightness;
             if (preview.treeSaturation) frame.treeSaturation = *preview.treeSaturation;
+            if (preview.objectBrightness) frame.objectBrightness = *preview.objectBrightness;
+            if (preview.objectSaturation) frame.objectSaturation = *preview.objectSaturation;
             if (preview.treeSwayStrength) frame.treeSwayStrength = *preview.treeSwayStrength;
             if (preview.debugSplit) frame.debugSplit = *preview.debugSplit;
             if (preview.debugSplitFeatherPx) frame.debugSplitFeatherPx = *preview.debugSplitFeatherPx;
@@ -702,9 +707,193 @@ struct Runtime {
     std::string ngioWarning;
     bool inGameCookEnabled{true};
     LiveWorldCooker liveCook;
+    // Runs cache storage scans and explicit stale-build deletions off the render thread,
+    // publishing immutable inventory snapshots to DrawPanel without frame stalls.
+    class CacheStorageWorker {
+      public:
+        struct SnapshotData {
+            std::shared_ptr<const autocook::CacheInventory> inventory;
+            bool busy{};
+            bool cleaning{};
+            std::string message;
+        };
+        ~CacheStorageWorker() { Stop(); }
+        SnapshotData Snapshot() const {
+            std::scoped_lock lock(mu_);
+            return {inventory_, scanning_ || refreshPending_ || cleaning_ || pendingClean_.has_value(),
+                    cleaning_ || pendingClean_.has_value(), message_};
+        }
+        bool Cleaning() const {
+            std::scoped_lock lock(mu_);
+            return cleaning_ || pendingClean_.has_value();
+        }
+        void ClearMessage() {
+            std::scoped_lock lock(mu_);
+            message_.clear();
+        }
+        void SetMessage(std::string msg) {
+            std::scoped_lock lock(mu_);
+            message_ = std::move(msg);
+        }
+        void RequestRefresh(std::filesystem::path profile, std::filesystem::path activeCache,
+                            std::filesystem::path ini, std::filesystem::path own,
+                            std::string profileId, bool liveCookRunning, std::size_t seasonCount) {
+            std::scoped_lock lock(mu_);
+            if (stop_ || cleaning_ || pendingClean_.has_value()) return;
+            EnsureStartedLocked();
+            pendingRefresh_ = RefreshJob{std::move(profile), std::move(activeCache), std::move(ini),
+                                         std::move(own), std::move(profileId), liveCookRunning, seasonCount};
+            refreshPending_ = true;
+            cv_.notify_one();
+        }
+        bool RequestClean(std::filesystem::path profile, std::filesystem::path activeCache,
+                          std::filesystem::path ini, std::filesystem::path own,
+                          std::string profileId, std::vector<std::string> names,
+                          std::uint64_t snapshotToken, bool liveCookRunning, std::size_t seasonCount) {
+            std::scoped_lock lock(mu_);
+            if (stop_ || cleaning_ || pendingClean_.has_value()) return false;
+            EnsureStartedLocked();
+            pendingClean_ = CleanJob{std::move(profile), std::move(activeCache), std::move(ini),
+                                     std::move(own), std::move(profileId), std::move(names),
+                                     snapshotToken, liveCookRunning, seasonCount};
+            cleaning_ = true;
+            refreshPending_ = false;
+            message_.clear();
+            cv_.notify_one();
+            return true;
+        }
+        void Stop() {
+            std::thread toJoin;
+            {
+                std::scoped_lock lock(mu_);
+                stop_ = true;
+                refreshPending_ = false;
+                pendingClean_.reset();
+                toJoin = std::move(worker_);
+            }
+            cv_.notify_all();
+            if (toJoin.joinable()) toJoin.join();
+            std::scoped_lock lock(mu_);
+            stop_ = false;
+            scanning_ = false;
+            cleaning_ = false;
+            inventory_.reset();
+            message_.clear();
+        }
+
+      private:
+        struct RefreshJob {
+            std::filesystem::path profile, activeCache, ini, own;
+            std::string profileId;
+            bool liveCookRunning{};
+            std::size_t seasonCount{};
+        };
+        struct CleanJob {
+            std::filesystem::path profile, activeCache, ini, own;
+            std::string profileId;
+            std::vector<std::string> names;
+            std::uint64_t snapshotToken{};
+            bool liveCookRunning{};
+            std::size_t seasonCount{};
+        };
+        void EnsureStartedLocked() {
+            if (!worker_.joinable()) {
+                worker_ = std::thread([this] { Run(); });
+            }
+        }
+        void Run() {
+            for (;;) {
+                std::optional<CleanJob> cleanJob;
+                std::optional<RefreshJob> refreshJob;
+                {
+                    std::unique_lock lock(mu_);
+                    cv_.wait(lock, [this] { return stop_ || pendingClean_.has_value() || refreshPending_; });
+                    if (stop_) break;
+                    if (pendingClean_) {
+                        cleanJob = std::move(pendingClean_);
+                        pendingClean_.reset();
+                        cleaning_ = true;
+                        scanning_ = true;
+                        refreshPending_ = false;
+                    } else if (refreshPending_) {
+                        refreshJob = std::move(pendingRefresh_);
+                        refreshPending_ = false;
+                        scanning_ = true;
+                    }
+                }
+                if (cleanJob) {
+                    std::string msg;
+                    std::shared_ptr<const autocook::CacheInventory> fresh;
+                    try {
+                        const auto clean = autocook::CleanStaleCacheBuilds(
+                            cleanJob->profile, cleanJob->activeCache, cleanJob->profileId,
+                            cleanJob->names, cleanJob->snapshotToken, cleanJob->liveCookRunning);
+                        if (clean.ok) {
+                            msg = std::format("Removed {} old build{} (up to {} freed).",
+                                              clean.removedCount, clean.removedCount == 1 ? "" : "s",
+                                              autocook::FormatByteSize(clean.reclaimedBytes));
+                            spdlog::info("[Cache] {}", msg);
+                        } else {
+                            msg = clean.error;
+                            spdlog::warn("[Cache] Cleanup refused: {}", clean.error);
+                        }
+                    } catch (const std::exception& e) {
+                        msg = std::format("Cache cleanup error: {}", e.what());
+                        spdlog::warn("[Cache] {}", msg);
+                    }
+                    try {
+                        const auto cs = autocook::Settings::Load(cleanJob->ini, cleanJob->own);
+                        fresh = std::make_shared<const autocook::CacheInventory>(
+                            autocook::InspectCacheStorage(
+                                cleanJob->profile, cleanJob->activeCache, cs.detail, cleanJob->profileId,
+                                cleanJob->liveCookRunning, cleanJob->seasonCount, cs.virtualTerrain, cs.allWorlds));
+                    } catch (const std::exception& e) {
+                        spdlog::warn("[Cache] Post-cleanup refresh error: {}", e.what());
+                        if (msg.empty())
+                            msg = std::format("Could not refresh cache storage: {}", e.what());
+                    }
+                    std::scoped_lock lock(mu_);
+                    if (fresh) inventory_ = std::move(fresh);
+                    message_ = std::move(msg);
+                    cleaning_ = false;
+                    scanning_ = false;
+                } else if (refreshJob) {
+                    std::shared_ptr<const autocook::CacheInventory> fresh;
+                    std::string errMsg;
+                    try {
+                        const auto cs = autocook::Settings::Load(refreshJob->ini, refreshJob->own);
+                        fresh = std::make_shared<const autocook::CacheInventory>(
+                            autocook::InspectCacheStorage(
+                                refreshJob->profile, refreshJob->activeCache, cs.detail, refreshJob->profileId,
+                                refreshJob->liveCookRunning, refreshJob->seasonCount, cs.virtualTerrain, cs.allWorlds));
+                    } catch (const std::exception& e) {
+                        errMsg = std::format("Could not inspect cache storage: {}", e.what());
+                        spdlog::warn("[Cache] {}", errMsg);
+                    }
+                    std::scoped_lock lock(mu_);
+                    if (fresh) inventory_ = std::move(fresh);
+                    if (!errMsg.empty()) message_ = std::move(errMsg);
+                    scanning_ = false;
+                }
+            }
+        }
+        mutable std::mutex mu_;
+        std::condition_variable cv_;
+        std::thread worker_;
+        bool stop_{};
+        bool refreshPending_{};
+        bool scanning_{};
+        bool cleaning_{};
+        RefreshJob pendingRefresh_;
+        std::optional<CleanJob> pendingClean_;
+        std::shared_ptr<const autocook::CacheInventory> inventory_;
+        std::string message_;
+    };
+    CacheStorageWorker cacheWorker;
     GroundNoiseSwap groundNoise;
     std::optional<bool> lastGroundNoiseWanted;
     bool groundShadowsAtStart{}, rebuildAsked{}, inputInstalled{}, presentInstalled{};
+    bool panelWasOpen{}, cacheStorageWasOpen{}, liveCookWasRunning{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     D3D11PassContext pass;
@@ -834,6 +1023,7 @@ struct Runtime {
     ActiveStaticShadowRegistry shadowRegistry;
     shadow::ShadowRebuildDebounce shadowDebounce{};
     std::uint64_t lastShadowCellSeq{};
+    std::uint32_t shadowReadbackRetries{};
     PerfWindow perf;
     bool shadowHooksInstalled{}, frustumHookInstalled{}, parabolicHookInstalled{};
     bool shadowScenePublished{}, exteriorFrame{}, shadowFrame{}, inInterior{}, lastDatasetReady{};
@@ -855,6 +1045,10 @@ struct Runtime {
     const Child* child{};
     bool firstGridDraw{};
     bool childMaskChanged{};
+    std::uint32_t lastChildMaskWorld{};
+    std::optional<std::pair<int, int>> lastChildMaskCenter;
+    std::uint32_t lastChildMaskGridLen{};
+    bool lastChildMaskTight{};
     std::chrono::steady_clock::time_point gridStart{};
     std::uint32_t interiorCellId{};
     unsigned season{};
@@ -864,6 +1058,10 @@ struct Runtime {
     std::atomic<const RE::NiNode*> lodObjectRoot{};
     std::atomic<const RE::NiNode*> lodTreeRoot{};
     std::atomic<const RE::NiNode*> lodLandRoot{};
+    NativeLodTileRegistry nativeLodTiles;
+    std::atomic<bool> objectBlockAttachHooked{};
+    std::atomic<std::uint64_t> preservedObjectLodDraws{};
+    std::atomic<std::uint64_t> preservedLodLoggedModes{};
     water::ReflectionSuppressionGate reflectionGate;
     std::atomic<bool> reflectionFilterEnabled{};
     std::atomic<bool> reflectionLoggedNoMatch{};
@@ -1112,8 +1310,11 @@ void ReadConfig(bool reloadExternalPresets = false) {
             config->groundShadows != runtime.settings.groundShadows ||
             config->distantRenderScale != runtime.settings.distantRenderScale ||
             config->enableReverseZ != runtime.settings.enableReverseZ;
+        const bool tightCityChanged =
+            config->tightCityExteriorFootprint != runtime.settings.tightCityExteriorFootprint;
         runtime.perf.benchmark.Interrupt();
         runtime.settings = *config;
+        if (tightCityChanged) cellsDirty.store(true, std::memory_order_relaxed);
         SettingsPanel::KeepKeys({config->menuKey, config->compactMenuKey, config->toggleKey});
         runtime.reflectionGate.Reset();
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
@@ -1178,15 +1379,41 @@ void UpdateLighting(bool outdoors) {
                                                        keys.empty() ? "SkyrimNanite.log" : keys).c_str());
     }
 }
+std::string SafeProfileId() {
+    if (!runtime.startup.profileId.empty()) return runtime.startup.profileId;
+    try {
+        return autocook::Utf8(runtime.startup.profile.filename());
+    } catch (...) {
+        return {};
+    }
+}
+std::size_t ActiveSeasonCount() {
+    std::size_t seasonCount = 0;
+    const auto seasonPanel = PanelSeasonStatus();
+    for (unsigned s : {SeasonTracker::Winter, SeasonTracker::Spring, SeasonTracker::Summer, SeasonTracker::Autumn})
+        if (SeasonSession::Available(s, seasonPanel.cached)) ++seasonCount;
+    return seasonCount;
+}
+void QueueCacheInventoryRefresh(bool liveCookRunning) {
+    if (!runtime.startup.automatic || runtime.startup.profile.empty()) return;
+    runtime.cacheWorker.RequestRefresh(runtime.startup.profile, runtime.startup.cache,
+                                       runtime.startup.ini, runtime.startup.own,
+                                       SafeProfileId(), liveCookRunning, ActiveSeasonCount());
+}
 void DrawPanel() {
     if (!runtime.haveDevice || runtime.stopped) {
         runtime.preview = {};
+        runtime.panelWasOpen = false;
+        runtime.cacheStorageWasOpen = false;
         return;
     }
     const auto liveCookStatus = runtime.liveCook.Snapshot();
     const bool panelOpen = SettingsPanel::Open();
     if (!panelOpen) {
         runtime.preview = {};
+        runtime.panelWasOpen = false;
+        runtime.cacheStorageWasOpen = false;
+        runtime.liveCookWasRunning = liveCookStatus.running;
         if (liveCookStatus.toast.empty()) return;
         auto* renderer = Renderer::GetSingleton();
         auto* target = renderer ? reinterpret_cast<ID3D11RenderTargetView*>(
@@ -1197,6 +1424,9 @@ void DrawPanel() {
         SettingsPanel::DrawToast(runtime.device.Get(), runtime.context.Get(), target, liveCookStatus.toast);
         return;
     }
+    if (!runtime.panelWasOpen)
+        runtime.cacheWorker.ClearMessage();
+    const auto cacheSnap = runtime.cacheWorker.Snapshot();
     auto* renderer = Renderer::GetSingleton();
     auto* target = renderer ? reinterpret_cast<ID3D11RenderTargetView*>(
                                   renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
@@ -1218,19 +1448,50 @@ void DrawPanel() {
                                       LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError()),
                                       runtime.ngioWarning, runtime.flatWorldMapReason, &runtime.visitCandidates, liveCookStatus,
                                       PanelSeasonStatus(),
-                                      runtime.worldId.value_or(0) ? runtime.backend->SeasonNotice() : std::string_view{}});
+                                      runtime.worldId.value_or(0) ? runtime.backend->SeasonNotice() : std::string_view{},
+                                      cacheSnap.inventory.get(), cacheSnap.busy, cacheSnap.cleaning,
+                                      cacheSnap.message});
     }
+    const bool liveCookFlipped = runtime.liveCookWasRunning != liveCookStatus.running;
+    runtime.panelWasOpen = true;
+    runtime.liveCookWasRunning = liveCookStatus.running;
     runtime.preview = result.preview;
     if (result.seasonAction) runtime.seasonSession.pending = result.seasonAction;
     if (result.toggle) ToggleRenderer();
+    bool cacheSettingsChanged = false;
     if (result.reset || !result.changes.empty()) {
         SaveChoices(result);
         runtime.inGameCookEnabled = autocook::Settings::Load(runtime.startup.ini, runtime.startup.own).inGameCook;
+        cacheSettingsChanged = result.reset || std::ranges::any_of(result.changes, [](const auto& c) {
+            return c.section && std::string_view(c.section) == "Cache";
+        });
+    }
+    const bool openedCacheSection = result.cacheStorageOpen && !runtime.cacheStorageWasOpen;
+    runtime.cacheStorageWasOpen = result.cacheStorageOpen;
+    if (result.refreshCacheStorage) {
+        runtime.cacheWorker.ClearMessage();
+        QueueCacheInventoryRefresh(liveCookStatus.running);
+    } else if (result.cacheStorageOpen && (openedCacheSection || liveCookFlipped || cacheSettingsChanged)) {
+        QueueCacheInventoryRefresh(liveCookStatus.running);
+    }
+    if (result.cleanStaleCache) {
+        if (runtime.liveCook.Running()) {
+            runtime.cacheWorker.SetMessage("Refused: an in-game cache build is currently running.");
+        } else {
+            (void)runtime.cacheWorker.RequestClean(
+                runtime.startup.profile, runtime.startup.cache, runtime.startup.ini, runtime.startup.own,
+                SafeProfileId(), std::move(result.cleanStaleCache->names),
+                result.cleanStaleCache->snapshotToken, false, ActiveSeasonCount());
+        }
     }
     if (result.cookWorldNow) {
-        const auto chosen = *result.cookWorldNow;
-        runtime.liveCook.Start(runtime.startup, chosen);
-        std::erase_if(runtime.visitCandidates, [&](const auto& c) { return c.SameWorld(chosen); });
+        if (runtime.cacheWorker.Cleaning()) {
+            runtime.cacheWorker.SetMessage("Wait for cache cleanup to finish before starting a background build.");
+        } else {
+            const auto chosen = *result.cookWorldNow;
+            runtime.liveCook.Start(runtime.startup, chosen);
+            std::erase_if(runtime.visitCandidates, [&](const auto& c) { return c.SameWorld(chosen); });
+        }
     }
     if (result.queueWorldNext) {
         const auto chosen = *result.queueWorldNext;
@@ -1298,7 +1559,7 @@ bool PollHotkeys() {
                 spdlog::info("[Hotkey] active settings enabled={} distantFX={} waterRepair={} terrainShadows={} "
                              "syncMainCopies={} preserveNativeDepthTies={} wideDetail={} predictiveStreaming={} "
                              "sw={} swMasked={} unifiedVis={} streamMat={} gpuBvh={} compactPool={} wl={} wlScope={} "
-                             "wlEnv={} wlRing={} wl2Sided={} wlCensus={} console={} msgbox={}",
+                             "wlEnv={} wlRing={} wl2Sided={} wlCensus={} objBright={:.2f} objSat={:.2f} tightCity={} console={} msgbox={}",
                              runtime.settings.enabled, runtime.settings.enableDistantFx,
                              runtime.settings.repairWaterHorizon, runtime.settings.terrainShadows,
                              runtime.settings.syncMainCopies, runtime.settings.preserveNativeDepthTies,
@@ -1309,7 +1570,9 @@ bool PollHotkeys() {
                              runtime.settings.activeCellWhitelist, runtime.settings.activeCellWhitelistScope,
                              runtime.settings.activeCellWhitelistAllowEnvMap, runtime.settings.activeCellWhitelistMinRing,
                              runtime.settings.activeCellWhitelistAllowTwoSided,
-                             runtime.settings.activeCellWhitelistCensus, consoleOpen, msgboxOpen);
+                             runtime.settings.activeCellWhitelistCensus,
+                             runtime.settings.objectBrightness, runtime.settings.objectSaturation,
+                             runtime.settings.tightCityExteriorFootprint, consoleOpen, msgboxOpen);
                 if (runtime.settings.debugMode)
                     spdlog::info("[Hotkey] view={} split={} featherPx={} sweep={} softwareRaster={}", runtime.settings.debugMode,
                                  runtime.settings.debugSplit, runtime.settings.debugSplitFeatherPx,
@@ -1383,6 +1646,48 @@ void IndexDynamicLod(RE::TESDataHandler& data) {
     backend->SetDynamicLod(std::move(placements));
 }
 
+ChildCellEvidence GatherChildCellEvidence(const RE::TESObjectCELL* cell) {
+    ChildCellEvidence ev{};
+    if (!cell) return ev;
+    const auto& d = cell->GetRuntimeData();
+    ev.hasLand = d.cellLand != nullptr;
+    ev.hasNavMesh = d.navMeshes != nullptr;
+    ev.hasTempData = cell->cellFlags.any(RE::TESObjectCELL::Flag::kHasTempData);
+    if (const auto* files = cell->sourceFiles.array; files && !files->empty()) {
+        ev.hasSourceFiles = true;
+        for (const auto* f : *files) {
+            if (!f) {
+                ev.hasNonGeneratedSource = true;
+                continue;
+            }
+            const auto name = f->GetFilename();
+            if (IsGeneratedLodPluginName(name)) {
+                ev.hasGeneratedSource = true;
+                if (IsDynDolodPluginName(name)) ev.hasDynDolodSource = true;
+            } else {
+                ev.hasNonGeneratedSource = true;
+            }
+        }
+    }
+    const auto inspectRef = [&](const RE::TESObjectREFR* ref) {
+        if (!ref || ref->IsDeleted()) return;
+        // Ignore runtime-created dynamic refs (0xFF) and actors so the player or NPCs
+        // crossing an empty placeholder cell never flip the cell's mask.
+        if ((ref->GetFormID() >> 24) == 0xFFu || ref->Is(RE::FormType::ActorCharacter)) return;
+        if (const auto* base = ref->GetBaseObject();
+            base && (base->Is(RE::FormType::NPC) || base->Is(RE::FormType::LeveledNPC)))
+            return;
+        const auto* owner = ref->GetFile(0);
+        if (!owner || !IsGeneratedLodPluginName(owner->GetFilename()))
+            ev.hasNonGeneratedRefs = true;
+        else
+            ev.hasGeneratedRefs = true;
+    };
+    for (const auto& ref : d.references) inspectRef(ref.get());
+    for (const auto* ref : d.objectList) inspectRef(ref);
+    return ev;
+}
+
 void IndexChildren(RE::TESDataHandler& data) {
     using World = RE::TESWorldSpace;
     const auto parent = [](const World& w) -> const World* {
@@ -1411,22 +1716,19 @@ void IndexChildren(RE::TESDataHandler& data) {
         if (dataset == w) continue;
         auto& child = runtime.children[w->GetFormID()];
         child.dataset = dataset;
-        auto& mask = child.footprint;
-        mask.Reset(dataset->GetFormID());
-        ActiveCellMask city = mask;
+        ChildFootprintBuilder builder;
+        builder.Reset(dataset->GetFormID());
         for (const auto& [key, cell] : w->cellMap) {
             if (!cell || cell->GetRuntimeData().worldSpace != w) continue;
-            const auto& d = cell->GetRuntimeData();
-            if (w->GetFormID() == 0x1a26f && (d.cellLand || d.navMeshes))
-                city.ExcludeGrid(key.x, key.y, 3);
-            if (cell->cellFlags.any(RE::TESObjectCELL::Flag::kHasTempData) || d.navMeshes ||
-                !d.references.empty() || !d.objectList.empty())
-                // Include the outer wall cells around the walkable area.
-                mask.ExcludeGrid(key.x, key.y, 3);
+            builder.Add(key.x, key.y, GatherChildCellEvidence(cell));
         }
-        ResolveWhiterunFootprint(mask, city, w->GetFormID(), runtime.perf.generatedMask);
-        spdlog::info("[ParentLOD] grid={:08X} dataset={:08X} footprint={}/{} flags={:02X}",
-                     w->GetFormID(), dataset->GetFormID(), mask.excludedCount, w->cellMap.size(), w->parentUseFlags.underlying());
+        child.footprint = builder.Finalize(w->GetFormID(), runtime.perf.generatedMask);
+        const auto& stats = builder.stats;
+        spdlog::info("[ParentLOD] grid={:08X} dataset={:08X} footprint={}/{} "
+                     "(core={} navm={} authoredRefs={} authoredTemp={} shared={} genOnly={} fallback={}) flags={:02X}",
+                     w->GetFormID(), dataset->GetFormID(), child.footprint.excludedCount, w->cellMap.size(),
+                     stats.core, stats.navMesh, stats.authoredRefs, stats.authoredTemp, stats.sharedWithGenerated,
+                     stats.generatedOnly, stats.fallbackApplied, w->parentUseFlags.underlying());
     }
 }
 
@@ -1528,6 +1830,25 @@ bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     runtime.lodObjectRoot.store(objRoot, std::memory_order_relaxed);
     runtime.lodTreeRoot.store(treeRoot, std::memory_order_relaxed);
     runtime.lodLandRoot.store(landRoot, std::memory_order_relaxed);
+    if (const auto sync = runtime.nativeLodTiles.SetCoverage(
+            runtime.backend ? runtime.backend->GetNativeLodTileCoverage() : nullptr,
+            runtime.settings.forceVanillaLODSuppression);
+        sync.changed) {
+        runtime.preservedLodLoggedModes.store(0, std::memory_order_relaxed);
+        if (sync.worldspaceFormId != 0u) {
+            spdlog::info("[ObjectLOD] world={:08X} coverage: occupiedCells={} instances={} attachedTiles={} "
+                         "preservedEmptyTiles={} forceSuppress={}",
+                         sync.worldspaceFormId, sync.occupiedCells, sync.instances, sync.attachedForWorld,
+                         sync.preservedForWorld, runtime.settings.forceVanillaLODSuppression);
+            for (const auto& fp : sync.newlyPreservedTiles) {
+                spdlog::info("[ObjectLOD] Preserving empty-footprint native object LOD tile world={:08X} "
+                             "level={} baseCell=({},{}) footprint=[{},{})x[{},{})",
+                             sync.worldspaceFormId, fp.level, fp.cellX, fp.cellY,
+                             fp.cellX, fp.cellX + static_cast<int>(fp.level),
+                             fp.cellY, fp.cellY + static_cast<int>(fp.level));
+            }
+        }
+    }
     // The main hook runs after traversal. Only the preceding main pass (or a
     // one-shot verified exterior resume) may authorize this frame, and reflection
     // callbacks cannot change the latch.
@@ -1676,7 +1997,7 @@ RE::NiPointer<RE::TESObjectREFR> PinReference(RE::FormID id, bool* present = nul
     });
 }
 
-bool HasLiveVisible3D(RE::TESObjectREFR& ref, bool requireScene = false) {
+bool HasLiveVisible3D(RE::TESObjectREFR& ref) {
     using Form = RE::FormType;
     if (!ref.Is(Form::Reference) || ref.IsActor() || ref.IsDynamicForm() ||
         ref.IsDisabled() || ref.IsDeleted() || ref.IsDestroyed() || ref.IsMarkedForDeletion())
@@ -1686,17 +2007,11 @@ bool HasLiveVisible3D(RE::TESObjectREFR& ref, bool requireScene = false) {
                            Form::Activator, Form::Door, Form::Furniture, Form::Container))
         return false;
     RE::NiPointer<RE::NiAVObject> root(ref.Get3D());
-    if (!root || root->GetAppCulled() || !root->parent)
-        return false;
-    bool attached = !requireScene;
-    auto* p = root->parent;
-    for (unsigned depth = 0; p && depth < 128; ++depth, p = p->parent) {
-        if (p->GetAppCulled())
-            return false;
-        if (!attached && (p == RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0] ||
-                          p == RE::Main::WorldRootNode())) attached = true;
-    }
-    return attached && p == nullptr;
+    return HasVisibleScenePath(
+        static_cast<const RE::NiAVObject*>(root.get()),
+        static_cast<const RE::NiAVObject*>(RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0]),
+        static_cast<const RE::NiAVObject*>(RE::Main::WorldRootNode()),
+        [](const RE::NiAVObject& n) { return n.GetAppCulled(); });
 }
 
 bool StillFadingIn(RE::NiAVObject& model) {
@@ -2065,22 +2380,54 @@ void UpdateCells(RE::TESWorldSpace* world) {
     auto* grid = tes ? tes->gridCells : nullptr;
     if (runtime.child && world) {
         // Neither a partial cell nor a photo handoff can admit parent shells.
-        // Include the full square even if some slots are still empty, and
+        // Default preserves the full live square even if some slots are still empty, and
         // every actual slot while the engine rolls the grid over a boundary.
+        // Opt-in TightCityExteriorFootprint skips empty runtime placeholder cells outside
+        // the city's authored footprint (3x3 wall margins around navmeshed cells, 1x1 on
+        // outer non-navmesh cells; never applies to Markarth 0x16d71).
         auto& mask = runtime.realCells;
         mask = runtime.child->footprint;
+        const auto footprintCount = mask.excludedCount;
+        const std::uint32_t gridWorldId = world->GetFormID();
+        const bool tight = runtime.settings.tightCityExteriorFootprint && gridWorldId != 0x16d71;
         if (grid && grid->cells) {
-            if (const auto center = GridCenter(*grid))
-                mask.ExcludeGrid(center->first, center->second, grid->length);
+            if (!tight) {
+                if (const auto center = GridCenter(*grid))
+                    mask.ExcludeGrid(center->first, center->second, grid->length);
+            }
             for (unsigned i = 0; i < grid->length * grid->length; ++i) {
                 if (auto* cell = grid->cells[i]) {
                     const LockScope breadcrumb("cell");
                     RE::BSSpinLockGuard lock(cell->GetRuntimeData().spinLock);
-                    if (auto* pos = cell->GetCoordinates()) mask.Exclude(pos->cellX, pos->cellY);
+                    if (auto* pos = cell->GetCoordinates(); pos && mask.IsVisible(pos->cellX, pos->cellY)) {
+                        if (!tight || ShouldExcludeChildLiveGridCell(gridWorldId, GatherChildCellEvidence(cell)))
+                            mask.Exclude(pos->cellX, pos->cellY);
+                    }
                 }
             }
         }
         runtime.childMaskChanged = runtime.cells.cellVisibleBitmask != mask.cellVisibleBitmask;
+        if (runtime.childMaskChanged) {
+            const auto liveAdded = mask.excludedCount >= footprintCount ? (mask.excludedCount - footprintCount) : 0u;
+            int minX = 128, maxX = -129, minY = 128, maxY = -129;
+            for (int cy = -128; cy < 128; ++cy) {
+                for (int cx = -128; cx < 128; ++cx) {
+                    if (!mask.IsVisible(cx, cy)) {
+                        minX = std::min(minX, cx);
+                        maxX = std::max(maxX, cx);
+                        minY = std::min(minY, cy);
+                        maxY = std::max(maxY, cy);
+                    }
+                }
+            }
+            if (minX <= maxX) {
+                spdlog::info("[ParentLOD] mask grid={:08X} footprint={} liveGridAdded={} total={} tight={} maskBounds=[{}..{},{}..{}]",
+                             gridWorldId, footprintCount, liveAdded, mask.excludedCount, tight, minX, maxX, minY, maxY);
+            } else {
+                spdlog::info("[ParentLOD] mask grid={:08X} footprint={} liveGridAdded={} total={} tight={}",
+                             gridWorldId, footprintCount, liveAdded, mask.excludedCount, tight);
+            }
+        }
         runtime.cells = runtime.grassCells = mask;
         return;
     }
@@ -3006,6 +3353,10 @@ void PrepareFrame() {
             runtime.backend->OnShutdown();
         SettingsPanel::Shutdown();
         runtime.liveCook.Stop();
+        runtime.cacheWorker.Stop();
+        runtime.lastChildMaskWorld = 0;
+        runtime.lastChildMaskCenter.reset();
+        runtime.lastChildMaskGridLen = 0;
         runtime.groundNoise.Shutdown();
         runtime.lastGroundNoiseWanted.reset();
         runtime.ClearSnowCoverSrvs();
@@ -3143,6 +3494,10 @@ void PrepareFrame() {
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         runtime.realCells.Reset(id);
         runtime.cells = runtime.grassCells = runtime.realCells;
+        runtime.lastChildMaskWorld = 0;
+        runtime.lastChildMaskCenter.reset();
+        runtime.lastChildMaskGridLen = 0;
+        cellsDirty.store(true);
         runtime.mainPassReady = false;
         runtime.resumedHoldFrames = 0;
         const auto change = discard ? WorldChange::Replace :
@@ -3184,7 +3539,7 @@ void PrepareFrame() {
             const auto chosen = *visit;
             candidates.erase(visit);
             if (runtime.inGameCookEnabled && runtime.startup.automatic && !runtime.startup.cache.empty() &&
-                !runtime.liveCook.Running()) {
+                !runtime.liveCook.Running() && !runtime.cacheWorker.Cleaning()) {
                 (void)runtime.liveCook.Start(runtime.startup, chosen);
             } else if (!autocook::QueueVisit(runtime.startup.profile, chosen)) {
                 spdlog::warn("[Cache] Could not queue visit to {}", chosen.editor);
@@ -3231,18 +3586,22 @@ void PrepareFrame() {
             runtime.shadowRegistry.ClearGeometryCache();
         }
     }
+    const auto shadowNowMs = shadow::ShadowRebuildDebounce::SteadyNowMs();
     if (shadowImmediateDirty.exchange(false, std::memory_order_acq_rel)) {
+        runtime.shadowReadbackRetries = 0u;
         runtime.shadowDebounce.MarkImmediate();
     }
     const auto cellSeq = shadowCellEventSeq.load(std::memory_order_acquire);
     if (cellSeq != runtime.lastShadowCellSeq) {
         runtime.lastShadowCellSeq = cellSeq;
-        runtime.shadowDebounce.MarkCellEvent();
+        runtime.shadowReadbackRetries = 0u;
+        runtime.shadowDebounce.MarkCellEvent(shadowNowMs);
     }
     std::uint32_t coalescedCellEvents = 0u;
     if (batch && runtime.haveDevice && runtime.shadowFrame &&
-        runtime.shadowDebounce.ConsumeReady(shadow::ShadowRebuildDebounce::kDefaultQuietFrames,
-                                            shadow::ShadowRebuildDebounce::kDefaultMaxWaitFrames,
+        runtime.shadowDebounce.ConsumeReady(shadowNowMs,
+                                            shadow::ShadowRebuildDebounce::kDefaultQuietMs,
+                                            shadow::ShadowRebuildDebounce::kDefaultMaxWaitMs,
                                             &coalescedCellEvents)) {
         ClearShadowScene(/*dropGeoCache=*/false);
         std::vector<ShadowMeshData> meshes;
@@ -3251,6 +3610,14 @@ void PrepareFrame() {
         runtime.shadowRegistry.RebuildFromActiveScene(
             runtime.device.Get(), runtime.context.Get(), world, interiorCell, runtime.settings.shadowBatchIncludeTrees,
             runtime.settings.shadowBatchIncludeAlphaTest, meshes, instances, runtime.backend.get());
+        if (runtime.shadowRegistry.LastRebuildTimedOut()) {
+            if (runtime.shadowReadbackRetries < 3u) {
+                ++runtime.shadowReadbackRetries;
+                runtime.shadowDebounce.MarkCellEvent(shadow::ShadowRebuildDebounce::SteadyNowMs());
+            }
+        } else {
+            runtime.shadowReadbackRetries = 0u;
+        }
         if (coalescedCellEvents > 0u) {
             spdlog::debug("[Shadow] Coalesced {} cell attach/load events into 1 shadow scene rebuild",
                           coalescedCellEvents);
@@ -3341,13 +3708,32 @@ void PrepareFrame() {
     if (!runtime.exteriorFrame || runtime.worldMapActive || Transitioning()) {
         ClearHandoff();
         ClearActiveCellWhitelist();
+        runtime.lastChildMaskWorld = 0;
+        runtime.lastChildMaskCenter.reset();
+        runtime.lastChildMaskGridLen = 0;
         cellsDirty.store(true);
     } else if (runtime.child) {
         ClearHandoff();
         ClearActiveCellWhitelist();
-        cellsDirty.exchange(false); // Preserve notifications that arrive during the scan.
-        UpdateCells(world); // before the first shadow or reflection, even if main is late
+        const auto gridCenter = (grid && grid->cells) ? GridCenter(*grid) : std::nullopt;
+        const auto gridLen = (grid && grid->cells) ? grid->length : 0u;
+        const std::uint32_t gridWorldId = world ? world->GetFormID() : 0u;
+        const bool tight = runtime.settings.tightCityExteriorFootprint && gridWorldId != 0x16d71;
+        const bool dirty = cellsDirty.exchange(false); // Preserve notifications that arrive during the scan.
+        if (dirty || runtime.lastChildMaskWorld != gridWorldId || runtime.lastChildMaskCenter != gridCenter ||
+            runtime.lastChildMaskGridLen != gridLen || runtime.lastChildMaskTight != tight) {
+            UpdateCells(world); // before the first shadow or reflection, even if main is late
+            runtime.lastChildMaskWorld = gridWorldId;
+            runtime.lastChildMaskCenter = gridCenter;
+            runtime.lastChildMaskGridLen = gridLen;
+            runtime.lastChildMaskTight = tight;
+        } else {
+            runtime.childMaskChanged = false;
+        }
     } else if (session.state.handoffMode && !runtime.child) {
+        runtime.lastChildMaskWorld = 0;
+        runtime.lastChildMaskCenter.reset();
+        runtime.lastChildMaskGridLen = 0;
         ClearActiveCellWhitelist();
         const auto gridCenter = (grid && grid->cells) ? GridCenter(*grid) : std::nullopt;
         const auto curCenter = PhotoCenter(gridCenter, loadedGrid);
@@ -3362,6 +3748,9 @@ void PrepareFrame() {
         if (dirty || stale)
             UpdateCells(world);
     } else {
+        runtime.lastChildMaskWorld = 0;
+        runtime.lastChildMaskCenter.reset();
+        runtime.lastChildMaskGridLen = 0;
         ClearHandoff();
         const bool allowWhitelist =
             runtime.settings.activeCellWhitelist && runtime.settings.enabled &&
@@ -4177,6 +4566,32 @@ void LogHandoffDraw(const RE::BSRenderPass& pass, std::uint32_t technique, Accum
                      mode, fmt::ptr(acc), shader, technique, name ? name : "");
 }
 
+bool ShouldPreserveNativeObjectLodDraw(const RE::BSGeometry* geometry, const RE::NiNode* objRoot) noexcept {
+    if (!geometry)
+        return false;
+    const bool attachHooked = runtime.objectBlockAttachHooked.load(std::memory_order_acquire);
+    if (attachHooked && !runtime.nativeLodTiles.HasPreservedTiles())
+        return false;
+    std::array<std::uintptr_t, 32> ancestors{};
+    std::array<std::string_view, 32> names{};
+    std::size_t count = 0u;
+    const RE::NiAVObject* node = geometry;
+    for (std::size_t depth = 0u; node && depth < ancestors.size(); ++depth, node = node->parent) {
+        if (node == objRoot)
+            break;
+        ancestors[count] = reinterpret_cast<std::uintptr_t>(node);
+        if (!attachHooked) {
+            const char* s = node->name.c_str();
+            names[count] = s ? std::string_view(s) : std::string_view{};
+        }
+        ++count;
+    }
+    return runtime.nativeLodTiles.ShouldPreserveAncestors(
+        std::span<const std::uintptr_t>(ancestors.data(), count),
+        attachHooked ? std::span<const std::string_view>{} : std::span<const std::string_view>(names.data(), count),
+        !attachHooked);
+}
+
 void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::uint32_t flags) {
     if (Transitioning()) {
         if (auto original = origDraw.load()) original(pass, technique, alphaTest, flags);
@@ -4265,7 +4680,8 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
     }
     const auto mask = drawFilter.load(std::memory_order_relaxed);
     if (mask && pass) {
-        const auto kind = Classify(*pass, technique, runtime.lodObjectRoot.load(std::memory_order_relaxed),
+        const auto* objRoot = runtime.lodObjectRoot.load(std::memory_order_relaxed);
+        const auto kind = Classify(*pass, technique, objRoot,
                                    runtime.lodTreeRoot.load(std::memory_order_relaxed),
                                    runtime.lodLandRoot.load(std::memory_order_relaxed),
                                    (mask & mapAllow) != 0u);
@@ -4297,8 +4713,20 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
                                  rawMode, kind == trees ? "tree" : "object", suppressMode);
                 }
                 if (suppressMode) {
-                    (kind == trees ? filteredTrees : filteredObjects).fetch_add(1, std::memory_order_relaxed);
-                    return;
+                    if (kind == objects && pass->geometry &&
+                        ShouldPreserveNativeObjectLodDraw(pass->geometry, objRoot)) {
+                        const auto preserved =
+                            runtime.preservedObjectLodDraws.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if ((runtime.preservedLodLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
+                            (runtime.preservedLodLoggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                            spdlog::info("[ObjectLOD] first preserved empty-footprint draw mode=0x{:02X} map={} "
+                                         "tech=0x{:X} total={}",
+                                         rawMode, inMap, technique, preserved);
+                        }
+                    } else {
+                        (kind == trees ? filteredTrees : filteredObjects).fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
                 }
             }
         }
@@ -5269,7 +5697,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
                     auto ref = PinReference(pair.live);
                     const auto* base = ref ? ref->GetBaseObject() : nullptr;
                     if (!base || !base->Is(pair.cityBuilding ? RE::FormType::Static : RE::FormType::MovableStatic) ||
-                        !HasLiveVisible3D(*ref, true)) return false;
+                        !HasLiveVisible3D(*ref)) return false;
                     // Match UpdateLiveNativeRefs: wait for a static's first fade,
                     // but don't bring back its pieces on a later distance fade.
                     if (!pair.cityBuilding || std::ranges::binary_search(runtime.liveNativeFormIds, pair.live)) return true;
@@ -5977,14 +6405,47 @@ bool IsLoadedNullObjectLayer(const RE::BGSTerrainNode::Layer<RE::BGSObjectBlock>
     return !layer->block || !layer->block->node;
 }
 
+void TrackObjectLodBlock(const RE::BGSDistantObjectBlock* block) {
+    if (!block || !block->node)
+        return;
+    const auto addr = reinterpret_cast<std::uintptr_t>(block->node.get());
+    const auto* terrainNode = block->terrainNode;
+    if (!terrainNode) {
+        runtime.nativeLodTiles.OnBlockDetached(addr);
+        return;
+    }
+    const auto* mgr = terrainNode->manager;
+    const auto* ws = mgr ? mgr->worldSpace : nullptr;
+    const std::uint32_t worldId = ws ? ws->GetFormID() : 0u;
+    const auto fp = NativeLodTileFootprint::FromTerrainNode(
+        terrainNode->GetLODLevel(), terrainNode->baseCellX, terrainNode->baseCellY);
+    if (const auto newlyPreserved = runtime.nativeLodTiles.OnBlockAttached(addr, worldId, fp)) {
+        spdlog::info("[ObjectLOD] Preserving empty-footprint native object LOD tile world={:08X} "
+                     "level={} baseCell=({},{}) footprint=[{},{})x[{},{})",
+                     worldId, newlyPreserved->level, newlyPreserved->cellX, newlyPreserved->cellY,
+                     newlyPreserved->cellX, newlyPreserved->cellX + static_cast<int>(newlyPreserved->level),
+                     newlyPreserved->cellY, newlyPreserved->cellY + static_cast<int>(newlyPreserved->level));
+    }
+}
+
+void UntrackObjectLodBlock(const RE::NiNode* node) {
+    if (!node)
+        return;
+    runtime.nativeLodTiles.OnBlockDetached(reinterpret_cast<std::uintptr_t>(node));
+}
+
 void GuardedObjectBlockAttach(RE::BGSDistantObjectBlock* self) {
     if (!self || !self->node) {
-        const auto n = guardedNullObjectBlockAttaches.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8 || (n & (n - 1)) == 0) {
-            spdlog::warn("[ObjectLOD] Prevented crash: BGSDistantObjectBlock::Attach({}) (count={}).",
-                         self ? "null node" : "nullptr", n);
+        if (runtime.settings.guardNullObjectLodBlocks) {
+            const auto n = guardedNullObjectBlockAttaches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n & (n - 1)) == 0) {
+                spdlog::warn("[ObjectLOD] Prevented crash: BGSDistantObjectBlock::Attach({}) (count={}).",
+                             self ? "null node" : "nullptr", n);
+            }
+            return;
         }
-        return;
+    } else {
+        TrackObjectLodBlock(self);
     }
     if (const auto orig = origObjectBlockAttach.load(std::memory_order_acquire))
         orig(self);
@@ -6000,16 +6461,22 @@ void GuardedObjectBlockPrepare(RE::BGSDistantObjectBlock* self) {
     }
     if (const auto orig = origObjectBlockPrepare.load(std::memory_order_acquire))
         orig(self);
+    if (self->node)
+        TrackObjectLodBlock(self);
 }
 
 void GuardedObjectBlockDetach(RE::BGSDistantObjectBlock* self) {
     if (!self) {
-        const auto n = guardedNullObjectBlockDetaches.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8 || (n & (n - 1)) == 0) {
-            spdlog::warn("[ObjectLOD] Prevented crash: BGSDistantObjectBlock::Detach(nullptr) (count={}).", n);
+        if (runtime.settings.guardNullObjectLodBlocks) {
+            const auto n = guardedNullObjectBlockDetaches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n & (n - 1)) == 0) {
+                spdlog::warn("[ObjectLOD] Prevented crash: BGSDistantObjectBlock::Detach(nullptr) (count={}).", n);
+            }
+            return;
         }
-        return;
     }
+    const RE::NiNode* detachedNode = self ? self->node.get() : nullptr;
+    UntrackObjectLodBlock(detachedNode);
     if (const auto orig = origObjectBlockDetach.load(std::memory_order_acquire))
         orig(self);
 }
@@ -6042,6 +6509,8 @@ void GuardedQueuedObjectFinish(void* taskPtr) {
                          n, node->GetLODLevel(), node->baseCellX, node->baseCellY, objLayer != nullptr,
                          block != nullptr);
         }
+    } else {
+        TrackObjectLodBlock(block);
     }
 }
 
@@ -6319,17 +6788,19 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     spdlog::info("Renderer Begin={} End={} SetupAndDrawPass={}", runtime.beginInstalled, endMode, drawInstalled);
     if (runtime.activeAtStart)
         spdlog::info("[ActiveSubmission] Static submission hook installed={}", drawInstalled && activecell::Install());
+    const REL::Relocation<std::uintptr_t> objAttach{REL::RelocationID{30741, 31581}};
+    const REL::Relocation<std::uintptr_t> objDetach{REL::RelocationID{30739, 31577}};
+    bool c1{}, c3{};
+    const bool attachOk =
+        safe_hook::InstallSafeEntryDetour(objAttach.address(), &GuardedObjectBlockAttach, origObjectBlockAttach, c1);
+    const bool detachOk =
+        safe_hook::InstallSafeEntryDetour(objDetach.address(), &GuardedObjectBlockDetach, origObjectBlockDetach, c3);
+    runtime.objectBlockAttachHooked.store(attachOk, std::memory_order_release);
     if (runtime.settings.guardNullObjectLodBlocks) {
-        const REL::Relocation<std::uintptr_t> objAttach{REL::RelocationID{30741, 31581}};
         const REL::Relocation<std::uintptr_t> objPrepare{REL::RelocationID{30746, 31587}};
-        const REL::Relocation<std::uintptr_t> objDetach{REL::RelocationID{30739, 31577}};
-        bool c1{}, c2{}, c3{}, c4{}, c5{}, c6{}, c7{}, c8{}, c9{};
-        const bool attachOk =
-            safe_hook::InstallSafeEntryDetour(objAttach.address(), &GuardedObjectBlockAttach, origObjectBlockAttach, c1);
+        bool c2{}, c4{}, c5{}, c6{}, c7{}, c8{}, c9{};
         const bool prepareOk =
             safe_hook::InstallSafeEntryDetour(objPrepare.address(), &GuardedObjectBlockPrepare, origObjectBlockPrepare, c2);
-        const bool detachOk =
-            safe_hook::InstallSafeEntryDetour(objDetach.address(), &GuardedObjectBlockDetach, origObjectBlockDetach, c3);
         bool finishOk = false;
         bool updateBranchPatched = false;
         bool subsegOk = false;
@@ -6471,6 +6942,8 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
                      "Subseg={} DetachAll={} EnterMap={} ExitMap={} SetVisible={}",
                      attachOk, prepareOk, detachOk, finishOk, updateBranchPatched, subsegOk, detachAllOk, enterMapOk,
                      exitMapOk, setVisibleOk);
+    } else {
+        spdlog::info("ObjectLOD empty-tile hooks: Attach={} Detach={}", attachOk, detachOk);
     }
     if (auto logger = spdlog::default_logger())
         logger->flush();

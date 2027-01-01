@@ -2737,11 +2737,21 @@ TEST_CASE("Large DDS chains match hand-trimmed diffuse and normal sources", "[sy
         {
             CAPTURE(expected.paths[i]);
             const auto slice = std::span(actual.pixels).subspan(i * stride, stride);
-            CHECK(std::ranges::equal(slice, std::span(expected.pixels).subspan(i * stride, stride)));
-            if (expected.paths[i] == "rgba.dds" || expected.paths[i] == "bc7.dds")
-                CHECK(slice[0] == 64); // The 64x64 level, not the finer level kept for filtering.
-            if (kind == AtlasKind::Diffuse && expected.paths[i] == "rgba.dds")
-                CHECK(slice[64 * 64 * 4] == 80); // Authored 32x32 foliage, not generated from the top.
+            const bool diffuseCutout = kind == AtlasKind::Diffuse &&
+                std::ranges::any_of(tests, [&](const auto &t) { return t.first == expected.paths[i]; });
+            if (diffuseCutout)
+            {
+                // Authored diffuse cutouts keep up to 2K source mip 0 for ground-truth coverage calibration.
+                // Full (512x512, level 0 red=16) and trimmed (128x128, level 0 red=48) therefore sample their own mip 0.
+                CHECK(slice[0] == 16);
+                CHECK(expected.pixels[i * stride] == 48);
+            }
+            else
+            {
+                CHECK(std::ranges::equal(slice, std::span(expected.pixels).subspan(i * stride, stride)));
+                if (expected.paths[i] == "rgba.dds" || expected.paths[i] == "bc7.dds")
+                    CHECK(slice[0] == 64); // The 64x64 level, not the finer level kept for filtering.
+            }
         }
     }
 }
@@ -4078,16 +4088,22 @@ TEST_CASE("Shared authored tests and grass crop bind both texture reuse paths", 
     CHECK(BakeDistantTextureAtlas(vfs, paths, options).pixels == normal.pixels);
 }
 
-TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated alpha", "[synthetic][cutout][leafmips]")
+TEST_CASE("Weighted DDS leaf mips survive only when coverage stays bounded", "[synthetic][cutout][leafmips]")
 {
     Scratch temp;
     // A visibly different colour in the supplied mips distinguishes copying
     // the weighted source chain from applying a global threshold multiplier.
-    const auto make = [&](const char *name, bool weighted, bool broken, bool opaque) {
+    const auto make = [&](const char *name, bool weighted, bool bloated, bool broken, bool opaque) {
         const auto file = temp.path / name;
         std::vector<uint32_t> base(64 * 64);
+        // Controlled weighted chain boosts interior stripe alpha (72 -> 85) so mean alpha
+        // rises >=10% (+3.25) while filtered coverage stays <=1.18x across every mip down to 8x8.
+        // Bloated chain widens the stripe (1.37x -> 2.92x, mimicking NVTT 0.5-calibrated mips
+        // at low cutoffs) and must be rejected.
+        const unsigned baseStripe = (weighted && !bloated) ? 16u : 8u;
+        const uint32_t basePixel = (weighted && !bloated) ? 0x4800ff00u : 0xff00ff00u;
         for (unsigned i = 0; i < base.size(); ++i)
-            base[i] = opaque || i % 64 < 8 ? 0xff00ff00u : 0;
+            base[i] = opaque || i % 64 < baseStripe ? basePixel : 0;
         writeDds(file, false, 64, base);
         std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
         f.exceptions(std::ios::badbit | std::ios::failbit);
@@ -4101,21 +4117,26 @@ TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated 
         f.seekp(0, std::ios::end);
         for (unsigned n = 32; n; n /= 2)
         {
-            const unsigned stripe = n / 8 + (weighted ? 1u : 0u);
+            const unsigned stripe = (weighted && !bloated) ? (n / 4u) : (n / 8u + (bloated ? 1u : 0u));
+            const uint32_t alphaByte = (weighted && !bloated)
+                ? (n == 32 ? 88u : n == 16 ? 96u : 115u)
+                : 0xffu;
+            const uint32_t mipPixel = (alphaByte << 24) | 0x000000ffu;
             for (unsigned i = 0; i < n * n; ++i)
             {
-                const uint32_t c = (n < 8 || (broken && n == 16) || i % n < stripe) ? 0xff0000ffu : 0u;
+                const uint32_t c = (n < 8 || (broken && n == 16) || i % n < stripe) ? mipPixel : 0u;
                 f.write(reinterpret_cast<const char *>(&c), 4);
             }
         }
     };
-    make("leaf.dds", true, false, false);
-    make("plain.dds", false, false, false);
-    make("broken.dds", true, true, false);
-    make("opaque.dds", true, false, true);
+    make("leaf.dds", true, false, false, false);
+    make("bloated.dds", true, true, false, false);
+    make("plain.dds", false, false, false, false);
+    make("broken.dds", true, false, true, false);
+    make("opaque.dds", true, false, false, true);
     world::VirtualFileSystem vfs;
     vfs.MountLooseRoot(temp.path);
-    const std::array<std::string, 4> paths{"leaf.dds", "plain.dds", "broken.dds", "opaque.dds"};
+    const std::array<std::string, 5> paths{"leaf.dds", "bloated.dds", "plain.dds", "broken.dds", "opaque.dds"};
     std::vector<std::pair<std::string, float>> tests;
     for (const auto &p : paths) tests.emplace_back(p, 70.f / 255.f);
     auto shared = tests;
@@ -4123,12 +4144,12 @@ TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated 
     for (auto format : {AtlasFormat::RGBA8, AtlasFormat::BC3})
     {
         CAPTURE(format);
-        AtlasOptions options{64, 5, AtlasKind::Diffuse, format};
+        AtlasOptions options{64, 6, AtlasKind::Diffuse, format};
         options.diffuseTests = tests;
         AtlasReuse reuse;
         reuse.outputIndex = temp.path / "original.sidx";
         const auto fitted = BakeDistantTextureAtlas(vfs, paths, options, nullptr, &reuse);
-        REQUIRE(fitted.paths.size() == 5);
+        REQUIRE(fitted.paths.size() == 6);
         reuse.previousIndex = reuse.outputIndex;
         reuse.previousAtlas = temp.path / "original.satl";
         fitted.Save(reuse.previousAtlas);
@@ -4138,8 +4159,8 @@ TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated 
         REQUIRE(current.paths == fitted.paths);
         REQUIRE(current.pixels.size() == fitted.pixels.size());
         CHECK(reuse.hits == 0);
-        const size_t stride = current.pixels.size() / 5;
-        // Plain, damaged and opaque sources take the previous code paths byte-for-byte.
+        const size_t stride = current.pixels.size() / 6;
+        // Bloated, plain, damaged and opaque sources take the coverage-fitted / ordinary paths byte-for-byte.
         CHECK(std::equal(current.pixels.begin() + 2 * stride, current.pixels.end(), fitted.pixels.begin() + 2 * stride));
         const size_t pixelBytes = format == AtlasFormat::BC3 ? 1 : 4;
         const auto *mip = current.pixels.data() + stride;
@@ -4152,7 +4173,7 @@ TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated 
             for (unsigned x = 0; x < n; ++x)
                 pass += greenAlpha(mip, n, x, 0, format)[1] >= 70;
             if (n == 4) CHECK(pass < 4); // Supplied 4x4 is all red and opaque.
-            else CHECK(pass == n / 8 + (n < 64 ? 1u : 0u));
+            else CHECK(pass == n / 4);
             mip += n * n * pixelBytes;
         }
         reuse.previousAtlas = temp.path / "weighted.satl";
@@ -4164,11 +4185,407 @@ TEST_CASE("Weighted DDS leaf mips survive the cooker without changing unrelated 
             reuse.fastSources = fast;
             options.diffuseTests = tests;
             CHECK(BakeDistantTextureAtlas(vfs, paths, options, nullptr, &reuse).pixels == current.pixels);
-            CHECK(reuse.hits == 4);
+            CHECK(reuse.hits == 5);
             options.diffuseTests = shared; // An additional non-foliage consumer vetoes only leaf.dds.
             CHECK(BakeDistantTextureAtlas(vfs, paths, options, nullptr, &reuse).pixels == fitted.pixels);
-            CHECK(reuse.hits == 3);
+            CHECK(reuse.hits == 4);
         }
+    }
+}
+
+TEST_CASE("Calibrated cutout with accepted weighted chain weights 4x4 RGB by 8x8 alpha",
+          "[synthetic][cutout][leafmips][foliage-iou]")
+{
+    Scratch temp;
+    const auto file = temp.path / "calibrated_weighted.dds";
+    // 128x128 mip 0 baked to sliceSize=64 triggers source calibration (filling mip-0 colorWeights),
+    // with alpha=128 (well above cut=70) so |topScale - 1| <= 0.05 and weightedFoliage() accepts 32/16/8.
+    std::vector<uint32_t> mip0(128u * 128u, 0u);
+    for (unsigned y = 0; y < 128u; ++y)
+        for (unsigned x = 0; x < 32u; ++x)
+            mip0[y * 128u + x] = 0x8000ff00u; // alpha=128, green
+    writeDds(file, false, 128u, mip0);
+    std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
+    f.exceptions(std::ios::badbit | std::ios::failbit);
+    const auto header = [&](unsigned pos, uint32_t value) {
+        f.seekp(pos * 4);
+        f.write(reinterpret_cast<const char *>(&value), 4);
+    };
+    header(2, 0x2100fu);
+    header(7, 8u); // 128..1
+    header(27, 0x401008u);
+    f.seekp(0, std::ios::end);
+    for (unsigned n = 64u; n; n /= 2u)
+    {
+        for (unsigned y = 0; y < n; ++y)
+        {
+            for (unsigned x = 0; x < n; ++x)
+            {
+                uint32_t c = 0u;
+                if (n == 64u)
+                    c = (x < 16u) ? 0x8000ff00u : 0u; // alpha=128, green (mean=32.0)
+                else if (n == 32u)
+                    c = (x < 8u) ? 0x94ff0000u : 0u; // alpha=148, distinct blue marker (mean=37.0)
+                else if (n == 16u)
+                    c = (x < 4u) ? 0x9cff0000u : 0u; // alpha=156, blue marker (mean=39.0)
+                else if (n == 8u)
+                {
+                    // Distinct non-transparent alphas (250 green vs 72 red) across columns 0 and 1
+                    // keep 8x8 mean (40.25 >= 39.0) and filtered coverage bounded while making
+                    // 8x8 -> 4x4 RGB weighting stark: proper 8x8 alpha weights give G~186 / R~54;
+                    // stale mip-0 row-0 colorWeights at indices 32..41 are 0, collapsing (ox=0, oy=2)
+                    // to an unweighted 50/50 G~120 / R~120.
+                    if (x == 0u) c = (250u << 24) | (240u << 8);
+                    else if (x == 1u) c = (72u << 24) | 240u;
+                }
+                else
+                {
+                    c = 0xff0000ffu;
+                }
+                f.write(reinterpret_cast<const char *>(&c), 4);
+            }
+        }
+    }
+    f.close();
+
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    const std::array<std::string, 1> paths{"calibrated_weighted.dds"};
+    const std::array<std::pair<std::string, float>, 1> tests{{{"calibrated_weighted.dds", 70.f / 255.f}}};
+    AtlasOptions options{64u, 6u, AtlasKind::Diffuse, AtlasFormat::RGBA8};
+    options.diffuseTests = tests;
+    options.foliageUses = paths;
+    const auto baked = BakeDistantTextureAtlas(vfs, paths, options);
+    REQUIRE(baked.paths.size() == 2u);
+    const size_t stride = baked.pixels.size() / 2u;
+    // Verify the authored 32x32 weighted leaf mip was actually accepted (blue marker > 200).
+    const auto *mip32 = baked.pixels.data() + stride + (64u * 64u) * 4u;
+    REQUIRE(mip32[2] > 200u);
+    // Offset to 4x4 mip inside RGBA8 slice (64^2 + 32^2 + 16^2 + 8^2) * 4.
+    const size_t mip4Offset = (64u * 64u + 32u * 32u + 16u * 16u + 8u * 8u) * 4u;
+    const auto *mip4 = baked.pixels.data() + stride + mip4Offset;
+    // Pixel (ox=0, oy=2) combines 8x8 texels (0,4),(1,4),(0,5),(1,5).
+    const auto *px = mip4 + (2u * 4u + 0u) * 4u;
+    const unsigned r = px[0];
+    const unsigned g = px[1];
+    const unsigned b = px[2];
+    CAPTURE(r, g, b);
+    CHECK(g >= 170u);
+    CHECK(r <= 70u);
+    CHECK(b <= 5u);
+}
+
+TEST_CASE("Source-mip-0 calibration prevents low-cutoff foliage bloat and preserves thin needles",
+          "[synthetic][cutout][foliage-iou]")
+{
+    Scratch scratch;
+    constexpr unsigned srcSize = 1024;
+    // Build a deterministic sparse pine-needle & twig sheet (~4-6% alpha coverage, matching NotWL 1024x1024)
+    // with fine 1.0-2.2 px needles and branches on transparent black background.
+    std::vector<uint32_t> mip0(size_t(srcSize) * srcSize, 0u);
+    uint32_t rng = 0x51a7f01eu;
+    auto nextFloat = [&] {
+        rng = rng * 1664525u + 1013904223u;
+        return float(rng >> 8) / 16777216.f;
+    };
+    for (unsigned branch = 0; branch < 72; ++branch)
+    {
+        const float bx = 80.f + nextFloat() * (srcSize - 160.f);
+        const float by = 80.f + nextFloat() * (srcSize - 160.f);
+        const float baseAng = nextFloat() * 6.2831853f;
+        for (unsigned n = 0; n < 24; ++n)
+        {
+            const float along = (float(n) / 24.f) * 112.f - 56.f;
+            const float ang = baseAng + ((n & 1u) ? 0.58f : -0.58f) + (nextFloat() - 0.5f) * 0.25f;
+            const float cx = bx + std::cos(baseAng) * along;
+            const float cy = by + std::sin(baseAng) * along;
+            const float len = 28.f + nextFloat() * 36.f;
+            const float halfW = 1.6f + nextFloat() * 1.6f;
+            const float dx = std::cos(ang), dy = std::sin(ang);
+            const unsigned steps = unsigned(std::ceil(len * 2.f));
+            for (unsigned s = 0; s <= steps; ++s)
+            {
+                const float t = float(s) / float(steps);
+                const float px = cx + dx * (t * len);
+                const float py = cy + dy * (t * len);
+                const float r = halfW * (1.f - 0.35f * t);
+                const int x0 = int(std::floor(px - r - 1.f)), x1 = int(std::ceil(px + r + 1.f));
+                const int y0 = int(std::floor(py - r - 1.f)), y1 = int(std::ceil(py + r + 1.f));
+                for (int yy = y0; yy <= y1; ++yy)
+                    for (int xx = x0; xx <= x1; ++xx)
+                    {
+                        const float dist = std::hypot(float(xx) + 0.5f - px, float(yy) + 0.5f - py);
+                        // Crisp foliage silhouette matching real NotWL/Ulvenwald alpha sheets.
+                        const float cov = std::clamp((r - dist) * 2.f + 0.5f, 0.f, 1.f);
+                        const uint32_t a = uint32_t(std::lround(cov * 255.f));
+                        if (!a) continue;
+                        const unsigned wx = unsigned((xx + int(srcSize)) % int(srcSize));
+                        const unsigned wy = unsigned((yy + int(srcSize)) % int(srcSize));
+                        auto &dst = mip0[size_t(wy) * srcSize + wx];
+                        if (a > (dst >> 24)) dst = (a << 24) | 0x00249630u; // Forest pine green (BGR)
+                    }
+            }
+        }
+    }
+
+    auto writeChainDds = [&](const fs::path &path, bool fullChain, bool nvttWeighted05) {
+        std::vector<std::vector<uint32_t>> levels;
+        levels.push_back(mip0);
+        if (fullChain)
+        {
+            // Reference 0.5-threshold coverage for simulating NVTT's default alpha-coverage boost.
+            const double orig128 = double(std::ranges::count_if(mip0, [](uint32_t p) { return (p >> 24) >= 128u; })) / mip0.size();
+            for (unsigned n = srcSize / 2; n >= 1; n /= 2)
+            {
+                const auto &prev = levels.back();
+                const unsigned pn = n * 2;
+                std::vector<uint32_t> cur(size_t(n) * n);
+                std::vector<float> boxA(size_t(n) * n);
+                for (unsigned y = 0; y < n; ++y)
+                    for (unsigned x = 0; x < n; ++x)
+                    {
+                        float r = 0, g = 0, b = 0, a = 0, w = 0;
+                        for (unsigned dy = 0; dy < 2; ++dy)
+                            for (unsigned dx = 0; dx < 2; ++dx)
+                            {
+                                const uint32_t p = prev[size_t(2 * y + dy) * pn + (2 * x + dx)];
+                                const float pa = float(p >> 24);
+                                const float pw = std::max(pa, 1e-2f);
+                                r += float(p & 255u) * pw;
+                                g += float((p >> 8) & 255u) * pw;
+                                b += float((p >> 16) & 255u) * pw;
+                                a += pa;
+                                w += pw;
+                            }
+                        boxA[size_t(y) * n + x] = a * 0.25f;
+                        cur[size_t(y) * n + x] =
+                            uint32_t(cutout::toByte(r / w)) |
+                            (uint32_t(cutout::toByte(g / w)) << 8) |
+                            (uint32_t(cutout::toByte(b / w)) << 16) |
+                            (uint32_t(cutout::toByte(a * 0.25f)) << 24);
+                    }
+                if (nvttWeighted05 && n >= 8)
+                {
+                    // Simulate NVTT/Photoshop "Preserve Alpha Coverage @ 0.5 (128)" plus typical
+                    // artist mip boost that keeps >=128 full while bloating cutoff=68 to ~1.4x-2.0x.
+                    float lo = 1.0f, hi = 4.0f, bestS = 1.0f;
+                    double bestErr = 2.0;
+                    for (int it = 0; it < 12; ++it)
+                    {
+                        const float mid = 0.5f * (lo + hi);
+                        const double cov = double(std::ranges::count_if(boxA, [=](float v) {
+                            return std::min(255.f, v * mid) >= 128.f;
+                        })) / boxA.size();
+                        const double err = std::abs(cov - orig128);
+                        if (err < bestErr) { bestErr = err; bestS = mid; }
+                        if (cov < orig128) lo = mid; else hi = mid;
+                    }
+                    const float mipBoost = (n <= 64) ? std::max(bestS, 1.6f) : std::max(bestS, 1.25f);
+                    for (size_t i = 0; i < cur.size(); ++i)
+                    {
+                        const uint32_t a = cutout::toByte(std::min(255.f, boxA[i] * mipBoost));
+                        cur[i] = (cur[i] & 0x00ffffffu) | (a << 24);
+                    }
+                }
+                levels.push_back(std::move(cur));
+            }
+        }
+        writeDds(path, false, srcSize, levels[0]);
+        if (levels.size() > 1)
+        {
+            std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+            f.exceptions(std::ios::badbit | std::ios::failbit);
+            for (auto [word, val] : {std::pair{2u, 0x2100fu}, {7u, uint32_t(levels.size())}, {27u, 0x401008u}})
+                f.seekp(word * 4).write(reinterpret_cast<const char *>(&val), 4);
+            f.seekp(0, std::ios::end);
+            for (size_t lv = 1; lv < levels.size(); ++lv)
+                f.write(reinterpret_cast<const char *>(levels[lv].data()), levels[lv].size() * 4);
+        }
+        return levels;
+    };
+
+    const auto boxLevels = writeChainDds(scratch.path / "box_needles.dds", true, false);
+    const auto weightedLevels = writeChainDds(scratch.path / "weighted_needles.dds", true, true);
+    (void)writeChainDds(scratch.path / "nomip_needles.dds", false, false);
+
+    std::vector<cutout::Texel> mip0Texels(mip0.size());
+    for (size_t i = 0; i < mip0.size(); ++i)
+        mip0Texels[i][3] = uint8_t(mip0[i] >> 24);
+
+    struct Metrics { double areaRatio, recall, iou, filteredRatio; };
+    auto measureMask = [&](const uint8_t *mip, unsigned n, unsigned cut, AtlasFormat fmt) -> Metrics {
+        std::vector<cutout::Texel> decoded(size_t(n) * n);
+        size_t visible = 0;
+        for (unsigned y = 0; y < n; ++y)
+            for (unsigned x = 0; x < n; ++x)
+            {
+                const auto a = greenAlpha(mip, n, x, y, fmt)[1];
+                decoded[size_t(y) * n + x][3] = uint8_t(a);
+                visible += a >= cut;
+            }
+        size_t orig = 0, common = 0;
+        for (unsigned y = 0; y < srcSize; ++y)
+            for (unsigned x = 0; x < srcSize; ++x)
+                if ((mip0[size_t(y) * srcSize + x] >> 24) >= cut)
+                {
+                    ++orig;
+                    common += decoded[size_t(y * n / srcSize) * n + (x * n / srcSize)][3] >= cut;
+                }
+        const double base = double(orig) / mip0.size();
+        const double area = double(visible) / (size_t(n) * n);
+        const double isect = double(common) / mip0.size();
+        const double baseFilt = cutout::filteredCoverage(mip0Texels, srcSize, float(cut));
+        const double filt = cutout::filteredCoverage(decoded, n, float(cut));
+        return {area / base, isect / base, isect / (base + area - isect), filt / baseFilt};
+    };
+
+    // Baseline metrics of raw uncalibrated DDS mips (plain box & NVTT-0.5-weighted) at Balanced 256 and 64.
+    auto measureRawLevel = [&](const std::vector<uint32_t> &lvl, unsigned n, unsigned cut) -> Metrics {
+        return measureMask(reinterpret_cast<const uint8_t *>(lvl.data()), n, cut, AtlasFormat::RGBA8);
+    };
+    const auto rawBox256 = measureRawLevel(boxLevels[2], 256, 68);
+    const auto rawWeighted256 = measureRawLevel(weightedLevels[2], 256, 68);
+    const auto rawWeighted64 = measureRawLevel(weightedLevels[4], 64, 68);
+    CAPTURE(rawBox256.areaRatio, rawBox256.iou, rawWeighted256.areaRatio, rawWeighted256.iou,
+            rawWeighted64.areaRatio, rawWeighted64.iou);
+    REQUIRE(rawBox256.areaRatio > 1.15);      // Low cutoff=68 bloats even plain box-filtered mips.
+    REQUIRE(rawWeighted256.areaRatio > 1.24); // NVTT-0.5 weighting bloats 256px further.
+    REQUIRE(rawWeighted64.areaRatio > 1.55);  // NVTT-0.5 weighting severely bloats 64px (>1.55x!).
+
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(scratch.path);
+    const std::array<std::string, 3> paths{"box_needles.dds", "weighted_needles.dds", "nomip_needles.dds"};
+
+    // Test low Skyrim foliage cutoffs (68/255, 40/255) AND high cutoff (128/255) at Balanced sliceSize=256
+    // (exact GH #12 geometry: 1024x1024 -> 256px top mip and 64px / 32px coarse mips).
+    for (unsigned cut : {40u, 68u, 128u})
+    {
+        CAPTURE(cut);
+        std::vector<std::pair<std::string, float>> tests;
+        for (const auto &p : paths) tests.emplace_back(p, float(cut) / 255.f);
+        AtlasOptions opts{256, 4, AtlasKind::Diffuse, AtlasFormat::BC3};
+        opts.diffuseTests = tests;
+        opts.foliageUses = paths;
+        const auto atlas = BakeDistantTextureAtlas(vfs, paths, opts);
+        REQUIRE(atlas.paths.size() == 4);
+        const size_t stride = atlas.pixels.size() / 4;
+        const size_t off64 = 256u * 256u + 128u * 128u;
+        const size_t off32 = off64 + 64u * 64u;
+
+        for (unsigned slice = 1; slice <= 3; ++slice)
+        {
+            const auto *basePtr = atlas.pixels.data() + slice * stride;
+            const auto m256 = measureMask(basePtr, 256, cut, AtlasFormat::BC3);
+            const auto m64 = measureMask(basePtr + off64, 64, cut, AtlasFormat::BC3);
+            const auto m32 = measureMask(basePtr + off32, 32, cut, AtlasFormat::BC3);
+            CAPTURE(slice, paths[slice - 1], m256.areaRatio, m256.recall, m256.iou, m256.filteredRatio,
+                    m64.areaRatio, m64.recall, m64.iou, m64.filteredRatio, m32.filteredRatio);
+
+            // Top mip (256px): exact GPU bilinear coverage preservation + controlled passing area (no bloat & no vanishing).
+            CHECK(m256.filteredRatio >= 0.94);
+            CHECK(m256.filteredRatio <= 1.06);
+            CHECK(m256.areaRatio >= 0.90);
+            CHECK(m256.areaRatio <= (cut == 68u ? 1.15 : 1.30));
+
+            // 64px mip: preserved GPU coverage + bounded passing area (eliminates >1.7x-2.1x bloat!).
+            CHECK(m64.filteredRatio >= 0.92);
+            CHECK(m64.filteredRatio <= 1.08);
+            CHECK(m64.areaRatio >= 0.88);
+            CHECK(m64.areaRatio <= (cut == 68u ? 1.25 : 1.40));
+
+            // 32px mip: distant needles stay full & crisp (no bald canopy collapse).
+            CHECK(m32.filteredRatio >= 0.90);
+            CHECK(m32.filteredRatio <= 1.10);
+
+            if (cut == 68u)
+            {
+                // Strictly better IoU than the uncalibrated raw DDS mips!
+                CHECK(m256.iou > rawBox256.iou);
+                CHECK(m256.iou > rawWeighted256.iou);
+                CHECK(m64.iou > rawWeighted64.iou + 0.05);
+            }
+        }
+        // All 3 DDS variants (plain box, NVTT-0.5-weighted, single-mip) share identical mip 0 and must bake identically!
+        CHECK(std::equal(atlas.pixels.begin() + stride, atlas.pixels.begin() + 2 * stride,
+                         atlas.pixels.begin() + 2 * stride));
+        CHECK(std::equal(atlas.pixels.begin() + stride, atlas.pixels.begin() + 2 * stride,
+                         atlas.pixels.begin() + 3 * stride));
+    }
+
+    // Shared multi-cutoff foliage sheet (e.g. cut=60 and cut=68 on the same texture, as in NotWL Sheets 16-18, 52-55):
+    // minimax calibration must keep BOTH cutoffs bounded and crisp across top mip and 64px mip.
+    {
+        const std::array<std::string, 1> sharedPath{"box_needles.dds"};
+        const std::vector<std::pair<std::string, float>> sharedTests{
+            {"box_needles.dds", 60.f / 255.f},
+            {"box_needles.dds", 68.f / 255.f},
+        };
+        AtlasOptions opts{256, 2, AtlasKind::Diffuse, AtlasFormat::BC3};
+        opts.diffuseTests = sharedTests;
+        opts.foliageUses = sharedPath;
+        const auto atlas = BakeDistantTextureAtlas(vfs, sharedPath, opts);
+        REQUIRE(atlas.paths.size() == 2);
+        const auto *basePtr = atlas.pixels.data() + atlas.pixels.size() / 2;
+        const size_t off64 = 256u * 256u + 128u * 128u;
+        for (unsigned cut : {60u, 68u})
+        {
+            const auto m256 = measureMask(basePtr, 256, cut, AtlasFormat::BC3);
+            const auto m64 = measureMask(basePtr + off64, 64, cut, AtlasFormat::BC3);
+            CAPTURE(cut, m256.areaRatio, m256.filteredRatio, m256.iou, m64.areaRatio, m64.filteredRatio, m64.iou);
+            CHECK(m256.filteredRatio >= 0.92);
+            CHECK(m256.filteredRatio <= 1.10);
+            CHECK(m256.areaRatio >= 0.90);
+            CHECK(m256.areaRatio <= 1.18);
+            CHECK(m64.filteredRatio >= 0.90);
+            CHECK(m64.filteredRatio <= 1.12);
+            CHECK(m64.areaRatio >= 0.88);
+            CHECK(m64.areaRatio <= 1.25);
+        }
+    }
+
+    // Verify recipe 5 -> 6 incremental reuse upgrade: opaque slices HIT, cutout slices REBAKE.
+    {
+        writeDds(scratch.path / "opaque_bark.dds", false, 128, std::vector<uint32_t>(128 * 128, 0xff405060u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const std::array<std::string, 2> pair{"box_needles.dds", "opaque_bark.dds"};
+        const std::vector<std::pair<std::string, float>> oneTest{{"box_needles.dds", 68.f / 255.f}};
+        AtlasOptions opts{128, 3, AtlasKind::Diffuse, AtlasFormat::BC3};
+        opts.diffuseTests = oneTest;
+        AtlasReuse reuse;
+        reuse.outputIndex = scratch.path / "r6.sidx";
+        const auto current = BakeDistantTextureAtlas(vfs, pair, opts, nullptr, &reuse);
+        REQUIRE(current.paths.size() == 3);
+        const auto prevAtlas = scratch.path / "r5.satl";
+        current.Save(prevAtlas);
+        auto idxBytes = read(reuse.outputIndex);
+        REQUIRE(idxBytes.size() == 28 + 3 * 88 + 8);
+        // Rewrite index header as a v1 recipe-5 index (exercises recipe 5 -> 6 upgrade path).
+        const auto prevIdx = scratch.path / "r5.sidx";
+        idxBytes[4] = 1; // version 1 (digest-only records, no trailing XXH64)
+        idxBytes[8] = 5; // recipe 5
+        {
+            std::ofstream outIdx(prevIdx, std::ios::binary);
+            outIdx.write(reinterpret_cast<const char *>(idxBytes.data()), 28);
+            for (unsigned i = 0; i < 3; ++i)
+                outIdx.write(reinterpret_cast<const char *>(idxBytes.data() + 28 + i * 88), 8);
+        }
+
+        reuse.previousAtlas = prevAtlas;
+        reuse.previousIndex = prevIdx;
+        reuse.outputIndex = scratch.path / "r6_upgraded.sidx";
+        reuse.fastSources = true;
+        const auto upgraded = BakeDistantTextureAtlas(vfs, pair, opts, nullptr, &reuse);
+        CHECK(reuse.hits == 1); // opaque_bark.dds reused, box_needles.dds rebaked!
+        CHECK(upgraded.pixels == current.pixels);
+
+        // Warm recipe-6 reuse hits BOTH slices (including fastSources).
+        reuse.previousAtlas = scratch.path / "r6_current.satl";
+        upgraded.Save(reuse.previousAtlas);
+        reuse.previousIndex = reuse.outputIndex;
+        reuse.outputIndex.clear();
+        const auto warm = BakeDistantTextureAtlas(vfs, pair, opts, nullptr, &reuse);
+        CHECK(reuse.hits == 2);
+        CHECK(warm.pixels == current.pixels);
     }
 }
 

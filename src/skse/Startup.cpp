@@ -138,6 +138,7 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     const auto game = autocook::FindGame(gameFolder, s.gameProfile.store);
     const auto mo2 = autocook::FindModOrganizer(game);
     const auto id = autocook::ProfileId(game, mo2);
+    s.profileId = id;
     s.own = autocook::OwnSettings(id);
     const auto config = Config::Load(s.ini, s.own, s.environment);
     if (std::error_code ec; std::filesystem::is_regular_file(CustomIni(s.ini), ec))

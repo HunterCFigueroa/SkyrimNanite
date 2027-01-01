@@ -110,6 +110,7 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     if (naniteShadowSwRaster) hash = (hash ^ 0x4E535732u) * 1099511628211ull;
     if (naniteVsmPageCache) hash = (hash ^ 0x4E565332u) * 1099511628211ull;
     if (multiViewCull) hash = (hash ^ 0x4E4D5633u) * 1099511628211ull;
+    if (tightCityExteriorFootprint) hash = (hash ^ 0x54434546u) * 1099511628211ull;
     if (naniteShadowLod || naniteShadowSwRaster || naniteVsmPageCache || multiViewCull)
         hash = (hash ^ std::bit_cast<std::uint32_t>(naniteShadowErrorTexels)) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
@@ -118,6 +119,11 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     if (grassBrightness != 1.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassBrightness)) * 1099511628211ull;
     if (grassSaturation != 1.f || treeBrightness != 1.f || treeSaturation != 1.f) {
         for (float v : {grassSaturation, treeBrightness, treeSaturation})
+            hash = (hash ^ std::bit_cast<std::uint32_t>(v)) * 1099511628211ull;
+    }
+    if (objectBrightness != 1.f || objectSaturation != 1.f) {
+        hash = (hash ^ 0x4F424A43u) * 1099511628211ull;
+        for (float v : {objectBrightness, objectSaturation})
             hash = (hash ^ std::bit_cast<std::uint32_t>(v)) * 1099511628211ull;
     }
     if (autoNativeGrassLimit)
@@ -602,6 +608,8 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.naniteShadowSwRaster = ini.GetBoolValue(section, "NaniteShadowSwRaster", c.naniteShadowSwRaster);
     c.naniteVsmPageCache = ini.GetBoolValue(section, "NaniteVsmPageCache", c.naniteVsmPageCache);
     c.multiViewCull = ini.GetBoolValue(section, "MultiViewCull", c.multiViewCull);
+    c.tightCityExteriorFootprint =
+        ini.GetBoolValue(section, "TightCityExteriorFootprint", c.tightCityExteriorFootprint);
     c.syncMainCopies = ini.GetBoolValue(section, "SyncMainCopies", c.syncMainCopies);
     const auto probe = ini.GetLongValue(section, "RibbonProbe", 0);
     if (probe > 0 && probe <= static_cast<long>(RibbonProbe::HideNamed)) {
@@ -627,6 +635,12 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto treeSat = ini.GetDoubleValue(section, "TreeSaturation", c.treeSaturation);
     if (std::isfinite(treeSat) && treeSat >= 0.0 && treeSat <= 2.0)
         c.treeSaturation = static_cast<float>(treeSat);
+    const auto objectBright = ini.GetDoubleValue(section, "ObjectBrightness", c.objectBrightness);
+    if (std::isfinite(objectBright) && objectBright >= 0.25 && objectBright <= 2.0)
+        c.objectBrightness = static_cast<float>(objectBright);
+    const auto objectSat = ini.GetDoubleValue(section, "ObjectSaturation", c.objectSaturation);
+    if (std::isfinite(objectSat) && objectSat >= 0.0 && objectSat <= 2.0)
+        c.objectSaturation = static_cast<float>(objectSat);
     // Resolve "auto" on the frame thread, after grass plugins have applied their overrides.
     // Invalid explicit entries retain the old, strict behaviour.
     std::string_view limit = ini.GetValue(section, "NativeGrassLimit", "auto");

@@ -178,6 +178,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #ifdef SNAN_VIRTUAL_TERRAIN
     const bool landscape = abs(p.albedo.a - 242.0 / 255.0) < 0.5 / 255.0;
 #endif
+    const bool distantObject = abs(p.albedo.a - 1.0) < 0.5 / 255.0;
     float3 n = p.shading;
     float3 tint = p.vertexColor.rgb;
 #ifdef GRASS_LIGHTING
@@ -285,6 +286,8 @@ OpaqueSurface Resolve(float4 position : SV_Position)
         albedo = NaniteAdjustFoliageColor(albedo, GrassBrightnessScale, GrassSaturationScale);
     else if (treeLeaf)
         albedo = NaniteAdjustFoliageColor(albedo, TreeBrightnessScale, TreeSaturationScale);
+    else if (distantObject)
+        albedo = NaniteAdjustFoliageColor(albedo, ObjectBrightnessScale, ObjectSaturationScale);
 
     float snowGloss = p.vertexColor.a;
 #ifdef SNAN_SNOW_COVER
@@ -423,6 +426,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #else
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
+    // Match CS Lighting.hlsl TREE_ANIM: keep two-sided leaf G-buffer normals facing the camera
+    // so DeferredCompositeCS / SSGI never hit EncodeNormal singularity or rear-hemisphere occlusion.
+    const float3 gbufViewNormal = treeLeaf
+        ? float3(viewNormal.x, viewNormal.y, -abs(viewNormal.z))
+        : viewNormal;
 
 #ifdef SNAN_LEGACY_CS_DIR_LIGHT
     float3 sun = SharedData::DirLightColor.xyz * normalization;
@@ -489,10 +497,16 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #endif
 #endif
 #endif
+    bool ssgiReplacesAmbient = false;
 #ifdef SNAN_SSGI
-    if (SharedData::ssgiSettings.ReplaceAmbient) ambient = 0;
+    if (SharedData::ssgiSettings.ReplaceAmbient)
+    {
+        ambient = 0;
+        ssgiReplacesAmbient = true;
+    }
 #elif defined(SNAN_LEGACY_SSGI)
     ambient = 0;
+    ssgiReplacesAmbient = true;
 #endif
 #ifdef GRASS_LIGHTING
     if (grass)
@@ -542,8 +556,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     if (landscape) previous = p.rel + originDelta;
 #endif
     o.motion = float4(MotionBlur::GetSSMotionVector(float4(p.rel, 1), float4(previous, 1)), 0, 1);
-    o.normal = float4(GBuffer::EncodeNormal(viewNormal), grass ? 0 : snowGloss, 1);
-    o.albedo = float4(albedo, 1);
+    o.normal = float4(GBuffer::EncodeNormal(gbufViewNormal), grass ? 0 : snowGloss, 1);
+    // When SSGI replaces ambient (ambient == 0 in o.diffuse), DeferredCompositeCS multiplies
+    // ssgiIl by o.albedo. Carry tree crown sky-occlusion on o.albedo once so distant trees keep
+    // canopy self-shadowing in overcast/foggy and shadowed CS+SSGI scenes without double-applying.
+    o.albedo = float4((treeLeaf && ssgiReplacesAmbient) ? (albedo * p.crown.y) : albedo, 1);
 #ifdef SNAN_VIRTUAL_TERRAIN
     // The host carries opaque coverage even on land with no specular lobe.
     o.specular.a = o.reflectance.a = landscape ? 1 : 0;

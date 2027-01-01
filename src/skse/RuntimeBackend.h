@@ -23,6 +23,7 @@ namespace snan::world { struct ParentCatalog; class TerrainBoundary; }
 
 namespace snan::skse {
 struct BenchmarkPose;
+class NativeLodTileCoverage;
 // All borrowed pointers are valid only during the synchronous render callback.
 // Matrices are row-major. Positions and grid extents are in Skyrim world units.
 struct SkyrimFrameSnapshot {
@@ -290,6 +291,8 @@ class IRuntimeNaniteBackend {
     virtual void RequestShaderReload() {}
     // Render thread only. Each activation publishes a fresh, immutable catalog.
     virtual std::shared_ptr<const world::ParentCatalog> GetParentCatalog() const { return {}; }
+    // Render thread only. Immutable cooked cell-occupancy index for the uploaded exterior worldspace.
+    virtual std::shared_ptr<const NativeLodTileCoverage> GetNativeLodTileCoverage() const { return {}; }
     virtual bool SetParentMask(const world::ParentCatalog&, std::span<const std::uint32_t>) { return false; }
     virtual std::span<const viewer::PersistentRefCandidate> GetPersistentRefCandidates() const { return {}; }
     virtual std::uint64_t SceneGeneration() const { return 0; }

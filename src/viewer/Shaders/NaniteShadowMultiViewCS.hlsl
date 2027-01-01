@@ -265,10 +265,12 @@ bool AnyDirtyInView(uint v, float pxMin, float pyMin, float pxMax, float pyMax)
     {
         return false;
     }
-    const uint gx0 = (uint)clamp((int)floor(pxMin - 1.0f) >> 6, 0, 15);
-    const uint gx1 = (uint)clamp((int)floor(pxMax + 1.0f) >> 6, 0, 15);
-    const uint gy0 = (uint)clamp((int)floor(pyMin - 1.0f) >> 6, 0, 15);
-    const uint gy1 = (uint)clamp((int)floor(pyMax + 1.0f) >> 6, 0, 15);
+    const uint shiftX = (Views[v].QuadWidth > 1024.5f) ? 7u : 6u;
+    const uint shiftY = (Views[v].QuadHeight > 1024.5f) ? 7u : 6u;
+    const uint gx0 = (uint)clamp((int)floor(pxMin - 1.0f) >> shiftX, 0, 15);
+    const uint gx1 = (uint)clamp((int)floor(pxMax + 1.0f) >> shiftX, 0, 15);
+    const uint gy0 = (uint)clamp((int)floor(pyMin - 1.0f) >> shiftY, 0, 15);
+    const uint gy1 = (uint)clamp((int)floor(pyMax + 1.0f) >> shiftY, 0, 15);
     const uint rowMask = (((2u << (gx1 - gx0)) - 1u) << gx0) & 0xFFFFu;
     [loop]
     for (uint gy = gy0; gy <= gy1; ++gy)

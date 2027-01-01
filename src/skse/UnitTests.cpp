@@ -24,6 +24,7 @@
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
 #include "SettingsPanel.h"
+#include <imgui.h>
 #include "SessionDiagnostics.h"
 #include "ReadbackBudget.h"
 #include "WorldLoader.h"
@@ -47,6 +48,7 @@
 #include "world/WorldCacheFormat.h"
 #include <bit>
 #include "PhotoControls.h"
+#include "../../tests/TestDevice.h"
 #include "../../tests/TestHostShaders.inl"
 #include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
@@ -2006,6 +2008,208 @@ TEST_CASE("Generated Whiterun cells do not hide Tamriel's foothills", "[parentlo
     CHECK_FALSE(ordinary.IsVisible(4, -6));
 }
 
+TEST_CASE("Child city footprints filter provably generated-only LOD cells while preventing duplicates and guarding Markarth",
+          "[parentlod]") {
+    CHECK(IsDynDolodPluginName("DynDOLOD.esm"));
+    CHECK(IsDynDolodPluginName("Data\\dyndolod.ESP"));
+    CHECK_FALSE(IsDynDolodPluginName("Occlusion.esp"));
+    CHECK(IsGeneratedLodPluginName("Occlusion.esp"));
+    CHECK_FALSE(IsGeneratedLodPluginName("Skyrim.esm"));
+    CHECK_FALSE(IsGeneratedLodPluginName("JK's Whiterun's Outskirts.esp"));
+
+    SECTION("Solitude swamp canopy stays visible when DynDOLOD adds generated-only south cells (Nexus #183008055)") {
+        ChildFootprintBuilder builder;
+        builder.Reset(0x3c);
+
+        // Authored SolitudeWorld core LAND/NAVM cells: x in [-17..-13], y in [23..27] (navmesh y >= 24).
+        for (int x = -17; x <= -13; ++x)
+            for (int y = 23; y <= 27; ++y)
+                builder.Add(x, y,
+                            {.hasLand = true, .hasNavMesh = (y >= 24), .hasTempData = true,
+                             .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        // Real Skyrim.esm west-approach cell (-18, 24) touched by Occlusion.esp only (NOT DynDOLOD): MUST stay excluded!
+        builder.Add(-18, 24,
+                    {.hasTempData = true, .hasSourceFiles = true,
+                     .hasNonGeneratedSource = true, .hasGeneratedSource = true, .hasDynDolodSource = false});
+        // Mixed cell (-19, 24) with both an authored cliff ref and a generated LOD ref: MUST stay excluded (no duplicates!).
+        builder.Add(-19, 24,
+                    {.hasTempData = true, .hasNonGeneratedRefs = true, .hasGeneratedRefs = true,
+                     .hasSourceFiles = true, .hasNonGeneratedSource = true,
+                     .hasGeneratedSource = true, .hasDynDolodSource = true});
+        // 104 fresh DynDOLOD-only cells over Hjaalmarch swamp south of Solitude (y in [14..21], x in [-22..-10]).
+        for (int x = -22; x <= -10; ++x)
+            for (int y = 14; y <= 21; ++y)
+                builder.Add(x, y,
+                            {.hasTempData = true, .hasGeneratedRefs = true,
+                             .hasSourceFiles = true, .hasNonGeneratedSource = false,
+                             .hasGeneratedSource = true, .hasDynDolodSource = true});
+
+        const auto footprint = builder.Finalize(0x37edf, 3u);
+        CHECK(builder.stats.core == 25u);
+        CHECK(builder.stats.navMesh == 20u);
+        CHECK(builder.stats.authoredTemp == 1u);
+        CHECK(builder.stats.authoredRefs == 1u);
+        CHECK(builder.stats.generatedOnly == 104u);
+        CHECK_FALSE(builder.stats.fallbackApplied);
+
+        // Swamp canopy south of Solitude (y <= 21) and beyond non-navmesh y=23 edge MUST remain visible (zero holes!).
+        CHECK(footprint.IsVisible(-16, 22));
+        CHECK(footprint.IsVisible(-16, 20));
+        CHECK(footprint.IsVisible(-15, 19));
+        CHECK(footprint.IsVisible(-14, 17));
+        // Actual Solitude arch/walls/city + navmesh 1-cell margin + mixed/authored cells MUST stay excluded (zero duplicates!).
+        CHECK_FALSE(footprint.IsVisible(-16, 25));
+        CHECK_FALSE(footprint.IsVisible(-14, 25));
+        CHECK_FALSE(footprint.IsVisible(-16, 23)); // 1-cell wall margin south of (-16,24) navmesh preserved
+        CHECK_FALSE(footprint.IsVisible(-18, 24)); // Occlusion-only Skyrim.esm temp cell preserved
+        CHECK_FALSE(footprint.IsVisible(-19, 24)); // Mixed authored+DynDOLOD cell preserved
+    }
+
+    SECTION("Shared empty-shell blowup falls back cleanly via ChildFootprintBuilder for major cities, never Markarth") {
+        const auto checkCityFallback = [](std::uint32_t world, int ax, int ay, int bx, int by,
+                                          int farX, int farY, bool expectFallback) {
+            ChildFootprintBuilder builder;
+            builder.Reset(0x3c);
+            builder.Add(ax, ay,
+                        {.hasLand = true, .hasNavMesh = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+            builder.Add(bx, by,
+                        {.hasLand = true, .hasNavMesh = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+            // Simulate a large 11x11 square of empty Skyrim.esm shell cells overridden by DynDOLOD.esm.
+            for (int dx = -5; dx <= 5; ++dx)
+                for (int dy = -5; dy <= 5; ++dy)
+                    if (!((ax + dx == ax && ay + dy == ay) || (ax + dx == bx && ay + dy == by)))
+                        builder.Add(ax + dx, ay + dy,
+                                    {.hasTempData = true, .hasSourceFiles = true,
+                                     .hasNonGeneratedSource = true, .hasGeneratedSource = true,
+                                     .hasDynDolodSource = true});
+            CHECK(builder.stats.sharedWithGenerated == 119u);
+            CHECK_FALSE(builder.footprint.IsVisible(farX, farY));
+            // SharedTempWithGenerated uses 1x1 exclusion on navmeshed worlds (conservative 3x3 only on Markarth).
+            CHECK(builder.footprint.IsVisible(ax - 6, ay - 6));
+            CHECK_FALSE(builder.conservativeFootprint.IsVisible(ax - 6, ay - 6));
+
+            const auto footprint = builder.Finalize(world, 3u);
+            CHECK(builder.stats.fallbackApplied == expectFallback);
+            CHECK(footprint.IsVisible(farX, farY) == expectFallback);
+            CHECK(footprint.IsVisible(ax - 6, ay - 6) == (world != 0x16d71));
+            // Core anchors + their 1-cell wall margin are ALWAYS excluded (never duplicate city geometry).
+            CHECK_FALSE(footprint.IsVisible(ax, ay));
+            CHECK_FALSE(footprint.IsVisible(bx, by));
+            CHECK_FALSE(footprint.IsVisible(ax, ay - 1));
+        };
+        checkCityFallback(0x1a26f, 6, 0, 5, -3, 1, -5, true);      // Whiterun
+        checkCityFallback(0x37edf, -16, 25, -14, 25, -16, 20, true); // Solitude
+        checkCityFallback(0x1691d, 32, 9, 33, 9, 27, 4, true);     // Windhelm
+        checkCityFallback(0x16bb4, 42, -24, 43, -24, 37, -29, true); // Riften
+        // Explicit Markarth guard: NEVER drops shared footprint and keeps conservative 3x3 even under huge blowup.
+        checkCityFallback(0x16d71, -43, 1, -44, 0, -48, -4, false);
+        // Unknown modded worldspace: stays conservative (no fallback) while still keeping 1x1 on shared temp fringe.
+        checkCityFallback(0x05001234u, 10, 10, 11, 10, 5, 5, false);
+    }
+
+    SECTION("Unknown provenance falls back conservatively and opt-in TightCityExteriorFootprint preserves walls and Markarth") {
+        // Empty sourceFiles (unknown provenance) with kHasTempData -> conservative AuthoredTemp (never drops!).
+        CHECK(ClassifyChildCell({.hasTempData = true, .hasSourceFiles = false}) == ChildCellKind::AuthoredTemp);
+        // Mixed cell (non-generated ref even when sourceFiles looks generated) -> AuthoredRefs (never duplicates!).
+        CHECK(ClassifyChildCell({.hasTempData = true, .hasNonGeneratedRefs = true,
+                                 .hasSourceFiles = true, .hasGeneratedSource = true, .hasDynDolodSource = true}) ==
+              ChildCellKind::AuthoredRefs);
+
+        // Opt-in tight live-grid helper: empty placeholder cell (e.g. (5,-5) JK's Whiterun Outskirts outside gate)
+        // is NOT excluded in Whiterun, while occupied/wall/mixed cells ARE excluded, and Markarth ALWAYS excludes!
+        const ChildCellEvidence emptyCell{};
+        const ChildCellEvidence genOnlyCell{.hasTempData = true, .hasGeneratedRefs = true,
+                                            .hasSourceFiles = true, .hasGeneratedSource = true, .hasDynDolodSource = true};
+        const ChildCellEvidence wallCell{.hasTempData = true, .hasSourceFiles = true, .hasNonGeneratedSource = true};
+        const ChildCellEvidence landCell{.hasLand = true, .hasSourceFiles = true, .hasNonGeneratedSource = true};
+        const ChildCellEvidence mixedCell{.hasNonGeneratedRefs = true, .hasGeneratedRefs = true,
+                                          .hasSourceFiles = true, .hasNonGeneratedSource = true, .hasGeneratedSource = true};
+        CHECK_FALSE(ShouldExcludeChildLiveGridCell(0x1a26f, emptyCell));
+        CHECK_FALSE(ShouldExcludeChildLiveGridCell(0x1a26f, genOnlyCell));
+        CHECK(ShouldExcludeChildLiveGridCell(0x1a26f, wallCell));
+        CHECK(ShouldExcludeChildLiveGridCell(0x1a26f, landCell));
+        CHECK(ShouldExcludeChildLiveGridCell(0x1a26f, mixedCell));
+        // Markarth ALWAYS keeps every live-grid cell excluded even under opt-in tight mode.
+        CHECK(ShouldExcludeChildLiveGridCell(0x16d71, emptyCell));
+        CHECK(ShouldExcludeChildLiveGridCell(0x16d71, genOnlyCell));
+    }
+
+    SECTION("ChildFootprintBuilder keeps 3x3 wall margins around navmeshed city cells while unmasking swamp past outer dock cells") {
+        // Reproduces SolitudeWorld with outer dock-overhaul cells:
+        // Walkable city cells (y=24..27) have navmesh -> 3x3 halo covers city walls down to y=23.
+        // Outer dock cells in y=22 (-17..-15, 22) have LAND/refs without navmesh -> 1x1 self-exclusion
+        // prevents duplicate dock buildings without carving a 3x3 hole into Hjaalmarch swamp row y=21 or (-14, 22).
+        ChildFootprintBuilder sol;
+        sol.Reset(0x3c);
+        for (int x = -17; x <= -13; ++x)
+            for (int y = 24; y <= 27; ++y)
+                sol.Add(x, y, {.hasLand = true, .hasNavMesh = true, .hasTempData = true,
+                               .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        // Outer dock cells at y=22 (no navmesh):
+        sol.Add(-17, 22, {.hasLand = true, .hasNavMesh = false, .hasNonGeneratedRefs = true,
+                          .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        sol.Add(-16, 22, {.hasLand = true, .hasNavMesh = false, .hasNonGeneratedRefs = true,
+                          .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        sol.Add(-15, 22, {.hasLand = false, .hasNavMesh = false, .hasNonGeneratedRefs = true,
+                          .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        // USSEP outer cell (-12, 26) with refs only:
+        sol.Add(-12, 26, {.hasNonGeneratedRefs = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+
+        const auto mask = sol.Finalize(0x37edf, 3u);
+        CHECK(sol.stats.navMesh == 20u);
+        CHECK_FALSE(sol.stats.fallbackApplied);
+        // Walkable city + 1-cell wall margin down to y=23 stay excluded:
+        CHECK_FALSE(mask.IsVisible(-16, 25));
+        CHECK_FALSE(mask.IsVisible(-14, 25));
+        CHECK_FALSE(mask.IsVisible(-16, 23));
+        CHECK_FALSE(mask.IsVisible(-14, 23));
+        // Outer dock cells themselves stay excluded (zero duplicate docks):
+        CHECK_FALSE(mask.IsVisible(-17, 22));
+        CHECK_FALSE(mask.IsVisible(-16, 22));
+        CHECK_FALSE(mask.IsVisible(-15, 22));
+        CHECK_FALSE(mask.IsVisible(-12, 26));
+        // Hjaalmarch swamp row y=21 and (-14, 22) stay visible (zero bald swamp gap):
+        CHECK(mask.IsVisible(-18, 21));
+        CHECK(mask.IsVisible(-17, 21));
+        CHECK(mask.IsVisible(-16, 21));
+        CHECK(mask.IsVisible(-15, 21));
+        CHECK(mask.IsVisible(-14, 21));
+        CHECK(mask.IsVisible(-14, 22));
+        CHECK(mask.IsVisible(-11, 26)); // stray outer ref does not carve 3x3 halo
+
+        // Whiterun walled-city control with a stray outer non-navmesh ref at (3, -4):
+        ChildFootprintBuilder wr;
+        wr.Reset(0x3c);
+        for (int y = -3; y <= 0; ++y)
+            for (int x = 4; x <= 7; ++x)
+                wr.Add(x, y, {.hasLand = true, .hasNavMesh = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        wr.Add(3, -4, {.hasNonGeneratedRefs = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        const auto wrMask = wr.Finalize(0x1a26f, 3u);
+        CHECK_FALSE(wrMask.IsVisible(5, -4)); // 1-cell south wall margin preserved
+        CHECK_FALSE(wrMask.IsVisible(3, -4)); // stray ref cell itself excluded
+        CHECK(wrMask.IsVisible(2, -4));       // stray ref does not carve plains crater
+        CHECK(wrMask.IsVisible(3, -5));
+
+        // Markarth (0x16d71) stays 100% conservative (3x3 halo even on non-navmesh Reach terrain):
+        ChildFootprintBuilder mk;
+        mk.Reset(0x3c);
+        mk.Add(-43, 1, {.hasLand = true, .hasNavMesh = true, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        mk.Add(-46, -2, {.hasLand = true, .hasNavMesh = false, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        const auto mkMask = mk.Finalize(0x16d71, 3u);
+        CHECK_FALSE(mkMask.IsVisible(-47, -3)); // 3x3 conservative margin kept for Markarth
+
+        // Custom modded child worldspace with ZERO navmesh cells anywhere falls back conservatively to 3x3:
+        ChildFootprintBuilder custom;
+        custom.Reset(0x3c);
+        custom.Add(10, 10, {.hasLand = true, .hasNavMesh = false, .hasSourceFiles = true, .hasNonGeneratedSource = true});
+        const auto customMask = custom.Finalize(0x05009999u, 0u);
+        CHECK(custom.stats.navMesh == 0u);
+        CHECK_FALSE(customMask.IsVisible(9, 9));
+        CHECK_FALSE(customMask.IsVisible(11, 11));
+        CHECK(customMask.excludedCount == 9u);
+    }
+}
+
 TEST_CASE("A child's footprint survives rolling and partially filled grids", "[parentlod]") {
     ActiveCellMask authored;
     authored.Reset(60);
@@ -2612,6 +2816,263 @@ TEST_CASE("DynDOLOD windmill fans hand off only while their replacement is live"
     auto ambiguous = cooked;
     ambiguous[3].formId = 0x1234;
     CHECK(BindSpins(tamriel, ambiguous, proxies).replacements.size() == 1);
+}
+
+TEST_CASE("HasVisibleScenePath rejects detached buffered-cell subtrees while accepting live scene roots",
+          "[object-handoff][scene-path]") {
+    struct FakeNode {
+        const FakeNode* parent{};
+        bool culled{};
+    };
+    const auto culled = [](const FakeNode& n) { return n.culled; };
+
+    FakeNode worldRoot{};
+    FakeNode shadowScene{};
+    FakeNode skyCellNode{&worldRoot, false};
+    FakeNode attachedCellNode{&worldRoot, false};
+    FakeNode attachedRef{&attachedCellNode, false};
+    FakeNode skyRef{&skyCellNode, false};
+    FakeNode shadowBranch{&shadowScene, false};
+    FakeNode shadowRef{&shadowBranch, false};
+
+    // Attached to WorldRootNode or shadowSceneNode[0]: live visible native 3D.
+    CHECK(HasVisibleScenePath(&attachedRef, &shadowScene, &worldRoot, culled));
+    CHECK(HasVisibleScenePath(&skyRef, &shadowScene, &worldRoot, culled));
+    CHECK(HasVisibleScenePath(&shadowRef, &shadowScene, &worldRoot, culled));
+
+    // Detached Exterior Cell Buffer subtree (cellState 4): non-null parent chain, unculled,
+    // but root is an orphan cell container rather than WorldRootNode or shadowSceneNode[0].
+    // Reproduces detached FullLOD static structures missing an upper piece while adjacent pieces render.
+    FakeNode detachedCellRoot{nullptr, false};
+    FakeNode detachedCellStaticGroup{&detachedCellRoot, false};
+    FakeNode detachedFullLodShaft{&detachedCellStaticGroup, false};
+    CHECK_FALSE(HasVisibleScenePath(&detachedFullLodShaft, &shadowScene, &worldRoot, culled));
+
+    // Culled leaf, culled ancestor, null node, orphan leaf, or missing scene roots must all fail closed.
+    FakeNode culledLeaf{&attachedCellNode, true};
+    CHECK_FALSE(HasVisibleScenePath(&culledLeaf, &shadowScene, &worldRoot, culled));
+    attachedCellNode.culled = true;
+    CHECK_FALSE(HasVisibleScenePath(&attachedRef, &shadowScene, &worldRoot, culled));
+    attachedCellNode.culled = false;
+    worldRoot.culled = true;
+    CHECK_FALSE(HasVisibleScenePath(&attachedRef, &shadowScene, &worldRoot, culled));
+    worldRoot.culled = false;
+
+    FakeNode orphanLeaf{nullptr, false};
+    CHECK_FALSE(HasVisibleScenePath(&orphanLeaf, &shadowScene, &worldRoot, culled));
+    const FakeNode* noRoot = nullptr;
+    CHECK_FALSE(HasVisibleScenePath(noRoot, &shadowScene, &worldRoot, culled));
+    CHECK_FALSE(HasVisibleScenePath(&attachedRef, noRoot, noRoot, culled));
+
+    // Cycle or depth > 128 terminates safely and returns false.
+    FakeNode cycA{}, cycB{&cycA, false};
+    cycA.parent = &cycB;
+    CHECK_FALSE(HasVisibleScenePath(&cycA, &shadowScene, &worldRoot, culled));
+}
+
+TEST_CASE("SettingsPanel layout metrics preserve pinned header, tabs, and footer across normal and scaled displays",
+          "[panel-layout]") {
+    for (float height : {720.f, 1080.f, 1440.f, 2160.f}) {
+        const auto m = SettingsPanel::ComputeLayoutMetrics(height);
+        CHECK(m.uiScale >= 0.8f);
+        CHECK(m.uiScale <= 3.0f);
+        CHECK(std::abs(m.topY - height * 0.06f) < 0.01f);
+        CHECK(std::abs(m.panelWidth - 520.f * m.uiScale) < 0.01f);
+        CHECK(std::abs(m.maxWindowHeight - height * 0.88f) < 0.01f);
+        // Top-anchored window must always leave both top and bottom screen margin (never clip Undo/Close).
+        CHECK(m.topY + m.maxWindowHeight <= height * 0.941f);
+        CHECK(m.maxBodyHeight >= 160.f * m.uiScale);
+        CHECK(m.maxBodyHeight + 240.f * m.uiScale <= m.maxWindowHeight + 0.01f);
+        // Dynamic body budget shrinks cleanly for a tall 4-line wrapped CS status/error message so the footer stays pinned.
+        const float tallHeaderY = 260.f * m.uiScale;
+        const float footerReserve = 77.f * m.uiScale;
+        const float dynamicBodyH = SettingsPanel::ComputeMaxBodyHeight(m.maxWindowHeight, m.uiScale, tallHeaderY, footerReserve);
+        CHECK(dynamicBodyH >= 80.f * m.uiScale);
+        CHECK(tallHeaderY + dynamicBodyH + footerReserve <= m.maxWindowHeight + 0.01f);
+    }
+    // 1440p (uiScale = 1.333) and 1080p (uiScale = 1.0) leave ample scrollable body room while capping total height.
+    const auto hd = SettingsPanel::ComputeLayoutMetrics(1080.f);
+    CHECK(std::abs(hd.uiScale - 1.0f) < 0.001f);
+    CHECK(std::abs(hd.maxBodyHeight - 710.4f) < 0.05f);
+    const auto qhd = SettingsPanel::ComputeLayoutMetrics(1440.f);
+    CHECK(std::abs(qhd.uiScale - (1440.f / 1080.f)) < 0.001f);
+    CHECK(qhd.maxBodyHeight > 940.f);
+    CHECK(std::abs(qhd.maxWindowHeight - 1267.2f) < 0.05f);
+}
+
+TEST_CASE("SettingsPanel ImGui layout pins footer under wrapped status text and supports keyboard nav across scrolled tabs",
+          "[panel-layout]") {
+    const std::string longStatus =
+        "You see the game's own distance. Community Shaders deferred hook reported an unavailable shader stage after "
+        "compiling distant terrain lighting: error X3004 undeclared identifier in AmbientCompositeCS.hlsl while "
+        "checking ReplaceAmbient compatibility across installed presets.";
+
+    struct FrameObs {
+        float winPosY{};
+        float winHeight{};
+        float outerScrollMaxY{};
+        float childScrollY{};
+        float childScrollMaxY{};
+        float undoRectMaxY{};
+        bool undoFocused{};
+        bool undoTriggered{};
+        bool pictureTabFocused{};
+        bool buildTabSelected{};
+    };
+
+    const auto runLayoutCheck = [&](float displayW, float displayH, bool runNavSequence) {
+        ImGuiContext* ctx = ImGui::CreateContext();
+        ImGui::SetCurrentContext(ctx);
+        auto& io = ImGui::GetIO();
+        io.IniFilename = io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.DisplaySize = {displayW, displayH};
+        io.DeltaTime = 1.f / 60.f;
+
+        const auto layout = SettingsPanel::ComputeLayoutMetrics(displayH);
+        ImFontConfig fontCfg;
+        fontCfg.SizePixels = 16.f * layout.uiScale;
+        io.Fonts->AddFontDefault(&fontCfg);
+        unsigned char* pixels = nullptr;
+        int texW = 0, texH = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+
+        auto& style = ImGui::GetStyle();
+        style = {};
+        ImGui::StyleColorsDark();
+        style.WindowPadding = {18, 16};
+        style.FramePadding = {10, 5};
+        style.ItemSpacing = {10, 8};
+        style.WindowBorderSize = 1;
+        style.ScrollbarSize = 14;
+        style.ScaleAllSizes(layout.uiScale);
+
+        bool enabled = true;
+        std::array<bool, 24> toggles{};
+        FrameObs obs{};
+
+        auto drawOnce = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({displayW * .5f, layout.topY}, ImGuiCond_Appearing, {.5f, 0.f});
+            ImGui::SetNextWindowSizeConstraints({layout.panelWidth, 0.f}, {layout.panelWidth, layout.maxWindowHeight});
+            const bool prevUndo = obs.undoTriggered;
+            obs = {};
+            obs.undoTriggered = prevUndo;
+            if (ImGui::Begin("SkyrimNanite", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+                const auto& st = ImGui::GetStyle();
+                const float footerReserve = st.ItemSpacing.y * 3.f + ImGui::GetFrameHeight() + st.WindowPadding.y + 8.f * layout.uiScale;
+                ImGui::Checkbox("Draw the new distance", &enabled);
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextDisabled("%s", longStatus.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::Spacing();
+                if (ImGui::BeginTabBar("##SkyrimNaniteTabs")) {
+                    const bool picOpen = ImGui::BeginTabItem("Picture");
+                    obs.pictureTabFocused = ImGui::IsItemFocused();
+                    if (picOpen) {
+                        const float maxBody = SettingsPanel::ComputeMaxBodyHeight(
+                            layout.maxWindowHeight, layout.uiScale, ImGui::GetCursorPosY(), footerReserve);
+                        ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, maxBody});
+                        if (ImGui::BeginChild("##TabPicture", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
+                            for (std::size_t i = 0; i < toggles.size(); ++i) {
+                                const auto label = std::format("Option {}", i);
+                                ImGui::Checkbox(label.c_str(), &toggles[i]);
+                            }
+                            obs.childScrollY = ImGui::GetScrollY();
+                            obs.childScrollMaxY = ImGui::GetScrollMaxY();
+                        }
+                        ImGui::EndChild();
+                        ImGui::EndTabItem();
+                    }
+                    if (ImGui::BeginTabItem("Build & Cache")) {
+                        obs.buildTabSelected = true;
+                        const float maxBody = SettingsPanel::ComputeMaxBodyHeight(
+                            layout.maxWindowHeight, layout.uiScale, ImGui::GetCursorPosY(), footerReserve);
+                        ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, maxBody});
+                        if (ImGui::BeginChild("##TabBuild", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
+                            ImGui::Button("Rebuild at the next launch");
+                        }
+                        ImGui::EndChild();
+                        ImGui::EndTabItem();
+                    }
+                    ImGui::EndTabBar();
+                }
+                ImGui::Separator();
+                if (ImGui::Button("Undo my changes")) obs.undoTriggered = true;
+                obs.undoFocused = ImGui::IsItemFocused();
+                obs.undoRectMaxY = ImGui::GetItemRectMax().y;
+                ImGui::SameLine();
+                ImGui::Button("Close");
+                obs.winPosY = ImGui::GetWindowPos().y;
+                obs.winHeight = ImGui::GetWindowHeight();
+                obs.outerScrollMaxY = ImGui::GetScrollMaxY();
+            }
+            ImGui::End();
+            ImGui::Render();
+        };
+
+        auto stepFrame = [&](ImGuiKey tapKey) {
+            obs.undoTriggered = false;
+            if (tapKey != ImGuiKey_None) io.AddKeyEvent(tapKey, true);
+            drawOnce();
+            if (tapKey != ImGuiKey_None) {
+                io.AddKeyEvent(tapKey, false);
+                drawOnce();
+            }
+        };
+
+        // Stabilize auto-resize over 4 frames.
+        for (int f = 0; f < 4; ++f) stepFrame(ImGuiKey_None);
+        INFO("display=" << displayW << "x" << displayH << " winH=" << obs.winHeight
+                        << " maxWinH=" << layout.maxWindowHeight << " outerScrollMax=" << obs.outerScrollMaxY
+                        << " childScrollMax=" << obs.childScrollMaxY << " undoMaxY=" << obs.undoRectMaxY);
+        CHECK(obs.winHeight <= layout.maxWindowHeight + 1.f);
+        CHECK(obs.outerScrollMaxY == 0.f);
+        CHECK(obs.childScrollMaxY > 0.f);
+        CHECK(obs.undoRectMaxY <= obs.winPosY + layout.maxWindowHeight + 0.5f);
+
+        if (runNavSequence) {
+            bool sawScrolledChild = false;
+            bool reachedUndo = false;
+            for (int step = 0; step < 40; ++step) {
+                stepFrame(ImGuiKey_DownArrow);
+                if (obs.childScrollY > 0.f) sawScrolledChild = true;
+                if (obs.undoFocused) {
+                    reachedUndo = true;
+                    break;
+                }
+            }
+            CHECK(sawScrolledChild);
+            CHECK(reachedUndo);
+
+            // Activate Undo from keyboard focus.
+            stepFrame(ImGuiKey_Space);
+            CHECK(obs.undoTriggered);
+
+            // Navigate back UP out of the scrolled child to the tab header bar.
+            bool returnedToPictureTab = false;
+            for (int step = 0; step < 40; ++step) {
+                stepFrame(ImGuiKey_UpArrow);
+                if (obs.pictureTabFocused) {
+                    returnedToPictureTab = true;
+                    break;
+                }
+            }
+            CHECK(returnedToPictureTab);
+
+            // Switch to Build & Cache tab via RightArrow + Space from the tab header.
+            stepFrame(ImGuiKey_RightArrow);
+            stepFrame(ImGuiKey_Space);
+            CHECK(obs.buildTabSelected);
+        }
+
+        ImGui::DestroyContext(ctx);
+    };
+
+    runLayoutCheck(1280.f, 720.f, true);
+    runLayoutCheck(1920.f, 1080.f, true);
+    runLayoutCheck(2560.f, 1440.f, false);
+    runLayoutCheck(3840.f, 2160.f, false);
 }
 
 TEST_CASE("Object handoff follows each eligible REFR including split geometry", "[object-handoff]") {
@@ -4300,6 +4761,8 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->grassSaturation == 1.f);
     CHECK(config->treeBrightness == 1.f);
     CHECK(config->treeSaturation == 1.f);
+    CHECK(config->objectBrightness == 1.f);
+    CHECK(config->objectSaturation == 1.f);
     CHECK_FALSE(config->enableShadowCascadeBatching);
     CHECK_FALSE(config->enablePointSpotShadowBatching);
     CHECK(config->shadowBatchIncludeTrees);
@@ -4315,20 +4778,24 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     for (const auto* value : {"0.249", "2.001", "-1", "nan", "inf", "-inf", "bad"}) {
         CAPTURE(value);
         std::ofstream(path) << "[SkyrimNanite]\nGrassBrightness=" << value
-                            << "\nTreeBrightness=" << value << '\n';
+                            << "\nTreeBrightness=" << value
+                            << "\nObjectBrightness=" << value << '\n';
         config = Config::Load(path);
         REQUIRE(config);
         CHECK(config->grassBrightness == 1.f);
         CHECK(config->treeBrightness == 1.f);
+        CHECK(config->objectBrightness == 1.f);
     }
     for (const auto* value : {"-0.01", "2.001", "-1", "nan", "inf", "-inf", "bad"}) {
         CAPTURE(value);
         std::ofstream(path) << "[SkyrimNanite]\nGrassSaturation=" << value
-                            << "\nTreeSaturation=" << value << '\n';
+                            << "\nTreeSaturation=" << value
+                            << "\nObjectSaturation=" << value << '\n';
         config = Config::Load(path);
         REQUIRE(config);
         CHECK(config->grassSaturation == 1.f);
         CHECK(config->treeSaturation == 1.f);
+        CHECK(config->objectSaturation == 1.f);
     }
     for (const auto value : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8}) {
         std::ofstream(path) << "[SkyrimNanite]\nRibbonProbe=" << value << "\nRibbonProbeGeometry=misttest_1d.nif:4\n";
@@ -4362,6 +4829,9 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(enb->grassSaturation == 1.f);
     CHECK(enb->treeBrightness == 1.f);
     CHECK(enb->treeSaturation == 1.f);
+    CHECK(enb->objectBrightness == 1.f);
+    CHECK(enb->objectSaturation == 1.f);
+    CHECK_FALSE(enb->tightCityExteriorFootprint);
     CHECK(enb->opaqueDetail == 2);
     CHECK(enb->doubleTriangleCapacity);
     CHECK(enb->compactWorkBuffers);
@@ -4401,6 +4871,7 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     }
     std::ofstream(own) << "[SkyrimNanite]\nSoftwareRaster=true\nGrassBrightness=1.35\n"
                           "GrassSaturation=0.65\nTreeBrightness=0.85\nTreeSaturation=1.45\n"
+                          "ObjectBrightness=1.25\nObjectSaturation=0.75\n"
                           "DebugSplit=.42\nDebugSplitFeatherPx=300\nDebugSplitSweep=true\n";
     const auto combined = Config::Load(shipped, own, {true, false});
     REQUIRE(combined);
@@ -4410,10 +4881,25 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(combined->grassSaturation == 0.65f);
     CHECK(combined->treeBrightness == 0.85f);
     CHECK(combined->treeSaturation == 1.45f);
+    CHECK(combined->objectBrightness == 1.25f);
+    CHECK(combined->objectSaturation == 0.75f);
     CHECK(combined->BenchmarkPreset() != enb->BenchmarkPreset());
     CHECK(combined->debugSplit == .42f);
     CHECK(combined->debugSplitFeatherPx == 300.f);
     CHECK(combined->debugSplitSweep);
+    // Neutral ObjectBrightness/ObjectSaturation keep BenchmarkPreset invariant; non-neutral changes it.
+    std::ofstream(own) << "[SkyrimNanite]\nObjectBrightness=1.0\nObjectSaturation=1.0\n";
+    const auto neutralObj = Config::Load(shipped, own, {true, false});
+    REQUIRE(neutralObj);
+    CHECK(neutralObj->objectBrightness == 1.f);
+    CHECK(neutralObj->objectSaturation == 1.f);
+    CHECK(neutralObj->BenchmarkPreset() == enb->BenchmarkPreset());
+    std::ofstream(own) << "[SkyrimNanite]\nObjectBrightness=1.2\nObjectSaturation=0.8\n";
+    const auto tunedObj = Config::Load(shipped, own, {true, false});
+    REQUIRE(tunedObj);
+    CHECK(tunedObj->objectBrightness == 1.2f);
+    CHECK(tunedObj->objectSaturation == 0.8f);
+    CHECK(tunedObj->BenchmarkPreset() != enb->BenchmarkPreset());
     // Undo my changes saves an empty user INI, then reads the shipped settings again.
     std::ofstream(own).close();
     const auto reset = Config::Load(shipped, own, {true, false});
@@ -4422,6 +4908,8 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(reset->grassSaturation == 1.f);
     CHECK(reset->treeBrightness == 1.f);
     CHECK(reset->treeSaturation == 1.f);
+    CHECK(reset->objectBrightness == 1.f);
+    CHECK(reset->objectSaturation == 1.f);
     CHECK_FALSE(reset->softwareRaster);
     CHECK(reset->debugSplit == 0.f);
     CHECK(reset->debugSplitFeatherPx == 0.f);
@@ -8483,7 +8971,7 @@ TEST_CASE("NaniteRuntimeBackend M1 async shadow DAG build publishes flat immedia
     backend.OnShutdown();
 }
 
-TEST_CASE("ShadowRebuildDebounce coalesces cell-crossing bursts and flushes immediate transitions without delay",
+TEST_CASE("ShadowRebuildDebounce uses monotonic time for FPS-independent ~300 ms coalescing, max-wait cap, immediate bypass, and clock-anomaly safety",
           "[shadow-debounce]") {
     using snan::skse::shadow::ShadowRebuildDebounce;
 
@@ -8492,49 +8980,296 @@ TEST_CASE("ShadowRebuildDebounce coalesces cell-crossing bursts and flushes imme
     CHECK(db.IsPending());
     CHECK(db.IsImmediatePending());
     std::uint32_t coalesced = 99u;
-    CHECK(db.ConsumeReady(18u, 90u, &coalesced));
+    CHECK(db.ConsumeReady(1000u, ShadowRebuildDebounce::kDefaultQuietMs, ShadowRebuildDebounce::kDefaultMaxWaitMs,
+                          &coalesced));
     CHECK(coalesced == 0u);
     CHECK_FALSE(db.IsPending());
     CHECK_FALSE(db.IsImmediatePending());
 
-    // 2. Simulate 7 consecutive TESCellAttachDetach / TESCellFullyLoaded events across a cell crossing
-    //    spaced 4 frames apart (like Nolvus 16->17->18->20->21->24->25): must coalesce into ONE rebuild!
-    int rebuilds = 0;
-    std::uint32_t lastCoalesced = 0u;
-    for (int frame = 0; frame < 60; ++frame) {
-        if (frame <= 24 && frame % 4 == 0) {
-            db.MarkCellEvent();
-            CHECK_FALSE(db.IsImmediatePending()); // debounced cell events must NOT disable live batching!
-        }
-        std::uint32_t c = 0u;
-        if (db.ConsumeReady(18u, 90u, &c)) {
-            ++rebuilds;
-            lastCoalesced = c;
-            CHECK(frame == 24 + 18); // fires exactly 18 quiet frames after the 7th event!
-        }
-    }
-    CHECK(rebuilds == 1);
-    CHECK(lastCoalesced == 6u); // 7 events -> 1 rebuild (6 coalesced)
+    // 2. Identical ~300 ms quiet coalescing across 30 FPS, 60 FPS, and 144 FPS:
+    //    7 cell attach/load events spaced 140 ms apart over 840 ms (t = 0, 140, ..., 840 ms).
+    //    Frame-based 18-frame debounce would break at 144 FPS (18 frames = 125 ms < 140 ms -> 7 rebuilds!);
+    //    time-based 300 ms debounce coalesces all 7 events into ONE rebuild right after t = 1140 ms at all FPS!
+    for (const double fps : {30.0, 60.0, 144.0}) {
+        CAPTURE(fps);
+        db.Reset(false);
+        const double frameMs = 1000.0 / fps;
+        constexpr std::array<std::uint64_t, 7> kEventTimes{1000u, 1140u, 1280u, 1420u, 1560u, 1700u, 1840u};
+        std::size_t nextEv = 0u;
+        int rebuilds = 0;
+        std::uint32_t lastCoalesced = 0u;
+        std::uint64_t fireMs = 0u;
 
-    // 3. Explicit worldspace / interior / config scene change flushes immediately on the very next frame!
-    db.MarkCellEvent();
-    CHECK_FALSE(db.ConsumeReady(18u, 90u));
+        for (int frame = 0; frame < 400; ++frame) {
+            const auto nowMs = static_cast<std::uint64_t>(1000.0 + static_cast<double>(frame) * frameMs);
+            while (nextEv < kEventTimes.size() && nowMs >= kEventTimes[nextEv]) {
+                db.MarkCellEvent(nowMs);
+                CHECK_FALSE(db.IsImmediatePending()); // debounced cell events must NOT disable live batching!
+                ++nextEv;
+            }
+            std::uint32_t c = 0u;
+            if (db.ConsumeReady(nowMs, ShadowRebuildDebounce::kDefaultQuietMs, ShadowRebuildDebounce::kDefaultMaxWaitMs,
+                                &c)) {
+                ++rebuilds;
+                lastCoalesced = c;
+                fireMs = nowMs;
+            }
+            if (nowMs > 2600u)
+                break;
+        }
+        CHECK(nextEv == kEventTimes.size());
+        CHECK(rebuilds == 1);
+        CHECK(lastCoalesced == 6u); // 7 events -> 1 rebuild (6 coalesced)
+        // Fires ~300 ms after last event (1840 ms) within one frame interval regardless of framerate!
+        CHECK(fireMs >= 2140u);
+        CHECK(fireMs <= 2140u + static_cast<std::uint64_t>(std::ceil(frameMs)) * 2u);
+    }
+
+    // 3. Explicit worldspace / interior / config scene change flushes immediately without waiting;
+    //    a cell event arriving while immediate is pending never downgrades immediate!
+    db.Reset(false);
+    db.MarkCellEvent(5000u);
+    CHECK_FALSE(db.ConsumeReady(5100u));
     db.MarkImmediate();
+    db.MarkCellEvent(5100u);
     CHECK(db.IsImmediatePending());
-    CHECK(db.ConsumeReady(18u, 90u));
+    CHECK(db.ConsumeReady(5100u));
     CHECK_FALSE(db.IsPending());
 
-    // 4. Max wait cap prevents starvation under continuous high-speed cell events.
+    // 4. Max wait cap (1500 ms) prevents starvation under continuous high-speed cell events.
+    db.Reset(false);
     int cappedRebuilds = 0;
-    for (int frame = 0; frame < 100; ++frame) {
-        if (frame % 5 == 0) {
-            db.MarkCellEvent();
-        }
-        if (db.ConsumeReady(18u, 45u)) {
+    std::vector<std::uint64_t> capFireTimes;
+    for (std::uint64_t t = 0u; t <= 3200u; t += 100u) {
+        db.MarkCellEvent(t);
+        if (db.ConsumeReady(t, ShadowRebuildDebounce::kDefaultQuietMs, ShadowRebuildDebounce::kDefaultMaxWaitMs)) {
             ++cappedRebuilds;
+            capFireTimes.push_back(t);
         }
     }
-    CHECK(cappedRebuilds == 2); // flushes at frame 45 and frame 91 instead of starving!
+    REQUIRE(cappedRebuilds == 2);
+    CHECK(capFireTimes[0] == 1500u);
+    CHECK(capFireTimes[1] == 3100u);
+
+    // 5. Clock anomaly (backward timestamp jump) re-anchors cleanly without unsigned underflow or early fire.
+    db.Reset(false);
+    db.MarkCellEvent(5000u);
+    CHECK_FALSE(db.ConsumeReady(1000u)); // backwards jump -> re-anchors at 1000 ms instead of firing!
+    CHECK(db.IsPending());
+    CHECK_FALSE(db.ConsumeReady(1299u));
+    CHECK(db.ConsumeReady(1300u));
+    CHECK_FALSE(db.IsPending());
+
+    // 6. Reset(true) restores immediate pending state; SteadyNowMs() is monotonic.
+    db.Reset(true);
+    CHECK(db.IsPending());
+    CHECK(db.IsImmediatePending());
+    const auto t0 = ShadowRebuildDebounce::SteadyNowMs();
+    const auto t1 = ShadowRebuildDebounce::SteadyNowMs();
+    CHECK(t1 >= t0);
+}
+
+TEST_CASE("Shadow batched staging readback plans chunks cleanly and decodes multi-mesh D3D11 buffers in 1 map per chunk",
+          "[shadow-batch-readback]") {
+    using namespace snan::skse::shadow;
+
+    // 1. Pure chunk planner tests: alignment, splitting, oversized single mesh, and invalid/empty spans.
+    {
+        const auto emptyPlan = PlanBatchedReadback({});
+        CHECK(emptyPlan.chunks.empty());
+        CHECK(emptyPlan.placements.empty());
+        CHECK(emptyPlan.maxChunkBytes == 0u);
+
+        // Unaligned sizes (36B VB, 6B IB -> aligned 48 + 16 = 64B per mesh) under 192B budget -> 3 per chunk.
+        std::vector<BatchReadbackSpan> spans(7u, BatchReadbackSpan{36u, 6u});
+        const auto plan = PlanBatchedReadback(spans, 192u);
+        REQUIRE(plan.chunks.size() == 3u);
+        CHECK(plan.chunks[0].begin == 0u);
+        CHECK(plan.chunks[0].end == 3u);
+        CHECK(plan.chunks[0].totalBytes == 192u);
+        CHECK(plan.chunks[1].begin == 3u);
+        CHECK(plan.chunks[1].end == 6u);
+        CHECK(plan.chunks[1].totalBytes == 192u);
+        CHECK(plan.chunks[2].begin == 6u);
+        CHECK(plan.chunks[2].end == 7u);
+        CHECK(plan.chunks[2].totalBytes == 64u);
+        CHECK(plan.maxChunkBytes == 192u);
+        for (const auto& p : plan.placements) {
+            CHECK((p.vbOffset & 15u) == 0u);
+            CHECK((p.ibOffset & 15u) == 0u);
+        }
+
+        // Oversized single mesh (> maxChunkBytes) gets its own exact-fit chunk; zero-byte item is skipped cleanly.
+        const std::array<BatchReadbackSpan, 4> mixed{{{36u, 6u}, {512u, 256u}, {0u, 12u}, {24u, 6u}}};
+        const auto mplan = PlanBatchedReadback(mixed, 128u);
+        REQUIRE(mplan.chunks.size() == 3u);
+        CHECK(mplan.chunks[0].begin == 0u);
+        CHECK(mplan.chunks[0].end == 1u);
+        CHECK(mplan.chunks[1].begin == 1u);
+        CHECK(mplan.chunks[1].end == 2u);
+        CHECK(mplan.chunks[1].totalBytes == 768u);
+        CHECK(mplan.chunks[2].begin == 3u);
+        CHECK(mplan.chunks[2].end == 4u);
+        CHECK(mplan.maxChunkBytes == 768u);
+    }
+
+    // 2. Real D3D11 WARP + Debug Layer multi-mesh batched readback (24 meshes in 2 chunks = 2 Map calls vs 48!).
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    const UINT flags = snan::test::MakeDevice(dev, ctx, D3D11_CREATE_DEVICE_DEBUG);
+    ComPtr<ID3D11InfoQueue> infoQueue;
+    if ((flags & D3D11_CREATE_DEVICE_DEBUG) != 0u && SUCCEEDED(dev.As(&infoQueue))) {
+        infoQueue->SetMessageCountLimit(1024);
+        infoQueue->ClearStoredMessages();
+    }
+
+    struct RawMeshBuf {
+        ComPtr<ID3D11Buffer> vb;
+        ComPtr<ID3D11Buffer> ib;
+        UINT vbBytes{};
+        UINT ibBytes{};
+        unsigned stride{};
+        unsigned verts{};
+        unsigned tris{};
+        bool needUV{};
+        unsigned uvOff{};
+        float expectedX{};
+        float expectedU{};
+    };
+
+    constexpr std::size_t kMeshes = 24u;
+    std::vector<RawMeshBuf> bufs;
+    bufs.reserve(kMeshes);
+    std::vector<BatchReadbackSpan> spans;
+    spans.reserve(kMeshes);
+
+    for (std::size_t i = 0; i < kMeshes; ++i) {
+        const bool withUV = (i % 2u) == 1u;
+        const unsigned stride = withUV ? 20u : 16u; // 12B float3 pos + 4B pad (+ 4B half2 UV)
+        const unsigned verts = 3u + static_cast<unsigned>(i % 5u);
+        const unsigned tris = 1u + static_cast<unsigned>(i % 3u);
+        std::vector<std::byte> vbRaw(static_cast<std::size_t>(stride) * verts, std::byte{0});
+        const float baseX = static_cast<float>(i) * 10.0f + 1.5f;
+        const float uvVal = withUV ? (0.25f + 0.01f * static_cast<float>(i)) : 0.0f;
+        for (unsigned v = 0; v < verts; ++v) {
+            const float xyz[3] = {baseX + static_cast<float>(v), static_cast<float>(v) * 2.0f, -3.0f};
+            std::memcpy(vbRaw.data() + static_cast<std::size_t>(v) * stride, xyz, sizeof(xyz));
+            if (withUV) {
+                const std::uint16_t hu = DirectX::PackedVector::XMConvertFloatToHalf(uvVal);
+                const std::uint16_t hv = DirectX::PackedVector::XMConvertFloatToHalf(0.5f);
+                std::memcpy(vbRaw.data() + static_cast<std::size_t>(v) * stride + 16u, &hu, 2u);
+                std::memcpy(vbRaw.data() + static_cast<std::size_t>(v) * stride + 18u, &hv, 2u);
+            }
+        }
+        std::vector<std::uint16_t> ibRaw(static_cast<std::size_t>(tris) * 3u);
+        for (unsigned t = 0; t < tris; ++t) {
+            ibRaw[t * 3u + 0u] = 0u;
+            ibRaw[t * 3u + 1u] = static_cast<std::uint16_t>((t + 1u) % verts);
+            ibRaw[t * 3u + 2u] = static_cast<std::uint16_t>((t + 2u) % verts);
+        }
+
+        D3D11_BUFFER_DESC vbd{};
+        vbd.ByteWidth = static_cast<UINT>(vbRaw.size());
+        vbd.Usage = D3D11_USAGE_IMMUTABLE;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA vInit{vbRaw.data(), 0u, 0u};
+        ComPtr<ID3D11Buffer> vb;
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&vbd, &vInit, vb.GetAddressOf())));
+
+        D3D11_BUFFER_DESC ibd{};
+        ibd.ByteWidth = static_cast<UINT>(ibRaw.size() * sizeof(std::uint16_t));
+        ibd.Usage = D3D11_USAGE_IMMUTABLE;
+        ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA iInit{ibRaw.data(), 0u, 0u};
+        ComPtr<ID3D11Buffer> ib;
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&ibd, &iInit, ib.GetAddressOf())));
+
+        spans.push_back({vbd.ByteWidth, ibd.ByteWidth});
+        bufs.push_back({std::move(vb), std::move(ib), vbd.ByteWidth, ibd.ByteWidth, stride, verts, tris, withUV, 16u,
+                        baseX, uvVal});
+    }
+
+    // Budget 2048B forces 24 meshes into 2 chunks -> 2 Map() calls instead of 48!
+    const auto plan = PlanBatchedReadback(spans, 2048u);
+    REQUIRE(plan.chunks.size() == 2u);
+    D3D11_BUFFER_DESC sd{};
+    sd.ByteWidth = plan.maxChunkBytes;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Buffer> staging;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&sd, nullptr, staging.GetAddressOf())));
+
+    snan::skse::ReadbackBudget budget;
+    std::uint32_t mapCount = 0u;
+    std::uint32_t decodedCount = 0u;
+    for (const auto& chunk : plan.chunks) {
+        for (std::size_t i = chunk.begin; i < chunk.end; ++i) {
+            const D3D11_BOX vbBox{0u, 0u, 0u, bufs[i].vbBytes, 1u, 1u};
+            ctx->CopySubresourceRegion(staging.Get(), 0u, plan.placements[i].vbOffset, 0u, 0u, bufs[i].vb.Get(), 0u,
+                                       &vbBox);
+            const D3D11_BOX ibBox{0u, 0u, 0u, bufs[i].ibBytes, 1u, 1u};
+            ctx->CopySubresourceRegion(staging.Get(), 0u, plan.placements[i].ibOffset, 0u, 0u, bufs[i].ib.Get(), 0u,
+                                       &ibBox);
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(budget.Map(ctx.Get(), staging.Get(), mapped));
+        ++mapCount;
+        const auto* base = static_cast<const std::byte*>(mapped.pData);
+        for (std::size_t i = chunk.begin; i < chunk.end; ++i) {
+            DecodedShadowGeometry geo;
+            bool failedVb = false;
+            REQUIRE(DecodeShadowGeometryFromBytes(base + plan.placements[i].vbOffset, bufs[i].stride, bufs[i].verts,
+                                                  bufs[i].needUV, bufs[i].uvOff, base + plan.placements[i].ibOffset,
+                                                  bufs[i].tris, geo, failedVb));
+            CHECK_FALSE(failedVb);
+            REQUIRE(geo.vertices.size() == bufs[i].verts);
+            REQUIRE(geo.indices.size() == bufs[i].tris * 3u);
+            CHECK(geo.vertices[0].x == bufs[i].expectedX);
+            if (bufs[i].needUV) {
+                CHECK(std::abs(geo.vertices[0].u - bufs[i].expectedU) < 1e-2f);
+                CHECK(std::abs(geo.vertices[0].v - 0.5f) < 1e-3f);
+            }
+            CHECK(geo.localSphere[3] > 0.0f);
+            ++decodedCount;
+        }
+        ctx->Unmap(staging.Get(), 0u);
+    }
+    CHECK(mapCount == 2u);
+    CHECK(decodedCount == kMeshes);
+
+    // 3. Decode error attribution: NaN vertex -> failedVb=true; out-of-range index -> failedVb=false.
+    {
+        const float badVert[3] = {std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        const std::uint16_t goodIdx[3] = {0u, 0u, 0u};
+        DecodedShadowGeometry geo;
+        bool failedVb = false;
+        CHECK_FALSE(DecodeShadowGeometryFromBytes(reinterpret_cast<const std::byte*>(badVert), 12u, 1u, false, 0u,
+                                                  reinterpret_cast<const std::byte*>(goodIdx), 1u, geo, failedVb));
+        CHECK(failedVb);
+
+        const float goodVert[3] = {1.f, 2.f, 3.f};
+        const std::uint16_t badIdx[3] = {0u, 1u, 0u}; // index 1 >= vertexCount 1
+        CHECK_FALSE(DecodeShadowGeometryFromBytes(reinterpret_cast<const std::byte*>(goodVert), 12u, 1u, false, 0u,
+                                                  reinterpret_cast<const std::byte*>(badIdx), 1u, geo, failedVb));
+        CHECK_FALSE(failedVb);
+    }
+
+    if (infoQueue) {
+        std::uint64_t badMsgs = 0u;
+        const UINT64 n = infoQueue->GetNumStoredMessages();
+        for (UINT64 i = 0; i < n; ++i) {
+            SIZE_T len = 0;
+            if (SUCCEEDED(infoQueue->GetMessage(i, nullptr, &len)) && len > 0) {
+                std::vector<std::uint8_t> storage(len);
+                auto* msg = reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+                if (SUCCEEDED(infoQueue->GetMessage(i, msg, &len)) &&
+                    msg->Severity <= D3D11_MESSAGE_SEVERITY_WARNING) {
+                    ++badMsgs;
+                }
+            }
+        }
+        CHECK(badMsgs == 0u);
+    }
 }
 
 TEST_CASE("BoundedGeoCache reuses geometry, drops detached pins immediately on prune, and enforces byte/entry caps",

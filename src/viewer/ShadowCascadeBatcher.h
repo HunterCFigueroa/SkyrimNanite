@@ -71,8 +71,8 @@ namespace snan::viewer
         // UploadSceneWithDag): geometric error target in shadow-map texels (clamped to [0.25, 8.0]).
         float errorTexels = 1.0f;
         bool enableConeCull = true;
-        // Track A M2 (strictly opt-in, default-OFF): SW micro-tri compute shadow depth rasterization &
-        // VSM-Lite 64x64 dirty-page static shadow page cache (directional ortho DAG cascades).
+        // Track A M2 (strictly opt-in, default-OFF): SW micro-tri compute shadow depth rasterization (<= 1024 px) &
+        // VSM-Lite dirty-page static shadow page cache (64x64 pages <= 1024 px, 128x128 pages up to 2048 px).
         bool enableSwRaster = false;
         float swMaxClusterExtentPx = 12.0f;
         bool enableVsmPageCache = false;
@@ -95,8 +95,8 @@ namespace snan::viewer
         std::uint32_t alphaTestTris = 0;      // DAG mode: exact emitted triangles in bucket 2.
         std::uint32_t swChunks = 0;           // M2 SW shadow raster: surviving opaque clusters rasterized in compute.
         std::uint32_t swTris = 0;             // M2 SW shadow raster: exact triangles rasterized in compute.
-        std::uint32_t vsmDirtyPages = 0;      // M2 VSM-Lite: number of 64x64 pages rasterized this cascade (0..256).
-        std::uint32_t vsmCachedPages = 0;     // M2 VSM-Lite: number of 64x64 pages reused from cache (0..256).
+        std::uint32_t vsmDirtyPages = 0;      // M2 VSM-Lite: number of dirty pages rasterized this cascade (0..256; 64x64 <= 1024, 128x128 <= 2048).
+        std::uint32_t vsmCachedPages = 0;     // M2 VSM-Lite: number of cached pages reused this cascade (0..256).
         std::uint32_t indirectDraws = 0;
         std::uint32_t overflowFlags = 0;   // Legacy: bit b bucket overflow. DAG: bit0 chunks, bit1 survivors, bit2 indices, bit3 fallback, bit4 sw.
         double cullMs = 0.0;
@@ -179,6 +179,8 @@ namespace snan::viewer
         }
         void ClearScene();
         void InvalidateVsmCache() noexcept;
+        // Test-only hook to simulate VSM scratch texture allocation failure during pan shifts.
+        void SetForceVsmScratchFailureForTests(bool force) noexcept { m_forceVsmScratchFailure = force; }
 
         bool IsDagMode() const noexcept { return m_dagMode; }
 
@@ -297,8 +299,10 @@ namespace snan::viewer
         bool EnsureDagShaders(std::string* outError);
         bool EnsureDagStaticBuffers(std::string* outError);
         bool EnsureSwRasterResources(std::uint32_t quadW, std::uint32_t quadH, std::string* outError);
+        struct VsmQuadTarget;
         bool EnsureVsmResources(std::uint32_t cascadeIndex, std::uint32_t quadW, std::uint32_t quadH,
             std::string* outError);
+        VsmQuadTarget* EnsureVsmScratch(std::uint32_t quadW, std::uint32_t quadH);
         bool EnsureMultiViewResources(std::uint32_t viewCount, std::string* outError);
         bool EnsureMultiViewStaticBuffers(std::string* outError);
         bool EnsureMultiViewScratchCapacity(std::uint32_t viewCount);
@@ -423,7 +427,9 @@ namespace snan::viewer
         ComPtr<ID3D11PixelShader> m_psVsmComposite;
         ComPtr<ID3D11Buffer> m_vsmCB;
         std::array<VsmQuadTarget, kMaxShadowCascades> m_vsmQuads{};
-        VsmQuadTarget m_vsmScratch{};
+        std::array<VsmQuadTarget, 2> m_vsmScratches{};
+        std::uint32_t m_vsmScratchEvict = 0;
+        bool m_forceVsmScratchFailure = false;
         std::array<VsmCascadeState, kMaxShadowCascades> m_vsmStates{};
 
         // Track A M3: lazily allocated Multi-View Single-Pass Culling (0 VRAM when default-OFF).

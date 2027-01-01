@@ -19,11 +19,12 @@ cbuffer NaniteResolveCB : register(b0)
     float  GrassSaturationScale;
     float  TreeBrightnessScale;
     float  TreeSaturationScale;
-    float2 NativeResolvePad;
+    float  ObjectBrightnessScale;
+    float  ObjectSaturationScale;
 };
 
 // Slots the static permutation declares but this wrapper never samples.
-Texture2D<float4> NaniteAlbedo   : register(t0); // RGB, class in A (objects 255, treeLeaf 248, landscape 242, grass < 230)
+Texture2D<float4> NaniteAlbedo   : register(t0); // RGB, class in A (distant objects 255, other solids 252, treeLeaf 248, landscape 242, grass < 230)
 Texture2D<float4> NaniteNormals  : register(t1); // octahedral shading normal, vertex normal
 Texture2D<float4> NaniteEmission : register(t2);
 Texture2D<float4> NaniteVertex   : register(t3); // vertex colour, gloss

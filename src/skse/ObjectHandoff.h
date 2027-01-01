@@ -36,6 +36,25 @@ class SpinHandoff {
     std::vector<std::uint32_t> live_, merged_;
 };
 
+// True only when node and every ancestor up to the root are unculled AND
+// the chain reaches Skyrim's exterior WorldRootNode or shadowSceneNode[0].
+// Rejects detached subtrees held in Skyrim's Exterior Cell Buffer (cellState 4),
+// whose 3D nodes remain unculled with non-null cell parents even though Skyrim
+// no longer renders them.
+template <class Node, class IsCulled>
+bool HasVisibleScenePath(const Node* node, const Node* shadowScene, const Node* worldRoot,
+                         IsCulled isCulled) {
+    if (!node || isCulled(*node) || !node->parent) return false;
+    bool attached = false;
+    const Node* p = node->parent;
+    for (unsigned depth = 0; p && depth < 128; ++depth, p = p->parent) {
+        if (isCulled(*p)) return false;
+        if (!attached && ((shadowScene && p == shadowScene) || (worldRoot && p == worldRoot)))
+            attached = true;
+    }
+    return attached && p == nullptr;
+}
+
 enum class LodDraw { None, Objects, Trees };
 // The game's distant objects hang below its own LOD nodes and belong to no reference. A material alone proves
 // nothing: a full model can use one too, as the aqueduct of Northern Scenery does, and must stay visible.

@@ -1015,4 +1015,681 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
     }
     return v;
 }
+
+namespace {
+bool isRegularNonReparseFile(const fs::path& p) {
+    const auto a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+bool hasReparseInAncestors(const fs::path& path) {
+    if (path.empty()) return false;
+    fs::path cur = path.lexically_normal();
+    while (!cur.empty()) {
+        if (cur == cur.root_path()) break;
+        const auto a = GetFileAttributesW(cur.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        const auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+std::string canonicalDosPath(const fs::path& path, bool& outIsReparse) {
+    outIsReparse = false;
+    if (path.empty()) return {};
+    const auto a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return {};
+    if (a & FILE_ATTRIBUTE_REPARSE_POINT) {
+        outIsReparse = true;
+        return {};
+    }
+    const auto h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        outIsReparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        CloseHandle(h);
+        return {};
+    }
+    std::wstring name(1024, 0);
+    auto n = GetFinalPathNameByHandleW(h, name.data(), DWORD(name.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n > name.size()) {
+        name.resize(n);
+        n = GetFinalPathNameByHandleW(h, name.data(), DWORD(name.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(h);
+    if (!n || n >= name.size()) return {};
+    name.resize(n);
+    if (name.starts_with(L"\\\\?\\UNC\\")) name = L"\\\\" + name.substr(8);
+    else if (name.starts_with(L"\\\\?\\")) name.erase(0, 4);
+    while (name.size() > 3 && (name.back() == L'\\' || name.back() == L'/')) name.pop_back();
+    return lower(Utf8(fs::path(name)));
+}
+bool isGeneratedBuildCoreName(std::string_view core) {
+    // Exact Bake.cpp generated timestamp format:
+    //   build-YYYYMMDD-HHMMSS         (21 chars)
+    //   build-YYYYMMDD-HHMMSS-mmm     (23..28 chars, 1..6 digit sub-second/collision suffix)
+    if (!core.starts_with("build-") || core.size() < 21 || core.size() > 28) return false;
+    const auto allDigits = [](std::string_view s) {
+        return !s.empty() && std::ranges::all_of(s, [](unsigned char c) { return c >= '0' && c <= '9'; });
+    };
+    if (!allDigits(core.substr(6, 8)) || core[14] != '-' || !allDigits(core.substr(15, 6))) return false;
+    if (core.size() == 21) return true;
+    return core[21] == '-' && allDigits(core.substr(22));
+}
+bool isValidOwnedBuildName(std::string_view name) {
+    if (name.empty() || name.size() > 40) return false;
+    std::string_view core = name;
+    const auto low = lower(name);
+    for (std::string_view suffix : {".tmp", ".staging", ".part"}) {
+        if (low.ends_with(suffix)) {
+            core = name.substr(0, name.size() - suffix.size());
+            break;
+        }
+    }
+    return isGeneratedBuildCoreName(core);
+}
+bool isCacheMarkerFileName(std::string_view nameLower) {
+    return nameLower == "world.ssrc" || nameLower == "world.swld" || nameLower == "world.sman" ||
+           nameLower == "visit_candidates.txt";
+}
+bool isPendingBuildName(std::string_view name) {
+    const auto s = lower(name);
+    return s.ends_with(".tmp") || s.ends_with(".staging") || s.ends_with(".part");
+}
+bool isKnownProfileMetadataFile(std::string_view name) {
+    const auto s = lower(name);
+    return s == "cache.ini" || s == "rebuild.txt" || s == "failed.ini" || s == "gpu-hang.ini" ||
+           s == "visited_worlds.txt" || s.ends_with(".tmp");
+}
+std::wstring buildMutexName(std::string_view profileId) {
+    return L"Local\\SkyrimNaniteBuild-" + FromUtf8(profileId).wstring();
+}
+struct ProfileBuildLock {
+    HANDLE handle{};
+    bool owned{};
+    ~ProfileBuildLock() {
+        if (handle) {
+            if (owned) ReleaseMutex(handle);
+            CloseHandle(handle);
+        }
+    }
+    bool TryAcquire(std::string_view profileId) {
+        if (profileId.empty()) return false;
+        handle = CreateMutexW(nullptr, FALSE, buildMutexName(profileId).c_str());
+        if (!handle) return false;
+        const auto wait = WaitForSingleObject(handle, 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            owned = true;
+            return true;
+        }
+        CloseHandle(handle);
+        handle = nullptr;
+        return false;
+    }
+};
+struct TreeScan {
+    std::uint64_t bytes{};
+    std::uint64_t files{};
+    bool hasReparse{};
+    bool hasOwnedMarker{};
+    bool depthExceeded{};
+};
+TreeScan scanOwnedBuildTree(const fs::path& root) {
+    TreeScan result;
+    const auto rootAttr = GetFileAttributesW(root.c_str());
+    if (rootAttr == INVALID_FILE_ATTRIBUTES) return result;
+    if (rootAttr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        result.hasReparse = true;
+        return result;
+    }
+    struct Frame { fs::path dir; unsigned depth; };
+    std::vector<Frame> stack{{root, 0u}};
+    while (!stack.empty()) {
+        auto frame = std::move(stack.back());
+        stack.pop_back();
+        if (frame.depth > 8u) {
+            result.depthExceeded = true;
+            return result;
+        }
+        WIN32_FIND_DATAW data{};
+        const auto h = FindFirstFileExW((frame.dir / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+                                        nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            const std::wstring_view fname(data.cFileName);
+            if (fname == L"." || fname == L"..") continue;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                result.hasReparse = true;
+                break;
+            }
+            const auto child = frame.dir / fname;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (frame.depth == 0u &&
+                    (isRegularNonReparseFile(child / L"world.ssrc") || isRegularNonReparseFile(child / L"world.swld") ||
+                     isRegularNonReparseFile(child / L"world.sman"))) {
+                    result.hasOwnedMarker = true;
+                }
+                stack.push_back({child, frame.depth + 1u});
+            } else {
+                if (frame.depth == 0u && lower(Utf8(fs::path(fname))) == "visit_candidates.txt")
+                    result.hasOwnedMarker = true;
+                result.bytes += (std::uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                ++result.files;
+            }
+        } while (FindNextFileW(h, &data));
+        FindClose(h);
+        if (result.hasReparse) return result;
+    }
+    return result;
+}
+bool hasSiblingReparseToProfile(const fs::path& profileFolder, std::string_view canonicalProfileLower) {
+    const auto parent = profileFolder.parent_path();
+    if (parent.empty() || parent == profileFolder || canonicalProfileLower.empty()) return false;
+    const auto selfName = lower(Utf8(profileFolder.filename()));
+    WIN32_FIND_DATAW data{};
+    const auto h = FindFirstFileExW((parent / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+                                    nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool shared = false;
+    do {
+        const std::wstring_view fname(data.cFileName);
+        if (fname == L"." || fname == L"..") continue;
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (lower(Utf8(fs::path(fname))) == selfName) continue;
+        const auto target = PhysicalPath(parent / fname);
+        if (target.empty()) continue;
+        auto targetLower = lower(Utf8(target));
+        while (targetLower.size() > 3 && (targetLower.back() == '\\' || targetLower.back() == '/'))
+            targetLower.pop_back();
+        if (targetLower == canonicalProfileLower || targetLower.starts_with(std::string(canonicalProfileLower) + "\\")) {
+            shared = true;
+            break;
+        }
+    } while (FindNextFileW(h, &data));
+    FindClose(h);
+    return shared;
+}
+bool safeDeleteOwnedTree(const fs::path& targetDir, std::string_view canonicalProfileLower, std::string& outError) {
+    bool isReparse = false;
+    const auto canonTarget = canonicalDosPath(targetDir, isReparse);
+    if (isReparse || canonTarget.empty()) {
+        outError = "Refused: target build is missing or is a symlink/junction.";
+        return false;
+    }
+    auto canonParent = lower(Utf8(fs::path(FromUtf8(canonTarget)).parent_path()));
+    while (canonParent.size() > 3 && (canonParent.back() == '\\' || canonParent.back() == '/'))
+        canonParent.pop_back();
+    if (canonParent != canonicalProfileLower) {
+        outError = "Refused: target build resolved outside the active profile folder.";
+        return false;
+    }
+    const auto preflight = scanOwnedBuildTree(targetDir);
+    if (preflight.hasReparse || preflight.depthExceeded || !preflight.hasOwnedMarker) {
+        outError = preflight.hasReparse
+            ? "Refused: target build contains a symlink or junction."
+            : preflight.depthExceeded
+                ? "Refused: target build exceeded maximum directory depth."
+                : "Refused: target build does not have verified SkyrimNanite cache markers.";
+        return false;
+    }
+
+    auto deleteRegularFile = [&](const fs::path& filePath, DWORD fileAttr) -> bool {
+        if (DeleteFileW(filePath.c_str())) return true;
+        const auto err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED && (fileAttr & FILE_ATTRIBUTE_READONLY)) {
+            SetFileAttributesW(filePath.c_str(), fileAttr & ~FILE_ATTRIBUTE_READONLY);
+            if (DeleteFileW(filePath.c_str())) return true;
+        }
+        outError = std::format("Could not delete file {} (Win32 error {}).", Utf8(filePath.filename()), GetLastError());
+        return false;
+    };
+
+    // Post-order deletion without ever following reparse points.
+    // Delete SkyrimNanite marker files LAST in each directory so a partial/locked-file failure
+    // leaves the folder identifiable as a stale build rather than stranding it as unrecognized.
+    struct DirNode {
+        fs::path dir;
+        bool expanded{};
+        std::vector<std::pair<fs::path, DWORD>> deferredMarkers;
+    };
+    std::vector<DirNode> stack{{targetDir, false, {}}};
+    while (!stack.empty()) {
+        auto& top = stack.back();
+        const auto attr = GetFileAttributesW(top.dir.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            stack.pop_back();
+            continue;
+        }
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+            outError = "Refused: reparse point appeared during cleanup.";
+            return false;
+        }
+        if (!top.expanded) {
+            top.expanded = true;
+            const auto currentDir = top.dir;
+            WIN32_FIND_DATAW data{};
+            const auto h = FindFirstFileExW((currentDir / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+                                            nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (h != INVALID_HANDLE_VALUE) {
+                std::vector<fs::path> subdirs;
+                std::vector<std::pair<fs::path, DWORD>> markers;
+                bool failed = false;
+                do {
+                    const std::wstring_view fname(data.cFileName);
+                    if (fname == L"." || fname == L"..") continue;
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        outError = "Refused: encountered symlink or junction inside build folder.";
+                        failed = true;
+                        break;
+                    }
+                    const auto child = currentDir / fname;
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        subdirs.push_back(child);
+                    } else if (isCacheMarkerFileName(lower(Utf8(fs::path(fname))))) {
+                        markers.emplace_back(child, data.dwFileAttributes);
+                    } else {
+                        if (!deleteRegularFile(child, data.dwFileAttributes)) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                } while (FindNextFileW(h, &data));
+                FindClose(h);
+                if (failed) return false;
+                top.deferredMarkers = std::move(markers);
+                for (auto& sub : subdirs) stack.push_back({std::move(sub), false, {}});
+            }
+            continue;
+        }
+        auto deferred = std::move(top.deferredMarkers);
+        const auto dirToRemove = std::move(top.dir);
+        stack.pop_back();
+        for (const auto& [markerPath, markerAttr] : deferred) {
+            const auto curAttr = GetFileAttributesW(markerPath.c_str());
+            if (curAttr == INVALID_FILE_ATTRIBUTES) continue;
+            if (curAttr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                outError = "Refused: reparse point appeared during cleanup.";
+                return false;
+            }
+            if (!deleteRegularFile(markerPath, curAttr | (markerAttr & FILE_ATTRIBUTE_READONLY)))
+                return false;
+        }
+        if (attr & FILE_ATTRIBUTE_READONLY)
+            SetFileAttributesW(dirToRemove.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+        if (!RemoveDirectoryW(dirToRemove.c_str())) {
+            outError = std::format("Could not remove directory {} (Win32 error {}).", Utf8(dirToRemove.filename()), GetLastError());
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+std::string FormatByteSize(std::uint64_t bytes) {
+    constexpr double kKiB = 1024.0;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr double kGiBVal = 1024.0 * 1024.0 * 1024.0;
+    if (bytes >= std::uint64_t(kGiBVal)) return std::format("{:.2f} GiB", double(bytes) / kGiBVal);
+    if (bytes >= std::uint64_t(kMiB)) return std::format("{:.1f} MiB", double(bytes) / kMiB);
+    if (bytes >= std::uint64_t(kKiB)) return std::format("{:.1f} KiB", double(bytes) / kKiB);
+    return std::format("{} B", bytes);
+}
+
+CacheSpaceEstimate EstimateBuildSpace(Detail detail, std::size_t seasonCount, bool virtualTerrain, bool allWorlds) {
+    CacheSpaceEstimate est;
+    // Base ranges reflect typical Balanced vs High builds; actual size varies substantially with
+    // modlist density, texture resolution, world count, and seasons.
+    std::uint64_t low = (detail == Detail::Balanced) ? 2ull * kGiB : (detail == Detail::High ? 5ull * kGiB : 3ull * kGiB);
+    std::uint64_t high = SpaceNeeded(detail == Detail::Balanced ? Detail::Balanced : Detail::High);
+    if (seasonCount > 0) {
+        const auto s = std::min<std::size_t>(seasonCount, 4);
+        low += s * (kGiB / 2);
+        high += s * (2 * kGiB);
+    }
+    if (virtualTerrain) {
+        low += kGiB / 2;
+        high += 2 * kGiB;
+    }
+    if (allWorlds) {
+        low += kGiB;
+        high += 4 * kGiB;
+    }
+    est.lowBytes = low;
+    est.highBytes = high;
+    const auto roundGiB = [](std::uint64_t b) { return std::max<std::uint64_t>(1, (b + kGiB / 2) / kGiB); };
+    est.summary = std::format("~{} - {} GiB (rough estimate; varies with modlist size, worlds, and seasons; rebuilds need extra temporary space)",
+                              roundGiB(low), roundGiB(high));
+    return est;
+}
+
+bool IsBuildActiveForProfile(std::string_view profileId) {
+    if (profileId.empty()) return false;
+    const auto h = OpenMutexW(SYNCHRONIZE, FALSE, buildMutexName(profileId).c_str());
+    if (!h) return false;
+    const auto wait = WaitForSingleObject(h, 0);
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+        ReleaseMutex(h);
+        CloseHandle(h);
+        return false;
+    }
+    CloseHandle(h);
+    return wait == WAIT_TIMEOUT;
+}
+
+CacheInventory InspectCacheStorage(const fs::path& profileFolder, const fs::path& activeBuildPath,
+                                   Detail detail, std::string_view profileId,
+                                   bool inGameCookRunning, std::size_t seasonCount,
+                                   bool virtualTerrain, bool allWorlds) {
+    CacheInventory inv;
+    inv.profileId = std::string(profileId);
+    inv.profilePath = profileFolder;
+    inv.estimate = EstimateBuildSpace(detail, seasonCount, virtualTerrain, allWorlds);
+    inv.cookActive = inGameCookRunning || IsBuildActiveForProfile(profileId);
+
+    if (profileFolder.empty() || !profileFolder.is_absolute()) {
+        inv.hasUnsafePath = true;
+        inv.unsafeReason = "Active profile cache path is not set or not absolute; cleanup disabled.";
+        return inv;
+    }
+    inv.freeDiskBytes = FreeSpace(profileFolder);
+
+    if (profileFolder == profileFolder.parent_path() || profileFolder == profileFolder.root_path()) {
+        inv.hasUnsafePath = true;
+        inv.unsafeReason = "Profile path points to a drive root; cleanup disabled.";
+        return inv;
+    }
+    if (hasReparseInAncestors(profileFolder)) {
+        inv.hasUnsafePath = true;
+        inv.unsafeReason = "Profile path or an ancestor is a symlink/junction; cleanup disabled.";
+        return inv;
+    }
+    bool profileReparse = false;
+    const auto canonProfile = canonicalDosPath(profileFolder, profileReparse);
+    if (profileReparse) {
+        inv.hasUnsafePath = true;
+        inv.unsafeReason = "Profile folder is a symlink or junction; cleanup disabled.";
+        return inv;
+    }
+    if (canonProfile.empty() || !isFolder(profileFolder)) {
+        inv.unsafeReason = "Profile cache folder does not exist yet.";
+        return inv;
+    }
+    if (!profileId.empty() && lower(Utf8(profileFolder.filename())) != lower(profileId)) {
+        inv.sharedProfile = true;
+        inv.unsafeReason = "Profile folder name does not match the active profile ID; cleanup disabled.";
+    }
+    if (!inv.sharedProfile && hasSiblingReparseToProfile(profileFolder, canonProfile)) {
+        inv.sharedProfile = true;
+        inv.unsafeReason = "Another profile links to this cache folder; cleanup disabled.";
+    }
+
+    // Verify cache.ini ownership without following symlinks.
+    const auto cacheIni = profileFolder / L"cache.ini";
+    const auto iniAttr = GetFileAttributesW(cacheIni.c_str());
+    const bool iniIsReparse = iniAttr != INVALID_FILE_ATTRIBUTES && (iniAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (iniIsReparse) {
+        inv.hasUnsafePath = true;
+        inv.unsafeReason = "cache.ini is a symlink/reparse point; cleanup disabled.";
+        return inv;
+    }
+    const auto record = LoadRecord(profileFolder);
+    if (!record) {
+        if (inv.unsafeReason.empty())
+            inv.unsafeReason = "No valid active cache.ini record found; cleanup disabled.";
+    } else {
+        inv.activeBuildName = record->build;
+    }
+
+    // Check activeBuildPath currently loaded by the runtime (may differ from cache.ini if rebuilt mid-session).
+    std::string runtimeActiveBuildLower;
+    if (!activeBuildPath.empty()) {
+        if (hasReparseInAncestors(activeBuildPath)) {
+            inv.hasUnsafePath = true;
+            inv.unsafeReason = "Active runtime build path contains a symlink/junction; cleanup disabled.";
+            return inv;
+        }
+        bool activeReparse = false;
+        const auto canonActive = canonicalDosPath(activeBuildPath, activeReparse);
+        if (activeReparse) {
+            inv.hasUnsafePath = true;
+            inv.unsafeReason = "Active runtime build path is a symlink/junction; cleanup disabled.";
+            return inv;
+        }
+        if (canonActive.empty()) {
+            inv.hasUnsafePath = true;
+            inv.unsafeReason = "Active runtime build path could not be verified; cleanup disabled.";
+            return inv;
+        }
+        const auto prefix = canonProfile + "\\";
+        if (canonActive.starts_with(prefix)) {
+            auto rel = canonActive.substr(prefix.size());
+            const auto slash = rel.find('\\');
+            runtimeActiveBuildLower = slash == rel.npos ? rel : rel.substr(0, slash);
+            if (inv.activeBuildName.empty() && !runtimeActiveBuildLower.empty())
+                inv.activeBuildName = Utf8(activeBuildPath.filename());
+        }
+    }
+
+    const auto recordBuildLower = record ? lower(record->build) : std::string{};
+    Key snap;
+    snap.Text("cache-inventory-v1");
+    snap.Text(canonProfile);
+    snap.Text(lower(profileId));
+    snap.Text(recordBuildLower);
+    snap.Number(record ? record->key : 0ull);
+    snap.Text(record ? record->finished : std::string_view{});
+    snap.Text(runtimeActiveBuildLower);
+
+    WIN32_FIND_DATAW data{};
+    const auto h = FindFirstFileExW((profileFolder / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+                                    nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h != INVALID_HANDLE_VALUE) {
+        struct RawEntry {
+            std::wstring wname;
+            std::string utf8;
+            DWORD attr{};
+            std::uint64_t fileSize{};
+        };
+        std::vector<RawEntry> entries;
+        do {
+            const std::wstring_view fname(data.cFileName);
+            if (fname == L"." || fname == L"..") continue;
+            entries.push_back({std::wstring(fname), Utf8(fs::path(fname)), data.dwFileAttributes,
+                               (std::uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow});
+        } while (FindNextFileW(h, &data));
+        FindClose(h);
+
+        std::ranges::sort(entries, {}, [](const RawEntry& e) { return lower(e.utf8); });
+        for (const auto& e : entries) {
+            const auto full = profileFolder / e.wname;
+            if (e.attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                if (e.attr & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (isValidOwnedBuildName(e.utf8)) {
+                        CacheBuildEntry entry;
+                        entry.name = e.utf8;
+                        entry.hasReparsePoint = true;
+                        entry.note = "symlink/junction (skipped)";
+                        inv.builds.push_back(std::move(entry));
+                    } else {
+                        ++inv.unknownEntries;
+                    }
+                } else {
+                    ++inv.unknownEntries;
+                }
+                inv.hasUnsafePath = true;
+                if (inv.unsafeReason.empty())
+                    inv.unsafeReason = "Found a symlink or junction inside the profile folder; cleanup disabled.";
+                continue;
+            }
+            if (!(e.attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                inv.totalProfileBytes += e.fileSize;
+                if (!isKnownProfileMetadataFile(e.utf8)) ++inv.unknownEntries;
+                continue;
+            }
+
+            const auto nameLower = lower(e.utf8);
+            const bool isRecordActive = !recordBuildLower.empty() && nameLower == recordBuildLower;
+            const bool isRuntimeActive = !runtimeActiveBuildLower.empty() && nameLower == runtimeActiveBuildLower;
+            const bool isActiveDir = isRecordActive || isRuntimeActive;
+            if (!isActiveDir && !isValidOwnedBuildName(e.utf8)) {
+                ++inv.unknownEntries;
+                continue;
+            }
+
+            const auto scan = scanOwnedBuildTree(full);
+            inv.totalProfileBytes += scan.bytes;
+
+            CacheBuildEntry entry;
+            entry.name = e.utf8;
+            entry.bytes = scan.bytes;
+            entry.hasReparsePoint = scan.hasReparse;
+            entry.active = isActiveDir;
+            entry.temporary = isPendingBuildName(e.utf8);
+
+            if (entry.active) {
+                inv.activeBuildBytes += scan.bytes;
+                entry.note = isRecordActive && isRuntimeActive ? "active build"
+                           : isRuntimeActive ? "in use by current session" : "active in cache.ini";
+            } else if (scan.hasReparse) {
+                inv.hasUnsafePath = true;
+                entry.note = "contains symlink/junction (preserved)";
+                if (inv.unsafeReason.empty())
+                    inv.unsafeReason = "Found a symlink or junction inside a build folder; cleanup disabled.";
+            } else if (scan.depthExceeded) {
+                ++inv.unknownEntries;
+                entry.note = "unexpected directory depth (preserved)";
+            } else if (entry.temporary) {
+                ++inv.pendingBuilds;
+                entry.note = "pending staging folder (preserved)";
+            } else if (!scan.hasOwnedMarker) {
+                ++inv.unknownEntries;
+                entry.note = "unrecognized contents (preserved)";
+            } else {
+                entry.stale = record.has_value() && !inv.sharedProfile && !inv.hasUnsafePath && !inv.cookActive;
+                entry.note = entry.stale ? "old build (reclaimable)" : "old build (cleanup paused)";
+            }
+
+            snap.Text(nameLower);
+            snap.Number(entry.bytes);
+            snap.Number(scan.files);
+            snap.Number(std::uint64_t(entry.active) | (std::uint64_t(entry.temporary) << 1) |
+                        (std::uint64_t(entry.stale) << 2) | (std::uint64_t(entry.hasReparsePoint) << 3) |
+                        (std::uint64_t(scan.hasOwnedMarker) << 4));
+            inv.builds.push_back(std::move(entry));
+        }
+    }
+
+    // If any later entry triggered hasUnsafePath or sharedProfile or cookActive, enforce fail-closed across ALL entries.
+    const bool allowCleanup = record.has_value() && !inv.hasUnsafePath && !inv.sharedProfile &&
+                              !inv.cookActive && inv.unsafeReason.empty();
+    for (auto& b : inv.builds) {
+        if (!allowCleanup) {
+            if (b.stale) {
+                b.stale = false;
+                b.note = inv.cookActive ? "old build (cook in progress)" : "old build (cleanup disabled)";
+            }
+        } else if (b.stale) {
+            inv.staleNames.push_back(b.name);
+            inv.reclaimableBytes += b.bytes;
+        }
+    }
+    snap.Number(inv.staleNames.size());
+    for (const auto& s : inv.staleNames) snap.Text(lower(s));
+    const auto tok = snap.Value();
+    inv.snapshotToken = tok ? tok : 1ull;
+    return inv;
+}
+
+CacheCleanupResult CleanStaleCacheBuilds(const fs::path& profileFolder, const fs::path& activeBuildPath,
+                                         std::string_view profileId,
+                                         std::span<const std::string> expectedNames,
+                                         std::uint64_t expectedSnapshotToken,
+                                         bool inGameCookRunning) {
+    CacheCleanupResult res;
+    if (inGameCookRunning) {
+        res.error = "Refused: an in-game cache build is currently running.";
+        return res;
+    }
+    if (profileId.empty()) {
+        res.error = "Refused: active profile ID is unknown.";
+        return res;
+    }
+    if (expectedNames.empty() || expectedSnapshotToken == 0) {
+        res.error = "Refused: no previewed stale builds were confirmed.";
+        return res;
+    }
+    // Validate every caller-supplied name before touching disk.
+    std::vector<std::string> requestedSorted;
+    requestedSorted.reserve(expectedNames.size());
+    for (const auto& name : expectedNames) {
+        if (!isValidOwnedBuildName(name) || isPendingBuildName(name)) {
+            res.error = "Refused: requested cleanup list contains an invalid or non-stale build name.";
+            return res;
+        }
+        requestedSorted.push_back(lower(name));
+    }
+    std::ranges::sort(requestedSorted);
+    if (std::ranges::adjacent_find(requestedSorted) != requestedSorted.end()) {
+        res.error = "Refused: duplicate build name in cleanup selection.";
+        return res;
+    }
+
+    // Hold the profile build mutex across re-inspection and deletion so no builder can race us.
+    ProfileBuildLock buildLock;
+    if (!buildLock.TryAcquire(profileId)) {
+        res.error = "Refused: another build is currently running for this profile.";
+        return res;
+    }
+
+    const auto fresh = InspectCacheStorage(profileFolder, activeBuildPath, Detail::Auto, profileId, false);
+    if (fresh.hasUnsafePath || fresh.sharedProfile || fresh.cookActive || !fresh.unsafeReason.empty()) {
+        res.error = !fresh.unsafeReason.empty()
+            ? fresh.unsafeReason
+            : "Refused: cache folder failed safety verification.";
+        return res;
+    }
+    if (fresh.snapshotToken != expectedSnapshotToken) {
+        res.error = "Refused: cache contents changed since preview. Refresh and review before deleting.";
+        return res;
+    }
+    std::vector<std::string> freshSorted;
+    freshSorted.reserve(fresh.staleNames.size());
+    for (const auto& name : fresh.staleNames) freshSorted.push_back(lower(name));
+    std::ranges::sort(freshSorted);
+    if (freshSorted != requestedSorted) {
+        res.error = "Refused: cleanup selection no longer matches the current stale builds.";
+        return res;
+    }
+
+    bool profileReparse = false;
+    const auto canonProfile = canonicalDosPath(profileFolder, profileReparse);
+    if (profileReparse || canonProfile.empty()) {
+        res.error = "Refused: profile folder could not be canonically verified.";
+        return res;
+    }
+
+    for (const auto& entry : fresh.builds) {
+        if (!entry.stale) continue;
+        std::string deleteErr;
+        if (!safeDeleteOwnedTree(profileFolder / FromUtf8(entry.name), canonProfile, deleteErr)) {
+            const auto baseErr = deleteErr.empty() ? ("Could not safely remove " + entry.name) : deleteErr;
+            if (res.removedCount > 0) {
+                res.error = std::format("Removed {} old build{} before error: {}",
+                                        res.removedCount, res.removedCount == 1 ? "" : "s", baseErr);
+            } else {
+                res.error = baseErr;
+            }
+            return res;
+        }
+        ++res.removedCount;
+        res.reclaimedBytes += entry.bytes;
+        res.removedNames.push_back(entry.name);
+    }
+    res.ok = true;
+    return res;
+}
 } // namespace snan::autocook

@@ -117,11 +117,14 @@ namespace snan::viewer
         float grassSaturationScale = 1.f;
         float treeBrightnessScale = 1.f;
         float treeSaturationScale = 1.f;
-        float pad[2]{};
+        float objectBrightnessScale = 1.f;
+        float objectSaturationScale = 1.f;
     };
     static_assert(offsetof(NativeResolveConstants, grassBrightnessScale) == 240);
     static_assert(offsetof(NativeResolveConstants, grassSaturationScale) == 252);
     static_assert(offsetof(NativeResolveConstants, treeBrightnessScale) == 256);
     static_assert(offsetof(NativeResolveConstants, treeSaturationScale) == 260);
+    static_assert(offsetof(NativeResolveConstants, objectBrightnessScale) == 264);
+    static_assert(offsetof(NativeResolveConstants, objectSaturationScale) == 268);
     static_assert(sizeof(NativeResolveConstants) == 272);
 }

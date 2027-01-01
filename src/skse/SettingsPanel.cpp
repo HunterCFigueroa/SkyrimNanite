@@ -4,6 +4,7 @@
 #include <imgui_impl_dx11.h>
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <chrono>
 #include <format>
 #include <mutex>
@@ -30,6 +31,8 @@ bool chosenAllWorlds{};
 bool inheritedAllWorlds{};
 bool chosenInGameCook{true};
 bool readChoices{};
+bool cachePreviewOpen{};
+std::uint64_t cachePreviewToken{};
 
 ImGuiKey Translate(std::uint32_t scan) {
     switch (scan) {
@@ -155,7 +158,19 @@ void Style(float scale) {
     c[ImGuiCol_ButtonActive] = {.16f, .29f, .36f, 1};
     c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrab] = c[ImGuiCol_SliderGrabActive] = {.45f, .78f, .92f, 1};
     c[ImGuiCol_Header] = c[ImGuiCol_HeaderHovered] = c[ImGuiCol_HeaderActive] = {.19f, .34f, .42f, 1};
+    c[ImGuiCol_Tab] = {.12f, .15f, .18f, 1};
+    c[ImGuiCol_TabHovered] = {.24f, .43f, .53f, 1};
+    c[ImGuiCol_TabActive] = {.19f, .34f, .42f, 1};
+    c[ImGuiCol_TabUnfocused] = {.12f, .15f, .18f, 1};
+    c[ImGuiCol_TabUnfocusedActive] = {.19f, .34f, .42f, 1};
+    c[ImGuiCol_ScrollbarBg] = {.10f, .12f, .14f, .85f};
+    c[ImGuiCol_ScrollbarGrab] = {.30f, .42f, .48f, 1};
+    c[ImGuiCol_ScrollbarGrabHovered] = {.38f, .56f, .65f, 1};
+    c[ImGuiCol_ScrollbarGrabActive] = {.45f, .78f, .92f, 1};
     c[ImGuiCol_TextDisabled] = {.62f, .66f, .70f, 1};
+    style.TabRounding = 4;
+    style.ScrollbarRounding = 4;
+    style.ScrollbarSize = 14;
     style.ScaleAllSizes(scale);
     style.MouseCursorScale = scale;
 }
@@ -222,13 +237,19 @@ void Note(const std::string& text) {
     ImGui::PopTextWrapPos();
 }
 
-void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
+void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxWindowHeight) {
     const auto& s = v.settings;
     const auto toggle = [&](const char* label, bool on, const char* key, const char* hint) {
         if (ImGui::Checkbox(label, &on)) r.changes.push_back({"SkyrimNanite", key, OnOff(on)});
         Hint(hint);
     };
+    const auto& style = ImGui::GetStyle();
+    const float footerReserve = style.ItemSpacing.y * 3.f + ImGui::GetFrameHeight() + style.WindowPadding.y + 8.f * uiScale;
+    const auto bodyHeightBudget = [&]() {
+        return SettingsPanel::ComputeMaxBodyHeight(maxWindowHeight, uiScale, ImGui::GetCursorPosY(), footerReserve);
+    };
 
+    // Pinned top header: master toggle + status note remain visible across all tabs.
     bool enabled = s.enabled;
     if (ImGui::Checkbox("Draw the new distance", &enabled)) r.toggle = true;
     Hint("Switch back and forth to compare with the game's own distance. Lasts until you close the game.");
@@ -241,269 +262,439 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
          v.ready ? "On" : !v.stale.empty() ? "Waiting for a new build. You see the game's own distance." :
          "Shows as soon as you are outside in a world that was built.");
 
-    if (const auto& seasons = v.seasons; !seasons.status.empty()) {
-        ImGui::SeparatorText("Seasons");
-        ImGui::TextWrapped("%s", seasons.status.c_str());
-        constexpr std::array labels{"Base", "Winter (win)", "Spring (spr)", "Summer (sum)", "Autumn (aut)", "Auto (SoS)"};
-        ImGui::SetNextItemWidth(ImGui::CalcTextSize("Summer (sum)     ").x + ImGui::GetFrameHeight());
-        if (ImGui::BeginCombo("Season", labels[seasons.choice])) {
-            for (unsigned item : std::array<unsigned, 6>{SeasonSession::Auto, SeasonTracker::Winter, SeasonTracker::Spring,
-                                                       SeasonTracker::Summer, SeasonTracker::Autumn, SeasonSession::Base}) {
-                if (!SeasonSession::Available(item, seasons.cached)) continue;
-                if (ImGui::Selectable(labels[item], seasons.choice == item)) r.seasonAction = item;
-                if (seasons.choice == item) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-        Hint("Changes distant scenery only. Auto follows Seasons of Skyrim.");
-        if (seasons.choice != SeasonSession::Auto) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(this session only)");
-        } else if (seasons.canApply) {
-            ImGui::SameLine();
-            if (ImGui::Button("Apply calendar now")) r.seasonAction = SeasonSession::Apply;
-            Hint("Update distant scenery now. Nearby objects still follow Seasons of Skyrim.");
-        }
-        if (const auto warnings = v.startup.SeasonWarnings(v.seasonNotice); !warnings.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
-            ImGui::TextWrapped("%s", warnings.c_str());
-            ImGui::PopStyleColor();
-            if (v.startup.automatic && SeasonPanel::NeedsRebuild(v.seasonNotice, !v.startup.winterRestartNotice.empty())) {
-                ImGui::PushID("Seasons");
-                if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at next launch"))
-                    r.ToggleRebuild(v.rebuildAsked);
-                ImGui::PopID();
-            }
-        }
-    }
-    ImGui::SeparatorText("Picture");
-    toggle("Distant grass", s.enableDistantGrass, "EnableDistantGrass", "Grass beyond the game's own. Turning it on may need a loading screen.");
-    if (s.enableDistantGrass) {
-        static float distance{};
-        if (!ImGui::IsAnyItemActive()) distance = s.grassMaxDistance / 4096.f;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass distance  ").x);
-        ImGui::SliderFloat("Grass distance", &distance, 4.f, 24.f, "%.0f cells", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "GrassMaxDistance", std::format("{:.0f}", distance * 4096.f)});
-        Hint("Shorter is faster.");
-
-        float brightness = s.grassBrightness;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass brightness  ").x);
-        ImGui::SliderFloat("Grass brightness", &brightness, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.grassBrightness = brightness;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "GrassBrightness", std::format("{:.2f}", brightness)});
-        Hint("Match distant grass brightness to your ENB, Community Shaders, or grass mods.");
-
-        float grassSat = s.grassSaturation;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass saturation  ").x);
-        ImGui::SliderFloat("Grass saturation", &grassSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.grassSaturation = grassSat;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "GrassSaturation", std::format("{:.2f}", grassSat)});
-        Hint("Adjust distant grass color saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
-        if (s.nativeGrassLimit > 0.f)
-            ImGui::TextDisabled(s.autoNativeGrassLimit ? "Native grass range up to %.0f units (auto)" :
-                                                        "Native grass limit %.0f units", s.nativeGrassLimit);
-        else
-            ImGui::TextDisabled("Loaded cells left to Skyrim%s", s.autoNativeGrassLimit ? " (auto)" : "");
-        Hint("Auto follows the game's grass fade and each plant's alpha test.\n"
-             "Set NativeGrassLimit in SkyrimNanite_Custom.ini to override it.");
-        if (!v.ngioWarning.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
-            ImGui::PushTextWrapPos(0);
-            ImGui::TextUnformatted(v.ngioWarning.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::PopStyleColor();
-        }
-    }
-    toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
-    toggle("3D World Map", s.worldMap, "WorldMap",
-           "Draw 3D cities, rocks, and trees on the 3D World Map using the loaded exterior world.\n"
-           "Auto-skips Paper/FWMF maps, never affects the Local Map, and keeps the game's map when opened indoors.");
-    if (!v.flatWorldMapReason.empty()) {
-        Note(s.worldMap
-                 ? std::format("Paper/flat map detected ({}), manually overridden on", v.flatWorldMapReason)
-                 : std::format("Auto-skipped: paper/flat map detected ({})", v.flatWorldMapReason));
-    }
-    toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
-    if (s.treeSway) {
-        float sway = s.treeSwayStrength;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree sway strength  ").x);
-        ImGui::SliderFloat("Tree sway strength", &sway, 0.1f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.treeSwayStrength = sway;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "TreeSwayStrength", std::format("{:.2f}", sway)});
-        Hint("Scale how much distant 3D trees bend and flutter in the wind.");
-    }
-    {
-        float treeBright = s.treeBrightness;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree brightness  ").x);
-        ImGui::SliderFloat("Tree brightness", &treeBright, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.treeBrightness = treeBright;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "TreeBrightness", std::format("{:.2f}", treeBright)});
-        Hint("Match distant 3D tree foliage brightness to your ENB, Community Shaders, or tree mods.");
-
-        float treeSat = s.treeSaturation;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree saturation  ").x);
-        ImGui::SliderFloat("Tree saturation", &treeSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.treeSaturation = treeSat;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "TreeSaturation", std::format("{:.2f}", treeSat)});
-        Hint("Adjust distant 3D tree foliage saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
-    }
-    if (v.startup.environment.communityShaders && !v.startup.environment.enb)
-        toggle("CS Snow Cover", s.csSnowCover, "CSSnowCover",
-               "Apply Community Shaders Snow Cover accumulation, altitude snowline, and foliage tint to distant surfaces.");
-    if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
-        "Evens out dark ground noise when distant ground tiles are darker than near cells. Turn off or Rebuild if distant ground looks too bright.");
-    if (v.startup.environment.enb) {
-        toggle("Light like ENB", s.enbLighting, "ENBLighting", "Follows the light and fog of your ENB preset.");
-        toggle("ENB shadows and ambient occlusion", s.enbShading, "ENBShading", "Gives distant objects the shading that ENB gives nearby ones.");
-        toggle("Shadows on distant ground", s.groundShadows, "GroundShadows",
-               "Distant trees and buildings also shade the ground. Turning it on needs a restart.");
-        if (s.groundShadows && !v.groundShadows) Note("Shadows on distant ground start with the next launch.");
-    }
-
-    ImGui::SeparatorText("Rasterizer");
-    toggle("SoftwareRaster", s.softwareRaster, "SoftwareRaster",
-           "Experimental. Draw small opaque clusters in compute. Large objects and foliage stay on hardware.");
-    using Mode = RasterStatus::Mode;
-    if (!enabled || !v.ready || !v.fallback.empty()) ImGui::TextDisabled("Inactive");
-    else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
-    else if (v.raster.mode == Mode::Hardware) ImGui::TextUnformatted("HW");
-    else if (v.raster.mode == Mode::Coverage)
-        ImGui::Text("Hybrid (Coverage)   SW %u   HW %u", v.raster.software, v.raster.hardware);
-    else ImGui::Text("Hybrid (%s)   SW %u   HW %u", v.raster.mode == Mode::Nvapi ? "NVAPI 64-bit" : "SM5",
-                     v.raster.software, v.raster.hardware);
-    Hint("Triangles in the last completed main view. Excludes grass and terrain.");
-    static constexpr const char* views[]{"Lit", "Clusters", "LOD level", "Normals", "Overdraw", "Wireframe",
-                                         "Heatmap (SW/HW)", "Triangles"};
-    static_assert(std::size(views) == Config::debugModeCount);
-    int mode = int(s.debugMode);
-    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Heatmap (SW/HW)").x + ImGui::GetFrameHeight() * 2);
-    if (ImGui::Combo("Debug view", &mode, views, int(std::size(views)))) r.debugMode = unsigned(mode);
-    Hint("Session only. Heatmap shows software in orange and hardware in blue. LOD, normals, overdraw and wireframe use hardware.");
-    if (mode != 0) {
-        ImGui::BeginDisabled(s.debugSplitSweep);
-        float percent = 100.f * s.debugSplit;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Split wipe  ").x);
-        ImGui::SliderFloat("Split wipe", &percent, 0.f, 100.f, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.debugSplit = percent / 100.f;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "DebugSplit", std::format("{:.3f}", percent / 100.f)});
-        Hint("0% shows the full debug view. Drag right to reveal Lit on the left. 100% is fully Lit.");
-        ImGui::EndDisabled();
-
-        float feather = s.debugSplitFeatherPx;
-        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Soft fade  ").x);
-        ImGui::SliderFloat("Soft fade", &feather, 0.f, 300.f, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemActive()) r.preview.debugSplitFeatherPx = feather;
-        if (ImGui::IsItemDeactivatedAfterEdit())
-            r.changes.push_back({"SkyrimNanite", "DebugSplitFeatherPx", std::format("{:.0f}", feather)});
-        Hint("0 px draws a crisp divider. Increase the width for a softer blend.");
-        toggle("Auto-sweep", s.debugSplitSweep, "DebugSplitSweep", "Sweep left and right every seven seconds.");
-    }
-
-    ImGui::SeparatorText("Build");
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextUnformatted(v.startup.status.c_str());
-    ImGui::PopTextWrapPos();
-    if (!v.stale.empty()) Note("It does not match the loaded game: " + v.stale);
-    if (v.startup.automatic) {
-        if (v.startup.build) {
-            const auto& b = *v.startup.build;
-            Note(std::format("{} detail, took {} min {} s", b.detail == autocook::Detail::High ? "High" : "Balanced", b.seconds / 60, b.seconds % 60));
-            if (b.failedMeshes)
-                Note(std::format("{} models with {} placements are missing from your mods and were left out", b.failedMeshes, b.failedPlacements));
-        }
-        Note("Saved in " + autocook::Utf8(v.startup.profile));
-        const char* names[]{"Automatic", "High", "Balanced"};
-        if (!readChoices) {
-            const auto cs = autocook::Settings::Load(v.startup.ini, v.startup.own);
-            chosenDetail = cs.detail;
-            chosenAllWorlds = cs.allWorlds;
-            inheritedAllWorlds = autocook::Settings::Load(v.startup.ini, {}).allWorlds;
-            chosenInGameCook = cs.inGameCook;
-            const auto hang = autocook::LoadGpuHang(v.startup.profile);
-            highReset = hang && hang->detail == autocook::Detail::High && autocook::IsDriverReset(hang->reason);
-            readChoices = true;
-        }
-        int detail = int(chosenDetail);
-        ImGui::SetNextItemWidth(ImGui::CalcTextSize("Automatic").x * 2.2f);
-        if (ImGui::Combo("Detail", &detail, names, 3)) {
-            chosenDetail = autocook::Detail(detail);
-            r.changes.push_back({"Cache", "Detail", autocook::Name(chosenDetail)});
-        }
-        Hint("High keeps full textures and all grass, for cards with 10 GB or more. Balanced needs less video memory.\n"
-             "Automatic looks at your card. A change is built at the next launch.");
-        if (highReset && chosenDetail == autocook::Detail::Auto)
-            Note("The graphics driver reset while High detail was drawn, so Automatic builds Balanced. Choose High to try it again.");
-        if (ImGui::Checkbox("Build all modded worldspaces", &chosenAllWorlds))
-            r.changes.push_back({"Cache", "Worlds", chosenAllWorlds ? "all" : (inheritedAllWorlds ? "auto" : "")});
-        Hint("Cook every eligible outdoor modded worldspace in your load order on the next launch (sets Worlds=all).\n"
-             "Off restores your INI default (Worlds=auto or any custom Worlds= list in SkyrimNanite_Custom.ini).");
-        if (ImGui::Checkbox("Build visited worlds in background", &chosenInGameCook))
-            r.changes.push_back({"Cache", "AutoCookInGame", OnOff(chosenInGameCook)});
-        Hint("When entering an unbuilt modded worldspace, cook it quietly in the background (CPU-only atlas, 0 VRAM)\n"
-             "and load it live once finished. Requires 6 GB free RAM; otherwise falls back to next launch.");
-        if (v.liveCook.running) {
-            Note(std::format("Building {}: {}", v.liveCook.worldName, v.liveCook.step));
-            ImGui::ProgressBar(float(v.liveCook.percent) / 100.f, {-1.f, 0.f});
-        }
-        if (v.unbuiltWorlds && !v.unbuiltWorlds->empty()) {
-            const auto header = std::format("Modded worldspaces ({} unbuilt)###UnbuiltWorlds", v.unbuiltWorlds->size());
-            if (ImGui::CollapsingHeader(header.c_str())) {
-                ImGui::BeginChild("UnbuiltWorldsList", {0.f, std::min(180.f * uiScale, float(v.unbuiltWorlds->size()) * 32.f * uiScale + 12.f)}, true);
-                for (std::size_t i = 0; i < v.unbuiltWorlds->size(); ++i) {
-                    const auto& w = (*v.unbuiltWorlds)[i];
-                    ImGui::PushID(int(i));
-                    ImGui::BeginDisabled(v.liveCook.running);
-                    if (ImGui::SmallButton("Build now")) r.cookWorldNow = w;
-                    ImGui::EndDisabled();
-                    Hint("Cook this worldspace in the background right now (no restart needed).");
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Next launch")) r.queueWorldNext = w;
-                    Hint("Queue this worldspace to build automatically on your next Skyrim launch.");
-                    ImGui::SameLine();
-                    ImGui::Text("%s", w.editor.c_str());
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("(%s)", w.owner.c_str());
-                    ImGui::PopID();
+    ImGui::Spacing();
+    bool buildTabActive = false;
+    if (ImGui::BeginTabBar("##SkyrimNaniteTabs")) {
+        if (ImGui::BeginTabItem("Picture")) {
+            ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, bodyHeightBudget()});
+            if (ImGui::BeginChild("##TabPicture", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
+                if (const auto& seasons = v.seasons; !seasons.status.empty()) {
+                    ImGui::SeparatorText("Seasons");
+                    ImGui::TextWrapped("%s", seasons.status.c_str());
+                    constexpr std::array labels{"Base", "Winter (win)", "Spring (spr)", "Summer (sum)", "Autumn (aut)", "Auto (SoS)"};
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Summer (sum)     ").x + ImGui::GetFrameHeight());
+                    if (ImGui::BeginCombo("Season", labels[seasons.choice])) {
+                        for (unsigned item : std::array<unsigned, 6>{SeasonSession::Auto, SeasonTracker::Winter, SeasonTracker::Spring,
+                                                                   SeasonTracker::Summer, SeasonTracker::Autumn, SeasonSession::Base}) {
+                            if (!SeasonSession::Available(item, seasons.cached)) continue;
+                            if (ImGui::Selectable(labels[item], seasons.choice == item)) r.seasonAction = item;
+                            if (seasons.choice == item) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    Hint("Changes distant scenery only. Auto follows Seasons of Skyrim.");
+                    if (seasons.choice != SeasonSession::Auto) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(this session only)");
+                    } else if (seasons.canApply) {
+                        ImGui::SameLine();
+                        if (ImGui::Button("Apply calendar now")) r.seasonAction = SeasonSession::Apply;
+                        Hint("Update distant scenery now. Nearby objects still follow Seasons of Skyrim.");
+                    }
+                    if (const auto warnings = v.startup.SeasonWarnings(v.seasonNotice); !warnings.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+                        ImGui::TextWrapped("%s", warnings.c_str());
+                        ImGui::PopStyleColor();
+                        if (v.startup.automatic && SeasonPanel::NeedsRebuild(v.seasonNotice, !v.startup.winterRestartNotice.empty())) {
+                            ImGui::PushID("Seasons");
+                            if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at next launch"))
+                                r.ToggleRebuild(v.rebuildAsked);
+                            ImGui::PopID();
+                        }
+                    }
                 }
-                ImGui::EndChild();
+                toggle("Distant grass", s.enableDistantGrass, "EnableDistantGrass", "Grass beyond the game's own. Turning it on may need a loading screen.");
+                if (s.enableDistantGrass) {
+                    static float distance{};
+                    if (!ImGui::IsAnyItemActive()) distance = s.grassMaxDistance / 4096.f;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass distance  ").x);
+                    ImGui::SliderFloat("Grass distance", &distance, 4.f, 24.f, "%.0f cells", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "GrassMaxDistance", std::format("{:.0f}", distance * 4096.f)});
+                    Hint("Shorter is faster.");
+
+                    float brightness = s.grassBrightness;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass brightness  ").x);
+                    ImGui::SliderFloat("Grass brightness", &brightness, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.grassBrightness = brightness;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "GrassBrightness", std::format("{:.2f}", brightness)});
+                    Hint("Match distant grass brightness to your ENB, Community Shaders, or grass mods.");
+
+                    float grassSat = s.grassSaturation;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass saturation  ").x);
+                    ImGui::SliderFloat("Grass saturation", &grassSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.grassSaturation = grassSat;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "GrassSaturation", std::format("{:.2f}", grassSat)});
+                    Hint("Adjust distant grass color saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
+                    if (s.nativeGrassLimit > 0.f)
+                        ImGui::TextDisabled(s.autoNativeGrassLimit ? "Native grass range up to %.0f units (auto)" :
+                                                                    "Native grass limit %.0f units", s.nativeGrassLimit);
+                    else
+                        ImGui::TextDisabled("Loaded cells left to Skyrim%s", s.autoNativeGrassLimit ? " (auto)" : "");
+                    Hint("Auto follows the game's grass fade and each plant's alpha test.\n"
+                         "Set NativeGrassLimit in SkyrimNanite_Custom.ini to override it.");
+                    if (!v.ngioWarning.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+                        ImGui::PushTextWrapPos(0);
+                        ImGui::TextUnformatted(v.ngioWarning.c_str());
+                        ImGui::PopTextWrapPos();
+                        ImGui::PopStyleColor();
+                    }
+                }
+                toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
+                toggle("3D World Map", s.worldMap, "WorldMap",
+                       "Draw 3D cities, rocks, and trees on the 3D World Map using the loaded exterior world.\n"
+                       "Auto-skips Paper/FWMF maps, never affects the Local Map, and keeps the game's map when opened indoors.");
+                if (!v.flatWorldMapReason.empty()) {
+                    Note(s.worldMap
+                             ? std::format("Paper/flat map detected ({}), manually overridden on", v.flatWorldMapReason)
+                             : std::format("Auto-skipped: paper/flat map detected ({})", v.flatWorldMapReason));
+                }
+                toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
+                if (s.treeSway) {
+                    float sway = s.treeSwayStrength;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree sway strength  ").x);
+                    ImGui::SliderFloat("Tree sway strength", &sway, 0.1f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.treeSwayStrength = sway;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "TreeSwayStrength", std::format("{:.2f}", sway)});
+                    Hint("Scale how much distant 3D trees bend and flutter in the wind.");
+                }
+                {
+                    float treeBright = s.treeBrightness;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree brightness  ").x);
+                    ImGui::SliderFloat("Tree brightness", &treeBright, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.treeBrightness = treeBright;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "TreeBrightness", std::format("{:.2f}", treeBright)});
+                    Hint("Match distant 3D tree foliage brightness to your ENB, Community Shaders, or tree mods.");
+
+                    float treeSat = s.treeSaturation;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree saturation  ").x);
+                    ImGui::SliderFloat("Tree saturation", &treeSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.treeSaturation = treeSat;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "TreeSaturation", std::format("{:.2f}", treeSat)});
+                    Hint("Adjust distant 3D tree foliage saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
+
+                    float objectBright = s.objectBrightness;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Object brightness  ").x);
+                    ImGui::SliderFloat("Object brightness", &objectBright, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.objectBrightness = objectBright;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "ObjectBrightness", std::format("{:.2f}", objectBright)});
+                    Hint("Match distant non-foliage object brightness (rocks, cliffs, buildings) to your ENB or Community Shaders preset. Leaves terrain, trees, grass, active cells and lights unchanged.");
+
+                    float objectSat = s.objectSaturation;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Object saturation  ").x);
+                    ImGui::SliderFloat("Object saturation", &objectSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.objectSaturation = objectSat;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "ObjectSaturation", std::format("{:.2f}", objectSat)});
+                    Hint("Adjust distant non-foliage object color saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
+                    if (s.objectBrightness != 1.f || s.objectSaturation != 1.f) {
+                        if (ImGui::SmallButton("Reset object color##ObjectColor")) {
+                            r.changes.push_back({"SkyrimNanite", "ObjectBrightness", "1.00"});
+                            r.changes.push_back({"SkyrimNanite", "ObjectSaturation", "1.00"});
+                        }
+                        Hint("Restore ObjectBrightness and ObjectSaturation to neutral 1.00x.");
+                    }
+                }
+                if (v.startup.environment.communityShaders && !v.startup.environment.enb)
+                    toggle("CS Snow Cover", s.csSnowCover, "CSSnowCover",
+                           "Apply Community Shaders Snow Cover accumulation, altitude snowline, and foliage tint to distant surfaces.");
+                if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
+                    "Evens out dark ground noise when distant ground tiles are darker than near cells. Turn off or Rebuild if distant ground looks too bright.");
+                if (v.startup.environment.enb) {
+                    toggle("Light like ENB", s.enbLighting, "ENBLighting", "Follows the light and fog of your ENB preset.");
+                    toggle("ENB shadows and ambient occlusion", s.enbShading, "ENBShading", "Gives distant objects the shading that ENB gives nearby ones.");
+                    toggle("Shadows on distant ground", s.groundShadows, "GroundShadows",
+                           "Distant trees and buildings also shade the ground. Turning it on needs a restart.");
+                    if (s.groundShadows && !v.groundShadows) Note("Shadows on distant ground start with the next launch.");
+                }
             }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         }
-        if (v.rebuildAsked) Note("A new build starts with the next launch.");
-        if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at the next launch"))
-            r.ToggleRebuild(v.rebuildAsked);
+
+        if (ImGui::BeginTabItem("Build & Cache")) {
+            buildTabActive = true;
+            ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, bodyHeightBudget()});
+            if (ImGui::BeginChild("##TabBuild", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextUnformatted(v.startup.status.c_str());
+                ImGui::PopTextWrapPos();
+                if (!v.stale.empty()) Note("It does not match the loaded game: " + v.stale);
+                if (v.startup.automatic) {
+                    if (v.startup.build) {
+                        const auto& b = *v.startup.build;
+                        Note(std::format("{} detail, took {} min {} s", b.detail == autocook::Detail::High ? "High" : "Balanced", b.seconds / 60, b.seconds % 60));
+                        if (b.failedMeshes)
+                            Note(std::format("{} models with {} placements are missing from your mods and were left out", b.failedMeshes, b.failedPlacements));
+                    }
+                    auto safeUtf8 = [](const std::filesystem::path& p) -> std::string {
+                        try { return autocook::Utf8(p); } catch (...) { return "<invalid path>"; }
+                    };
+                    Note("Saved in " + safeUtf8(v.startup.profile));
+                    const char* names[]{"Automatic", "High", "Balanced"};
+                    if (!readChoices) {
+                        const auto cs = autocook::Settings::Load(v.startup.ini, v.startup.own);
+                        chosenDetail = cs.detail;
+                        chosenAllWorlds = cs.allWorlds;
+                        inheritedAllWorlds = autocook::Settings::Load(v.startup.ini, {}).allWorlds;
+                        chosenInGameCook = cs.inGameCook;
+                        const auto hang = autocook::LoadGpuHang(v.startup.profile);
+                        highReset = hang && hang->detail == autocook::Detail::High && autocook::IsDriverReset(hang->reason);
+                        readChoices = true;
+                    }
+                    int detail = int(chosenDetail);
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Automatic").x * 2.2f);
+                    if (ImGui::Combo("Detail", &detail, names, 3)) {
+                        chosenDetail = autocook::Detail(detail);
+                        r.changes.push_back({"Cache", "Detail", autocook::Name(chosenDetail)});
+                    }
+                    Hint("High keeps full textures and all grass, for cards with 10 GB or more. Balanced needs less video memory.\n"
+                         "Automatic looks at your card. A change is built at the next launch.");
+                    if (highReset && chosenDetail == autocook::Detail::Auto)
+                        Note("The graphics driver reset while High detail was drawn, so Automatic builds Balanced. Choose High to try it again.");
+                    if (ImGui::Checkbox("Build all modded worldspaces", &chosenAllWorlds))
+                        r.changes.push_back({"Cache", "Worlds", chosenAllWorlds ? "all" : (inheritedAllWorlds ? "auto" : "")});
+                    Hint("Cook every eligible outdoor modded worldspace in your load order on the next launch (sets Worlds=all).\n"
+                         "Off restores your INI default (Worlds=auto or any custom Worlds= list in SkyrimNanite_Custom.ini).");
+                    if (ImGui::Checkbox("Build visited worlds in background", &chosenInGameCook))
+                        r.changes.push_back({"Cache", "AutoCookInGame", OnOff(chosenInGameCook)});
+                    Hint("When entering an unbuilt modded worldspace, cook it quietly in the background (CPU-only atlas, 0 VRAM)\n"
+                         "and load it live once finished. Requires 6 GB free RAM; otherwise falls back to next launch.");
+                    if (v.liveCook.running) {
+                        Note(std::format("Building {}: {}", v.liveCook.worldName, v.liveCook.step));
+                        ImGui::ProgressBar(float(v.liveCook.percent) / 100.f, {-1.f, 0.f});
+                    }
+                    if (v.unbuiltWorlds && !v.unbuiltWorlds->empty()) {
+                        const auto header = std::format("Modded worldspaces ({} unbuilt)###UnbuiltWorlds", v.unbuiltWorlds->size());
+                        if (ImGui::CollapsingHeader(header.c_str())) {
+                            ImGui::BeginChild("UnbuiltWorldsList", {0.f, std::min(180.f * uiScale, float(v.unbuiltWorlds->size()) * 32.f * uiScale + 12.f)}, ImGuiChildFlags_Border, ImGuiWindowFlags_NavFlattened);
+                            for (std::size_t i = 0; i < v.unbuiltWorlds->size(); ++i) {
+                                const auto& w = (*v.unbuiltWorlds)[i];
+                                ImGui::PushID(int(i));
+                                ImGui::BeginDisabled(v.liveCook.running || v.cacheStorageCleaning);
+                                if (ImGui::SmallButton("Build now")) r.cookWorldNow = w;
+                                ImGui::EndDisabled();
+                                Hint("Cook this worldspace in the background right now (no restart needed).");
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Next launch")) r.queueWorldNext = w;
+                                Hint("Queue this worldspace to build automatically on your next Skyrim launch.");
+                                ImGui::SameLine();
+                                ImGui::Text("%s", w.editor.c_str());
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("(%s)", w.owner.c_str());
+                                ImGui::PopID();
+                            }
+                            ImGui::EndChild();
+                        }
+                    }
+                    if (v.rebuildAsked) Note("A new build starts with the next launch.");
+                    if (ImGui::Button(v.rebuildAsked ? "Keep the current build" : "Rebuild at the next launch"))
+                        r.ToggleRebuild(v.rebuildAsked);
+
+                    if (!v.startup.profile.empty()) {
+                        ImGui::Spacing();
+                        if (v.cacheStorage && cachePreviewOpen && cachePreviewToken != v.cacheStorage->snapshotToken) {
+                            cachePreviewOpen = false;
+                            cachePreviewToken = 0;
+                        }
+                        if (v.cacheStorageBusy || v.cacheStorageCleaning) {
+                            cachePreviewOpen = false;
+                            cachePreviewToken = 0;
+                        }
+                        if (ImGui::CollapsingHeader("Cache storage")) {
+                            r.cacheStorageOpen = true;
+                            if (!v.cacheStorage) {
+                                if (v.cacheStorageCleaning) {
+                                    Note("Removing old builds...");
+                                } else if (v.cacheStorageBusy) {
+                                    Note("Scanning cache storage...");
+                                } else {
+                                    Note("Cache storage inventory unavailable.");
+                                    if (ImGui::SmallButton("Refresh##CacheStorageRetry"))
+                                        r.refreshCacheStorage = true;
+                                }
+                                if (!v.cacheCleanMessage.empty())
+                                    Note(std::string(v.cacheCleanMessage));
+                            } else {
+                                const auto& inv = *v.cacheStorage;
+                                if (!inv.profileId.empty())
+                                    Note("Active profile: " + inv.profileId);
+                                Note("Cache path: " + safeUtf8(inv.profilePath));
+                                if (!inv.activeBuildName.empty())
+                                    Note(std::format("Active build: {} ({})", inv.activeBuildName, autocook::FormatByteSize(inv.activeBuildBytes)));
+                                else
+                                    Note("Active build: none");
+                                Note(std::format("Cache storage: {}   |   Free disk: {}",
+                                                 autocook::FormatByteSize(inv.totalProfileBytes),
+                                                 autocook::FormatByteSize(inv.freeDiskBytes)));
+                                Note("Estimated build space: " + inv.estimate.summary);
+                                if (inv.staleNames.empty()) {
+                                    Note("Old builds: none (0 B reclaimable)");
+                                } else {
+                                    Note(std::format("Old builds: {} stale (up to {} reclaimable; shared files may be hard-linked)",
+                                                     inv.staleNames.size(), autocook::FormatByteSize(inv.reclaimableBytes)));
+                                }
+                                if (inv.pendingBuilds > 0 || inv.unknownEntries > 0) {
+                                    Note(std::format("Preserved automatically: {} pending, {} non-cache item{}",
+                                                     inv.pendingBuilds, inv.unknownEntries, inv.unknownEntries == 1 ? "" : "s"));
+                                }
+                                if (v.cacheStorageCleaning) {
+                                    Note("Removing old builds in background...");
+                                } else if (v.cacheStorageBusy) {
+                                    Note("Refreshing cache storage...");
+                                } else if (!inv.unsafeReason.empty()) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+                                    ImGui::TextWrapped("%s", inv.unsafeReason.c_str());
+                                    ImGui::PopStyleColor();
+                                } else if (inv.cookActive || v.liveCook.running) {
+                                    Note("A cache build is running; cleanup is disabled until it finishes.");
+                                }
+                                const bool busy = v.cacheStorageBusy || v.cacheStorageCleaning;
+                                const bool canClean = !busy && !inv.staleNames.empty() && !inv.cookActive && !v.liveCook.running &&
+                                                      !inv.hasUnsafePath && !inv.sharedProfile && inv.unsafeReason.empty();
+                                ImGui::BeginDisabled(busy);
+                                if (ImGui::SmallButton("Refresh##CacheStorage")) {
+                                    cachePreviewOpen = false;
+                                    cachePreviewToken = 0;
+                                    r.refreshCacheStorage = true;
+                                }
+                                ImGui::EndDisabled();
+                                Hint("Re-scan this profile's cache folder and free disk space in the background.");
+                                ImGui::SameLine();
+                                ImGui::BeginDisabled(!canClean);
+                                if (ImGui::SmallButton(cachePreviewOpen ? "Hide cleanup preview" : "Preview old build cleanup...")) {
+                                    cachePreviewOpen = !cachePreviewOpen;
+                                    cachePreviewToken = cachePreviewOpen ? inv.snapshotToken : 0;
+                                }
+                                ImGui::EndDisabled();
+                                Hint("Review demonstrably stale old builds owned by this profile before confirming deletion.");
+
+                                if (cachePreviewOpen && canClean) {
+                                    ImGui::BeginChild("CacheCleanPreview", {0.f, std::min(150.f * uiScale, float(inv.staleNames.size() + 3) * 26.f * uiScale + 16.f)}, ImGuiChildFlags_Border, ImGuiWindowFlags_NavFlattened);
+                                    ImGui::TextWrapped("Builds to remove (%zu, up to %s total):", inv.staleNames.size(),
+                                                       autocook::FormatByteSize(inv.reclaimableBytes).c_str());
+                                    for (const auto& b : inv.builds) {
+                                        if (!b.stale) continue;
+                                        ImGui::BulletText("%s (up to %s)", b.name.c_str(), autocook::FormatByteSize(b.bytes).c_str());
+                                    }
+                                    Note(std::format("Preserves active build ({}), pending builds, unknown items, and other profiles.",
+                                                     inv.activeBuildName.empty() ? "none" : inv.activeBuildName));
+                                    ImGui::EndChild();
+
+                                    ImGui::PushStyleColor(ImGuiCol_Button, {.62f, .20f, .18f, 1.f});
+                                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {.75f, .26f, .22f, 1.f});
+                                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, {.50f, .15f, .14f, 1.f});
+                                    if (ImGui::Button("Confirm delete old builds")) {
+                                        r.cleanStaleCache = SettingsPanel::CacheCleanRequest{inv.staleNames, inv.snapshotToken};
+                                        cachePreviewOpen = false;
+                                        cachePreviewToken = 0;
+                                    }
+                                    ImGui::PopStyleColor(3);
+                                    ImGui::SameLine();
+                                    if (ImGui::Button("Cancel##CacheClean")) {
+                                        cachePreviewOpen = false;
+                                        cachePreviewToken = 0;
+                                    }
+                                }
+                                if (!v.cacheCleanMessage.empty())
+                                    Note(std::string(v.cacheCleanMessage));
+                            }
+                        }
+                    }
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Experimental")) {
+            ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, bodyHeightBudget()});
+            if (ImGui::BeginChild("##TabExperimental", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
+                ImGui::SeparatorText("Experimental (opt-in)");
+                Note("Off by default. Enable to test upcoming performance and visibility features.");
+                toggle("Active-cell static whitelist", s.activeCellWhitelist, "ActiveCellWhitelist",
+                       "Replace eligible rocks, cliffs and buildings in nearby cells. The player cell is excluded by default.");
+                toggle("Tight city exterior footprint", s.tightCityExteriorFootprint, "TightCityExteriorFootprint",
+                       "Skip empty runtime placeholder cells outside a walled city's authored footprint so outskirts overhauls stay visible closer to the walls. Keeps cells with authored content, land, or navmesh; never changes Markarth.");
+                toggle("Nanite Shadow LOD", s.naniteShadowLod, "NaniteShadowLod",
+                       "Choose shadow detail for distant sunlight and batched shadows based on projected size (requires Community Shaders DistantSunShadows for distant sunlight).");
+                toggle("Batch directional shadows", s.enableShadowCascadeBatching, "EnableShadowCascadeBatching",
+                       "Batch static sun shadows. The options below only apply to batched directional sun shadows.");
+                ImGui::Indent();
+                ImGui::BeginDisabled(!s.enableShadowCascadeBatching);
+                toggle("Multi-view single-pass shadow cull", s.multiViewCull, "MultiViewCull",
+                       "Cull non-ENB directional shadow cascades in one GPU compute pass (atlas sub-quadrants or Texture2DArray slices; ENB stays on per-cascade DAG).");
+                toggle("VSM-Lite shadow page cache", s.naniteVsmPageCache, "NaniteVsmPageCache",
+                       "Reuse unchanged regions of the static shadow map (supports up to 2048 px cascades; ~20 MiB VRAM at 1024 px, ~80 MiB at 2048 px; larger maps fall back to Cluster-DAG).");
+                toggle("Software raster for tiny shadow triangles", s.naniteShadowSwRaster, "NaniteShadowSwRaster",
+                       "Use a GPU compute shader to draw small opaque shadow triangles (requires <= 1024 px cascade quadrants).");
+                ImGui::EndDisabled();
+                ImGui::Unindent();
+
+                ImGui::SeparatorText("Rasterizer & Debug");
+                toggle("SoftwareRaster", s.softwareRaster, "SoftwareRaster",
+                       "Experimental. Draw small opaque clusters in compute. Large objects and foliage stay on hardware.");
+                using Mode = RasterStatus::Mode;
+                if (!enabled || !v.ready || !v.fallback.empty()) ImGui::TextDisabled("Inactive");
+                else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
+                else if (v.raster.mode == Mode::Hardware) ImGui::TextUnformatted("HW");
+                else if (v.raster.mode == Mode::Coverage)
+                    ImGui::Text("Hybrid (Coverage)   SW %u   HW %u", v.raster.software, v.raster.hardware);
+                else ImGui::Text("Hybrid (%s)   SW %u   HW %u", v.raster.mode == Mode::Nvapi ? "NVAPI 64-bit" : "SM5",
+                                 v.raster.software, v.raster.hardware);
+                Hint("Triangles in the last completed main view. Excludes grass and terrain.");
+                static constexpr const char* views[]{"Lit", "Clusters", "LOD level", "Normals", "Overdraw", "Wireframe",
+                                                     "Heatmap (SW/HW)", "Triangles"};
+                static_assert(std::size(views) == Config::debugModeCount);
+                int mode = int(s.debugMode);
+                ImGui::SetNextItemWidth(ImGui::CalcTextSize("Heatmap (SW/HW)").x + ImGui::GetFrameHeight() * 2);
+                if (ImGui::Combo("Debug view", &mode, views, int(std::size(views)))) r.debugMode = unsigned(mode);
+                Hint("Session only. Heatmap shows software in orange and hardware in blue. LOD, normals, overdraw and wireframe use hardware.");
+                if (mode != 0) {
+                    ImGui::BeginDisabled(s.debugSplitSweep);
+                    float percent = 100.f * s.debugSplit;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Split wipe  ").x);
+                    ImGui::SliderFloat("Split wipe", &percent, 0.f, 100.f, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.debugSplit = percent / 100.f;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "DebugSplit", std::format("{:.3f}", percent / 100.f)});
+                    Hint("0% shows the full debug view. Drag right to reveal Lit on the left. 100% is fully Lit.");
+                    ImGui::EndDisabled();
+
+                    float feather = s.debugSplitFeatherPx;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Soft fade  ").x);
+                    ImGui::SliderFloat("Soft fade", &feather, 0.f, 300.f, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.debugSplitFeatherPx = feather;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "DebugSplitFeatherPx", std::format("{:.0f}", feather)});
+                    Hint("0 px draws a crisp divider. Increase the width for a softer blend.");
+                    toggle("Auto-sweep", s.debugSplitSweep, "DebugSplitSweep", "Sweep left and right every seven seconds.");
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    if (!buildTabActive) {
+        cachePreviewOpen = false;
+        cachePreviewToken = 0;
     }
 
-    if (ImGui::CollapsingHeader("Experimental (opt-in)")) {
-        Note("Off by default. Enable to test upcoming performance features.");
-        toggle("Active-cell static whitelist", s.activeCellWhitelist, "ActiveCellWhitelist",
-               "Replace eligible rocks, cliffs and buildings in nearby cells. The player cell is excluded by default.");
-        toggle("Nanite Shadow LOD", s.naniteShadowLod, "NaniteShadowLod",
-               "Choose shadow detail for distant sunlight and batched shadows based on projected size (requires Community Shaders DistantSunShadows for distant sunlight).");
-        toggle("Batch directional shadows", s.enableShadowCascadeBatching, "EnableShadowCascadeBatching",
-               "Batch static sun shadows. The options below only apply to batched directional sun shadows.");
-        ImGui::Indent();
-        ImGui::BeginDisabled(!s.enableShadowCascadeBatching);
-        toggle("Multi-view single-pass shadow cull", s.multiViewCull, "MultiViewCull",
-               "Cull non-ENB directional shadow cascades in one GPU compute pass (atlas sub-quadrants or Texture2DArray slices; ENB stays on per-cascade DAG).");
-        toggle("VSM-Lite shadow page cache", s.naniteVsmPageCache, "NaniteVsmPageCache",
-               "Reuse unchanged regions of the static shadow map (requires <= 1024 px cascade quadrants; 2048 px maps fall back to Cluster-DAG).");
-        toggle("Software raster for tiny shadow triangles", s.naniteShadowSwRaster, "NaniteShadowSwRaster",
-               "Use a GPU compute shader to draw small opaque shadow triangles (requires <= 1024 px cascade quadrants).");
-        ImGui::EndDisabled();
-        ImGui::Unindent();
-    }
-
+    // Pinned footer: always visible without scrolling across all tabs and UI scales.
     ImGui::Separator();
     if (ImGui::Button("Undo my changes")) {
         r.reset = true;
         readChoices = false;
+        cachePreviewOpen = false;
+        cachePreviewToken = 0;
     }
     Hint("Goes back to SkyrimNanite.ini, and to your SkyrimNanite_Custom.ini if you have one.");
     ImGui::SameLine();
@@ -537,6 +728,8 @@ void SettingsPanel::Toggle() {
     input.x = input.y = input.wheel = 0;
     pointer = {-1, -1};
     readChoices = false;
+    cachePreviewOpen = false;
+    cachePreviewToken = 0;
     open.store(!open.load());
 }
 
@@ -553,9 +746,13 @@ SettingsPanel::Result SettingsPanel::Draw(ID3D11Device* device, ID3D11DeviceCont
         spdlog::warn("[Panel] The settings window is not available on this device");
         return result;
     }
-    ImGui::SetNextWindowPos({float(desc.Width) / 2, float(desc.Height) / 2}, ImGuiCond_Appearing, {.5f, .5f});
-    ImGui::SetNextWindowSizeConstraints({500 * uiScale, 0}, {500 * uiScale, float(desc.Height) * .92f});
-    if (ImGui::Begin("SkyrimNanite", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) Contents(view, result);
+    const auto layout = ComputeLayoutMetrics(float(desc.Height));
+    // Anchor top-center (pivot.y = 0) so auto-resizing tab bodies grow downward inside
+    // [topY, topY + maxWindowHeight] and never push the pinned Undo/Close footer off-screen.
+    ImGui::SetNextWindowPos({float(desc.Width) * .5f, layout.topY}, ImGuiCond_Appearing, {.5f, 0.f});
+    ImGui::SetNextWindowSizeConstraints({layout.panelWidth, 0}, {layout.panelWidth, layout.maxWindowHeight});
+    if (ImGui::Begin("SkyrimNanite", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
+        Contents(view, result, layout.maxWindowHeight);
     ImGui::End();
     ImGui::Render();
     context->OMSetRenderTargets(1, &target, nullptr);

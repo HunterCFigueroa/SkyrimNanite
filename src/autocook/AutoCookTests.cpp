@@ -1322,3 +1322,360 @@ TEST_CASE("Worlds=all cooks every eligible outdoor worldspace while Worlds=auto 
     CHECK(RecordVisitNow(temp.path, sel.cook.front())); // idempotent
     CHECK(LoadVisits(temp.path).size() == 1);
 }
+
+namespace {
+struct JunctionGuard {
+    fs::path link;
+    bool active{};
+    JunctionGuard(fs::path linkPath, const fs::path& targetPath) : link(std::move(linkPath)) {
+        fs::create_directories(link.parent_path());
+        std::wstring cmd = L"cmd.exe /c mklink /J \"" + link.wstring() + L"\" \"" + targetPath.wstring() + L"\"";
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 10000);
+            DWORD code = 1;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            const auto attr = GetFileAttributesW(link.c_str());
+            active = (code == 0) && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+    }
+    ~JunctionGuard() {
+        if (!link.empty()) RemoveDirectoryW(link.c_str());
+    }
+};
+void makeOwnedBuild(const fs::path& dir, std::size_t payloadBytes) {
+    write(dir / "0000003C/world.ssrc", "SSRC");
+    write(dir / "0000003C/world.swld", std::string(payloadBytes, 'x'));
+}
+} // namespace
+
+TEST_CASE("Cache manager reports storage, free disk, uncertain build estimates, and cleans only demonstrably stale builds",
+          "[synthetic][autocook][cache-manager]") {
+    CHECK(FormatByteSize(512) == "512 B");
+    CHECK(FormatByteSize(2048) == "2.0 KiB");
+    CHECK(FormatByteSize(3ull * 1024 * 1024) == "3.0 MiB");
+    CHECK(FormatByteSize(2ull * kGiB) == "2.00 GiB");
+
+    const auto balEst = EstimateBuildSpace(Detail::Balanced, 0, false, false);
+    const auto highEst = EstimateBuildSpace(Detail::High, 2, true, true);
+    CHECK(balEst.lowBytes > 0);
+    CHECK(balEst.lowBytes < balEst.highBytes);
+    CHECK(highEst.highBytes > balEst.highBytes);
+    CHECK(balEst.summary.contains("estimate"));
+    CHECK(balEst.summary.contains("varies"));
+
+    Folder temp;
+    const std::string profileId = "TestProfile-12345678";
+    const auto profile = temp.path / "cache" / profileId;
+    const auto sibling = temp.path / "cache" / "OtherProfile-87654321";
+
+    const auto activeDir = profile / "build-20270101-120000";
+    const auto staleA = profile / "build-20261229-100000";
+    const auto staleB = profile / "build-20261230-100000";
+    const auto pendingDir = profile / "build-20270101-130000.tmp";
+    const auto userBuildDir = profile / "build-notes";
+    const auto unknownDir = profile / "my-backup";
+
+    makeOwnedBuild(activeDir, 1000);
+    makeOwnedBuild(staleA, 2000);
+    makeOwnedBuild(staleB, 3000);
+    makeOwnedBuild(pendingDir, 500);
+    write(userBuildDir / "notes.txt", "do not delete");
+    write(unknownDir / "important.bin", "keep me");
+    write(profile / "readme.txt", "user note");
+    makeOwnedBuild(sibling / "build-20261220-000000", 1500);
+
+    Record rec;
+    rec.build = "build-20270101-120000";
+    rec.key = 0x1122334455667788ull;
+    rec.detail = Detail::High;
+    rec.finished = "2027-01-01 12:00";
+    SaveRecord(profile, rec);
+
+    // If the running game still holds staleB open while cache.ini moved to activeDir,
+    // BOTH activeDir and staleB must be preserved as active/in-use.
+    {
+        const auto inUseInv = InspectCacheStorage(profile, staleB, Detail::High, profileId, false);
+        CHECK(inUseInv.unsafeReason.empty());
+        CHECK(inUseInv.staleNames == std::vector<std::string>{"build-20261229-100000"});
+        CHECK(inUseInv.reclaimableBytes == 2004u);
+    }
+
+    const auto inv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false, 1, false, false);
+    CHECK(inv.profileId == profileId);
+    CHECK(inv.profilePath == profile);
+    CHECK(inv.activeBuildName == "build-20270101-120000");
+    CHECK(inv.activeBuildBytes == 1004u);
+    CHECK(inv.freeDiskBytes > 0u);
+    CHECK(inv.totalProfileBytes >= 1004u + 2004u + 3004u + 504u);
+    CHECK(inv.pendingBuilds == 1u);
+    CHECK(inv.unknownEntries == 3u); // build-notes (no cache markers), my-backup, readme.txt
+    CHECK_FALSE(inv.cookActive);
+    CHECK_FALSE(inv.sharedProfile);
+    CHECK_FALSE(inv.hasUnsafePath);
+    CHECK(inv.unsafeReason.empty());
+    CHECK(inv.snapshotToken != 0u);
+    REQUIRE(inv.staleNames == std::vector<std::string>{"build-20261229-100000", "build-20261230-100000"});
+    CHECK(inv.reclaimableBytes == 2004u + 3004u);
+
+    const auto clean = CleanStaleCacheBuilds(profile, activeDir, profileId, inv.staleNames, inv.snapshotToken, false);
+    INFO(clean.error);
+    REQUIRE(clean.ok);
+    CHECK(clean.removedCount == 2u);
+    CHECK(clean.reclaimedBytes == 2004u + 3004u);
+    CHECK(clean.removedNames == inv.staleNames);
+
+    // Stale builds are gone; active, pending, unrecognized build-*, unknown files/dirs, and sibling profile remain intact.
+    CHECK_FALSE(fs::exists(staleA));
+    CHECK_FALSE(fs::exists(staleB));
+    CHECK(fs::exists(activeDir / "0000003C/world.swld"));
+    CHECK(fs::exists(pendingDir / "0000003C/world.swld"));
+    CHECK(ReadText(userBuildDir / "notes.txt") == "do not delete");
+    CHECK(ReadText(unknownDir / "important.bin") == "keep me");
+    CHECK(ReadText(profile / "readme.txt") == "user note");
+    CHECK(fs::exists(sibling / "build-20261220-000000/0000003C/world.swld"));
+
+    const auto after = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+    CHECK(after.staleNames.empty());
+    CHECK(after.reclaimableBytes == 0u);
+}
+
+TEST_CASE("Cache manager fails closed on symlinks/junctions, path escapes, shared profiles, changed selection, and concurrent cooks",
+          "[synthetic][autocook][cache-manager]") {
+    Folder temp;
+    const std::string profileId = "SafeGuard-" + std::to_string(GetCurrentProcessId());
+    const auto profile = temp.path / "cache" / profileId;
+    const auto activeDir = profile / "build-20270101-120000";
+    const auto staleA = profile / "build-20261229-100000";
+    const auto staleB = profile / "build-20261230-100000";
+    const auto outsideCanary = temp.path / "outside-canary";
+
+    makeOwnedBuild(activeDir, 512);
+    makeOwnedBuild(staleA, 1024);
+    makeOwnedBuild(staleB, 1024);
+    write(outsideCanary / "precious.txt", "never delete");
+    Record rec;
+    rec.build = "build-20270101-120000";
+    rec.key = 0xabcdef0123456789ull;
+    rec.finished = "2027-01-01 12:00";
+    SaveRecord(profile, rec);
+
+    const auto baseline = InspectCacheStorage(profile, activeDir, Detail::Balanced, profileId, false);
+    REQUIRE(baseline.staleNames.size() == 2u);
+    REQUIRE(baseline.snapshotToken != 0u);
+
+    SECTION("Rejects path escapes, invalid names, empty lists, and zero tokens") {
+        for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{
+                 {},
+                 {"../outside-canary"},
+                 {"..\\outside-canary"},
+                 {"build-20261229-100000\\..\\outside-canary"},
+                 {"build-20261229-100000.tmp"},
+                 {"not-a-build"},
+                 {"build-20261229-100000", "build-20261229-100000"},
+             }) {
+            const auto res = CleanStaleCacheBuilds(profile, activeDir, profileId, bad, baseline.snapshotToken, false);
+            CHECK_FALSE(res.ok);
+            CHECK(res.removedCount == 0u);
+        }
+        const auto zeroTok = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, 0u, false);
+        CHECK_FALSE(zeroTok.ok);
+        CHECK(fs::exists(staleA));
+        CHECK(fs::exists(staleB));
+        CHECK(ReadText(outsideCanary / "precious.txt") == "never delete");
+    }
+
+    SECTION("Rejects changed selection and stale snapshot token") {
+        const std::vector<std::string> subset{"build-20261229-100000"};
+        const auto subRes = CleanStaleCacheBuilds(profile, activeDir, profileId, subset, baseline.snapshotToken, false);
+        CHECK_FALSE(subRes.ok);
+        CHECK(subRes.removedCount == 0u);
+
+        // Mutate a stale build after preview -> snapshotToken must no longer match.
+        write(staleA / "0000003C/extra.bin", "mutated");
+        const auto changed = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+        CHECK_FALSE(changed.ok);
+        CHECK(changed.removedCount == 0u);
+        CHECK(changed.error.contains("changed"));
+        CHECK(fs::exists(staleA));
+        CHECK(fs::exists(staleB));
+    }
+
+    SECTION("Refuses cleanup during in-game cook or active external builder mutex") {
+        const auto inGameInv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, true);
+        CHECK(inGameInv.cookActive);
+        CHECK(inGameInv.staleNames.empty());
+        const auto inGameClean = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, true);
+        CHECK_FALSE(inGameClean.ok);
+        CHECK(inGameClean.removedCount == 0u);
+
+        HANDLE readyEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        REQUIRE(readyEvt != nullptr);
+        REQUIRE(stopEvt != nullptr);
+        bool mutexAcquired = false;
+        std::thread fakeBuilder([&] {
+            const auto name = L"Local\\SkyrimNaniteBuild-" + FromUtf8(profileId).wstring();
+            HANDLE mtx = CreateMutexW(nullptr, FALSE, name.c_str());
+            if (mtx && WaitForSingleObject(mtx, 2000) == WAIT_OBJECT_0) {
+                mutexAcquired = true;
+                SetEvent(readyEvt);
+                WaitForSingleObject(stopEvt, 10000);
+                ReleaseMutex(mtx);
+            } else {
+                SetEvent(readyEvt);
+            }
+            if (mtx) CloseHandle(mtx);
+        });
+        WaitForSingleObject(readyEvt, 5000);
+        REQUIRE(mutexAcquired);
+
+        CHECK(IsBuildActiveForProfile(profileId));
+        const auto mtxInv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        CHECK(mtxInv.cookActive);
+        CHECK(mtxInv.staleNames.empty());
+        const auto mtxClean = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+        CHECK_FALSE(mtxClean.ok);
+        CHECK(mtxClean.removedCount == 0u);
+
+        SetEvent(stopEvt);
+        fakeBuilder.join();
+        CloseHandle(readyEvt);
+        CloseHandle(stopEvt);
+        CHECK_FALSE(IsBuildActiveForProfile(profileId));
+        CHECK(fs::exists(staleA));
+        CHECK(fs::exists(staleB));
+    }
+
+    SECTION("Refuses mismatched profile ID, missing cache.ini, and shared sibling junction") {
+        const auto wrongId = InspectCacheStorage(profile, activeDir, Detail::High, "DifferentProfile-99999999", false);
+        CHECK(wrongId.sharedProfile);
+        CHECK(wrongId.staleNames.empty());
+
+        const auto siblingLink = temp.path / "cache" / "SiblingProfile-00000001";
+        JunctionGuard sibJunc(siblingLink, profile);
+        REQUIRE(sibJunc.active);
+        const auto sharedInv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        CHECK(sharedInv.sharedProfile);
+        CHECK(sharedInv.staleNames.empty());
+        const auto sharedClean = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+        CHECK_FALSE(sharedClean.ok);
+        CHECK(sharedClean.removedCount == 0u);
+
+        fs::remove(profile / "cache.ini");
+        const auto noIni = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        CHECK(noIni.staleNames.empty());
+        CHECK_FALSE(noIni.unsafeReason.empty());
+    }
+
+    SECTION("Fails closed on directory junctions at profile root, build root, or nested inside a build") {
+        // 1. Profile folder itself is a junction.
+        const auto linkedProfile = temp.path / "linked-root" / profileId;
+        {
+            JunctionGuard profJunc(linkedProfile, profile);
+            REQUIRE(profJunc.active);
+            const auto inv = InspectCacheStorage(linkedProfile, activeDir, Detail::High, profileId, false);
+            CHECK(inv.hasUnsafePath);
+            CHECK(inv.staleNames.empty());
+            const auto res = CleanStaleCacheBuilds(linkedProfile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+            CHECK_FALSE(res.ok);
+            CHECK(res.removedCount == 0u);
+        }
+
+        // 2. Direct stale build folder is a junction pointing outside.
+        {
+            const auto linkedBuild = profile / "build-20261228-090000";
+            JunctionGuard buildJunc(linkedBuild, outsideCanary);
+            REQUIRE(buildJunc.active);
+            const auto inv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+            CHECK(inv.hasUnsafePath);
+            CHECK(inv.staleNames.empty());
+            const auto res = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+            CHECK_FALSE(res.ok);
+            CHECK(res.removedCount == 0u);
+            CHECK(ReadText(outsideCanary / "precious.txt") == "never delete");
+        }
+
+        // 3. Nested junction inside an otherwise valid stale build folder.
+        {
+            const auto nestedLink = staleA / "0000003C" / "escape-link";
+            JunctionGuard nestedJunc(nestedLink, outsideCanary);
+            REQUIRE(nestedJunc.active);
+            const auto inv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+            CHECK(inv.hasUnsafePath);
+            CHECK(inv.staleNames.empty());
+            const auto res = CleanStaleCacheBuilds(profile, activeDir, profileId, baseline.staleNames, baseline.snapshotToken, false);
+            CHECK_FALSE(res.ok);
+            CHECK(res.removedCount == 0u);
+            CHECK(ReadText(outsideCanary / "precious.txt") == "never delete");
+        }
+    }
+
+    SECTION("Preserves user copy of a build folder even when it contains cache markers") {
+        const auto userCopy = profile / "build-20261230-100000 - Copy";
+        const auto subsecond = profile / "build-20261231-194708-143";
+        makeOwnedBuild(userCopy, 777);
+        makeOwnedBuild(subsecond, 888);
+
+        const auto inv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        CHECK(inv.unsafeReason.empty());
+        CHECK(inv.unknownEntries == 1u); // userCopy must be preserved as unrecognized
+        CHECK(inv.staleNames == std::vector<std::string>{
+            "build-20261229-100000", "build-20261230-100000", "build-20261231-194708-143"});
+
+        const auto res = CleanStaleCacheBuilds(profile, activeDir, profileId, inv.staleNames, inv.snapshotToken, false);
+        INFO(res.error);
+        REQUIRE(res.ok);
+        CHECK(res.removedCount == 3u);
+        CHECK(fs::exists(userCopy / "0000003C/world.swld"));
+    }
+
+    SECTION("Fails closed when non-empty activeBuildPath cannot be verified") {
+        const auto missingActive = profile / "build-20270101-999999";
+        const auto inv = InspectCacheStorage(profile, missingActive, Detail::High, profileId, false);
+        CHECK(inv.hasUnsafePath);
+        CHECK(inv.staleNames.empty());
+        CHECK(inv.unsafeReason.contains("could not be verified"));
+        const auto res = CleanStaleCacheBuilds(profile, missingActive, profileId, baseline.staleNames, baseline.snapshotToken, false);
+        CHECK_FALSE(res.ok);
+        CHECK(res.removedCount == 0u);
+        CHECK(fs::exists(staleA));
+        CHECK(fs::exists(staleB));
+    }
+
+    SECTION("Partial deletion keeps cache markers intact and reports earlier removed builds") {
+        // Put a non-marker file in staleB and hold an exclusive lock on it so staleB fails partway
+        // AFTER staleA is deleted; staleB's markers must remain intact so staleB is never stranded.
+        const auto lockedFile = staleB / "0000003C/aaa_locked.bin";
+        write(lockedFile, "locked payload");
+        const auto inv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        REQUIRE(inv.staleNames == std::vector<std::string>{"build-20261229-100000", "build-20261230-100000"});
+
+        HANDLE lockH = CreateFileW(lockedFile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(lockH != INVALID_HANDLE_VALUE);
+        const auto partial = CleanStaleCacheBuilds(profile, activeDir, profileId, inv.staleNames, inv.snapshotToken, false);
+        CloseHandle(lockH);
+
+        CHECK_FALSE(partial.ok);
+        CHECK(partial.removedCount == 1u);
+        CHECK(partial.error.contains("Removed 1 old build before error"));
+        CHECK_FALSE(fs::exists(staleA));
+        // Marker files in staleB were deferred and must still be intact so staleB stays recognizable and retryable!
+        CHECK(fs::exists(staleB / "0000003C/world.ssrc"));
+        CHECK(fs::exists(staleB / "0000003C/world.swld"));
+
+        const auto retryInv = InspectCacheStorage(profile, activeDir, Detail::High, profileId, false);
+        CHECK(retryInv.staleNames == std::vector<std::string>{"build-20261230-100000"});
+        const auto retryRes = CleanStaleCacheBuilds(profile, activeDir, profileId, retryInv.staleNames, retryInv.snapshotToken, false);
+        INFO(retryRes.error);
+        REQUIRE(retryRes.ok);
+        CHECK(retryRes.removedCount == 1u);
+        CHECK_FALSE(fs::exists(staleB));
+    }
+}

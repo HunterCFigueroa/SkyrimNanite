@@ -43,7 +43,10 @@ struct TextureRecord
 };
 static_assert(sizeof(TextureRecord) == 11 * sizeof(uint64_t));
 // Bump when baking changes (shaders, sampling, alpha coverage or mip generation).
-constexpr uint32_t textureRecipe = 5;
+constexpr uint32_t textureRecipe = 6;
+// Highest source mip dimension read to measure ground-truth cutout alpha coverage and downsample cleanly.
+// Reads exact mip 0 for <= 2K sheets while bounding RAM/IO on 4K/8K leaf sheets.
+constexpr uint32_t kCutoutReferenceMaxSize = 2048u;
 
 void check(HRESULT hr, const char *operation)
 {
@@ -155,6 +158,152 @@ float4 normalBC5(Vertex v):SV_Target {
 float4 signedNormalBC5(Vertex v):SV_Target {
     float2 xy=src.Sample(samp,v.uv).rg;
     return float4(xy*0.5+0.5,sqrt(saturate(1-dot(xy,xy)))*0.5+0.5,1);
+}
+
+cbuffer CutoutParams : register(b2)
+{
+    float4 cutoutThresholds;
+    uint4 cutoutInfo; // x = cutoffCount, y = sliceSize, z = 0, w = 0
+};
+RWBuffer<uint> OutCutoutCov : register(u1);
+
+float4 cutoutDownsample(Vertex v) : SV_Target
+{
+    uint sw, sh;
+    src.GetDimensions(sw, sh);
+    const uint dstSize = cutoutInfo.y;
+    const uint ox = min((uint)v.pos.x, dstSize - 1u);
+    const uint oy = min((uint)v.pos.y, dstSize - 1u);
+    const bool downX = sw >= dstSize;
+    const bool downY = sh >= dstSize;
+    const uint x0 = downX ? (ox * sw) / dstSize : 0u;
+    const uint x1 = downX ? max(x0 + 1u, ((ox + 1u) * sw) / dstSize) : 1u;
+    const uint y0 = downY ? (oy * sh) / dstSize : 0u;
+    const uint y1 = downY ? max(y0 + 1u, ((oy + 1u) * sh) / dstSize) : 1u;
+    const float u = (ox + 0.5f) / (float)dstSize;
+    const float vv = (oy + 0.5f) / (float)dstSize;
+    float3 rgb = float3(0.0f, 0.0f, 0.0f);
+    float weight = 0.0f;
+    float sumA = 0.0f;
+    uint count = 0u;
+    [loop]
+    for (uint y = y0; y < y1; ++y)
+    {
+        const float sv = downY ? ((y + 0.5f) / (float)sh) : vv;
+        [loop]
+        for (uint x = x0; x < x1; ++x)
+        {
+            float4 t = (downX && downY)
+                ? src.Load(int3(x, y, 0))
+                : src.SampleLevel(samp, float2(downX ? ((x + 0.5f) / (float)sw) : u, sv), 0.0f);
+            float w = max(t.a, 1e-4f);
+            rgb += t.rgb * w;
+            weight += w;
+            sumA += t.a;
+            ++count;
+        }
+    }
+    return float4(rgb / weight, sumA / (float)count);
+}
+
+groupshared float gsCutoutAlpha[9][9];
+groupshared float gsCutoutArea[4][64];
+
+[numthreads(8, 8, 1)]
+void csCutoutCoverage(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    uint sw, sh;
+    src.GetDimensions(sw, sh);
+    const uint count = cutoutInfo.x;
+    const uint lx = gtid.x;
+    const uint ly = gtid.y;
+    const bool valid = (tid.x < sw) && (tid.y < sh);
+    if (valid)
+    {
+        gsCutoutAlpha[ly][lx] = round(saturate(src.Load(int3(tid.x, tid.y, 0)).a) * 255.0f);
+        const bool edgeX = (lx == 7u) || (tid.x + 1u == sw);
+        const bool edgeY = (ly == 7u) || (tid.y + 1u == sh);
+        const uint nx = (tid.x + 1u < sw) ? (tid.x + 1u) : 0u;
+        const uint ny = (tid.y + 1u < sh) ? (tid.y + 1u) : 0u;
+        if (edgeX)
+            gsCutoutAlpha[ly][lx + 1u] = round(saturate(src.Load(int3(nx, tid.y, 0)).a) * 255.0f);
+        if (edgeY)
+            gsCutoutAlpha[ly + 1u][lx] = round(saturate(src.Load(int3(tid.x, ny, 0)).a) * 255.0f);
+        if (edgeX && edgeY)
+            gsCutoutAlpha[ly + 1u][lx + 1u] = round(saturate(src.Load(int3(nx, ny, 0)).a) * 255.0f);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float localArea[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (valid)
+    {
+        const float a = gsCutoutAlpha[ly][lx];
+        const float b = gsCutoutAlpha[ly][lx + 1u];
+        const float c = gsCutoutAlpha[ly + 1u][lx];
+        const float d = gsCutoutAlpha[ly + 1u][lx + 1u];
+        const float mn = min(min(a, b), min(c, d));
+        const float mx = max(max(a, b), max(c, d));
+        [unroll]
+        for (uint k = 0; k < 4; ++k)
+        {
+            if (k < count)
+            {
+                const float thr = cutoutThresholds[k];
+                const float test = ceil(thr);
+                if (mx >= test)
+                {
+                    if (mn >= test)
+                    {
+                        localArea[k] = 1.0f;
+                    }
+                    else
+                    {
+                        float sum = 0.0f;
+                        [unroll]
+                        for (uint row = 0; row < 8; ++row)
+                        {
+                            const float t = (row + 0.5f) * 0.125f;
+                            const float l = a + t * (c - a);
+                            const float r = b + t * (d - b);
+                            const float lo = min(l, r);
+                            const float hi = max(l, r);
+                            if (lo >= thr) sum += 1.0f;
+                            else if (hi > thr) sum += (hi - thr) / max(hi - lo, 0.0625f);
+                        }
+                        localArea[k] = sum * 0.125f;
+                    }
+                }
+            }
+        }
+    }
+    [unroll]
+    for (uint k = 0; k < 4; ++k)
+        gsCutoutArea[k][gi] = localArea[k];
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32; stride > 0; stride >>= 1)
+    {
+        if (gi < stride)
+        {
+            [unroll]
+            for (uint k = 0; k < 4; ++k)
+                gsCutoutArea[k][gi] += gsCutoutArea[k][gi + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0)
+    {
+        [unroll]
+        for (uint k = 0; k < 4; ++k)
+        {
+            if (k < count)
+            {
+                // Fixed-point 1/32 texel units (max 2048/group): never overflows uint32 up to 8192x8192.
+                const uint fixedVal = (uint)round(gsCutoutArea[k][0] * 32.0f);
+                if (fixedVal != 0u) InterlockedAdd(OutCutoutCov[k], fixedVal);
+            }
+        }
+    }
 }
 
 RWStructuredBuffer<uint4> OutBlocks : register(u0);
@@ -562,7 +711,7 @@ struct CutoutFit
     uint64_t salt() const
     {
         // A zero salt preserves old checksums only for the unchanged legacy path.
-        return count ? (XXH64(cutoffs.data(), count * sizeof(float), 0x4649540000000005ull) | 1ull) : 0;
+        return count ? (XXH64(cutoffs.data(), count * sizeof(float), 0x4649540000000006ull) | 1ull) : 0;
     }
 };
 
@@ -613,6 +762,57 @@ uint8_t terminalAlpha(const std::vector<Texel> &src, unsigned size, AtlasFormat 
     return result;
 }
 
+// Solve the uniform alpha multiplier minimizing worst-case filtered coverage error
+// across all authored cutoffs in `fit` after UNORM/BC3 quantization.
+float fitCutoutAlpha(std::vector<Texel> &dst, std::span<const float> alpha, unsigned n,
+                     AtlasFormat format, const CutoutFit &fit)
+{
+    auto apply = [&](float scale) {
+        for (size_t i = 0; i < alpha.size(); ++i)
+            dst[i][3] = cutout::toByte(std::min(255.f, scale * alpha[i]));
+    };
+    float best = 1.f;
+    double bestError = 2.;
+    auto measure = [&](float scale) {
+        apply(scale);
+        if (format == AtlasFormat::BC3) quantizeAlphaForMeasurement(dst, n);
+        // Minimize the largest absolute area error. Increasing the scale
+        // reduces undercoverage and increases overcoverage at every cutoff.
+        // Quantization can perturb monotonicity, so retain the best probe.
+        double over = 0, under = 0;
+        for (unsigned i = 0; i < fit.count; ++i)
+        {
+            const double e = filteredCoverage(dst, n, fit.cutoffs[i]) - fit.targets[i];
+            over = std::max(over, e);
+            under = std::max(under, -e);
+        }
+        const double err = std::max(over, under);
+        if (err < bestError || (err == bestError && std::abs(scale - 1.f) < std::abs(best - 1.f)))
+        {
+            best = scale;
+            bestError = err;
+        }
+        return over - under;
+    };
+    float low = 0.f, high = 4.f;
+    measure(1.f);
+    if (bestError == 0.)
+    {
+        apply(1.f); // Discard the temporary BC3 estimate.
+        return 1.f;
+    }
+    measure(low);
+    measure(high);
+    for (unsigned step = 0; step < 10; ++step)
+    {
+        const float mid = (low + high) * 0.5f;
+        if (measure(mid) < 0) low = mid;
+        else high = mid;
+    }
+    apply(best);
+    return best;
+}
+
 std::vector<Texel> downsampleCutout(const std::vector<Texel> &src, unsigned size,
                                     double pointReference, double filteredReference, AtlasFormat format,
                                     const CutoutFit &fit, std::vector<float> &colorWeights)
@@ -656,6 +856,12 @@ std::vector<Texel> downsampleCutout(const std::vector<Texel> &src, unsigned size
         return dst;
     }
 
+    if (fit.count)
+    {
+        (void)fitCutoutAlpha(dst, alpha, n, format, fit);
+        return dst;
+    }
+
     // Thin edges already lose area at the 128, 64 and 32 texel levels. Fitting
     // only the 16x16 level and below makes a crown thin out and then fill back
     // in as it recedes. Measure bilinear coverage after UNORM/BC3 quantization
@@ -670,28 +876,6 @@ std::vector<Texel> downsampleCutout(const std::vector<Texel> &src, unsigned size
     double bestError = 2;
     auto measure = [&](float scale) {
         double coverage;
-        if (fit.count)
-        {
-            apply(scale);
-            if (format == AtlasFormat::BC3) quantizeAlphaForMeasurement(dst, n);
-            // Minimize the largest absolute area error. Increasing the scale
-            // reduces undercoverage and increases overcoverage at every cutoff.
-            // Quantization can perturb monotonicity, so retain the best probe.
-            double over = 0, under = 0;
-            for (unsigned i = 0; i < fit.count; ++i)
-            {
-                const double e = filteredCoverage(dst, n, fit.cutoffs[i]) - fit.targets[i];
-                over = std::max(over, e);
-                under = std::max(under, -e);
-            }
-            if (std::max(over, under) < bestError ||
-                (std::max(over, under) == bestError && std::abs(scale - 1) < std::abs(best - 1)))
-            {
-                best = scale;
-                bestError = std::max(over, under);
-            }
-            return over - under;
-        }
         if (filtered)
         {
             apply(scale);
@@ -711,13 +895,8 @@ std::vector<Texel> downsampleCutout(const std::vector<Texel> &src, unsigned size
         }
         return coverage - reference;
     };
-    float low = fit.count ? 0.f : 0.5f, high = 4.f;
+    float low = 0.5f, high = 4.f;
     measure(1);
-    if (fit.count && bestError == 0)
-    {
-        apply(1); // Discard the temporary BC3 estimate.
-        return dst;
-    }
     measure(low);
     measure(high);
     for (unsigned step = 0; step < 10; ++step)
@@ -910,6 +1089,7 @@ struct BakingDevice
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11ComputeShader> bc3;
+    ComPtr<ID3D11ComputeShader> cutoutCov;
     std::map<std::string, ComPtr<ID3D11PixelShader>> pixel;
 };
 class DeviceLease
@@ -988,8 +1168,8 @@ class Baker
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> ps_, grassDiffuse_, grassCorner_, bc5_, signedBc5_;
-    ComPtr<ID3D11ComputeShader> csBc3_;
+    ComPtr<ID3D11PixelShader> ps_, grassDiffuse_, grassCorner_, cutoutDownsample_, bc5_, signedBc5_;
+    ComPtr<ID3D11ComputeShader> csBc3_, csCutoutCov_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11Texture2D> target_, staging_;
     ComPtr<ID3D11RenderTargetView> rtv_;
@@ -1000,6 +1180,8 @@ class Baker
     ComPtr<ID3D11ShaderResourceView> targetSrv_;
     ComPtr<ID3D11Buffer> bc3OutBuf_, bc3StagingBuf_;
     ComPtr<ID3D11UnorderedAccessView> bc3OutUav_;
+    ComPtr<ID3D11Buffer> cutoutCb_, cutoutCovBuf_, cutoutCovStaging_;
+    ComPtr<ID3D11UnorderedAccessView> cutoutCovUav_;
     AtlasOptions options_;
 
     ComPtr<ID3D11PixelShader> pixelShader(const char *entry)
@@ -1167,9 +1349,118 @@ class Baker
     }
 
 
+    void ensureCutoutResources()
+    {
+        if (!cutoutDownsample_) cutoutDownsample_ = pixelShader("cutoutDownsample");
+        if (!lease_->cutoutCov)
+        {
+            auto *code = compile("csCutoutCoverage", "cs_5_0");
+            check(device_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &lease_->cutoutCov),
+                  "Create cutout coverage compute shader");
+        }
+        csCutoutCov_ = lease_->cutoutCov;
+        if (!cutoutCb_)
+        {
+            D3D11_BUFFER_DESC cbDesc{};
+            cbDesc.ByteWidth = 32u;
+            cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            check(device_->CreateBuffer(&cbDesc, nullptr, &cutoutCb_), "Create cutout params CB");
+
+            D3D11_BUFFER_DESC covDesc{};
+            covDesc.ByteWidth = 16u;
+            covDesc.Usage = D3D11_USAGE_DEFAULT;
+            covDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            check(device_->CreateBuffer(&covDesc, nullptr, &cutoutCovBuf_), "Create cutout coverage UAV buffer");
+
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            uavDesc.Format = DXGI_FORMAT_R32_UINT;
+            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            uavDesc.Buffer.FirstElement = 0;
+            uavDesc.Buffer.NumElements = 4u;
+            check(device_->CreateUnorderedAccessView(cutoutCovBuf_.Get(), &uavDesc, &cutoutCovUav_),
+                  "Create cutout coverage UAV");
+
+            D3D11_BUFFER_DESC stDesc{};
+            stDesc.ByteWidth = 16u;
+            stDesc.Usage = D3D11_USAGE_STAGING;
+            stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            check(device_->CreateBuffer(&stDesc, nullptr, &cutoutCovStaging_), "Create cutout coverage staging buffer");
+        }
+    }
+
+    // Measure ground-truth bilinear alpha-test coverage on source mip 0 directly on GPU.
+    // Returns true if any authored cutoff crosses between 0% and 100% coverage.
+    bool measureSourceCutout(ID3D11ShaderResourceView *source, unsigned sw, unsigned sh,
+                             const CutoutFit &fit, std::array<double, 4> &outTargets)
+    {
+        // Guard the 1/32-texel uint32 atomic accumulator against overflow above 8192x8192 (2^26 texels).
+        if (sw == 0 || sh == 0 || uint64_t(sw) * uint64_t(sh) > (1ull << 26))
+            return false;
+        ensureCutoutResources();
+        struct CutoutParamsData
+        {
+            float thresholds[4];
+            uint32_t info[4];
+        };
+        CutoutParamsData cb{};
+        for (unsigned k = 0; k < fit.count; ++k) cb.thresholds[k] = fit.cutoffs[k];
+        cb.info[0] = fit.count;
+        cb.info[1] = options_.sliceSize;
+        context_->UpdateSubresource(cutoutCb_.Get(), 0, nullptr, &cb, 0, 0);
+
+        const UINT zeros[4]{};
+        context_->ClearUnorderedAccessViewUint(cutoutCovUav_.Get(), zeros);
+        context_->CSSetShader(csCutoutCov_.Get(), nullptr, 0);
+        context_->CSSetConstantBuffers(2, 1, cutoutCb_.GetAddressOf());
+        context_->CSSetShaderResources(0, 1, &source);
+        context_->CSSetUnorderedAccessViews(1, 1, cutoutCovUav_.GetAddressOf(), nullptr);
+        context_->Dispatch((sw + 7u) / 8u, (sh + 7u) / 8u, 1u);
+        ID3D11UnorderedAccessView *noneUav{};
+        ID3D11ShaderResourceView *noneSrv{};
+        ID3D11Buffer *noneCb{};
+        context_->CSSetUnorderedAccessViews(1, 1, &noneUav, nullptr);
+        context_->CSSetShaderResources(0, 1, &noneSrv);
+        context_->CSSetConstantBuffers(2, 1, &noneCb);
+
+        context_->CopyResource(cutoutCovStaging_.Get(), cutoutCovBuf_.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        check(context_->Map(cutoutCovStaging_.Get(), 0, D3D11_MAP_READ, 0, &map), "Read source cutout coverage");
+        std::array<uint32_t, 4> raw{};
+        std::memcpy(raw.data(), map.pData, sizeof(raw));
+        context_->Unmap(cutoutCovStaging_.Get(), 0);
+
+        const double denom = 32.0 * double(sw) * double(sh);
+        bool crosses = false;
+        outTargets.fill(0.0);
+        for (unsigned k = 0; k < fit.count; ++k)
+        {
+            outTargets[k] = std::clamp(double(raw[k]) / denom, 0.0, 1.0);
+            crosses |= (outTargets[k] > 0.0 && outTargets[k] < 1.0);
+        }
+        return crosses;
+    }
+
+    void drawCutoutDownsample(ID3D11ShaderResourceView *source)
+    {
+        const float size = float(options_.sliceSize);
+        const D3D11_VIEWPORT vp{0, 0, size, size, 0, 1};
+        context_->RSSetViewports(1, &vp);
+        context_->PSSetShader(cutoutDownsample_.Get(), nullptr, 0);
+        context_->PSSetConstantBuffers(2, 1, cutoutCb_.GetAddressOf());
+        context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+        context_->PSSetShaderResources(0, 1, &source);
+        context_->Draw(3, 0);
+        ID3D11ShaderResourceView *noneSrv{};
+        ID3D11Buffer *noneCb{};
+        context_->PSSetShaderResources(0, 1, &noneSrv);
+        context_->PSSetConstantBuffers(2, 1, &noneCb);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
     // Reuse the DDS levels only if the source already increases alpha mass
-    // before 32x32. Plain box-filtered chains lose thin twigs and must keep
-    // the ordinary fit. Reject implausible, opaque or vanished mip levels.
+    // before 32x32 while keeping filtered coverage tightly bounded against
+    // the authored cutoffs (rejecting NVTT 0.5-calibrated chains that bloat
+    // low-cutoff foliage sheets by 1.5x-3.1x).
     bool weightedFoliage(const std::vector<Texel> &base, const std::vector<Texel> &packed,
                          const CutoutFit &fit, std::vector<std::vector<Texel>> &chain) const
     {
@@ -1197,7 +1488,7 @@ class Baker
             for (unsigned k = 0; k < fit.count; ++k)
             {
                 const double area = filteredCoverage(decoded, n, fit.cutoffs[k]);
-                if (area < .75 * fit.targets[k] || area > .5) return false;
+                if (area < .75 * fit.targets[k] || area > std::min(.5, fit.targets[k] * 1.18)) return false;
             }
         }
         return !chain.empty();
@@ -1230,27 +1521,43 @@ class Baker
         ++counts.grass;
     }
 
-    bool preserveCutout(std::vector<Texel> mip, CutoutFit fit, const std::vector<Texel> &packed)
+    bool preserveCutout(std::vector<Texel> mip, CutoutFit fit, const std::vector<Texel> &packed,
+                        bool calibratedSource = false, const std::array<double, 4> &sourceTargets = {})
     {
         const unsigned size = options_.sliceSize;
         double reference = 0, filteredReference = 0;
+        std::vector<float> colorWeights;
+        float topScale = 1.f;
         if (fit.count)
         {
-            // Authored cutouts can have no texels above the old 85% heuristic.
-            // Measure the same quantized mip zero and cutoffs that the shader sees.
-            const auto [lo, hi] = std::ranges::minmax(mip, {}, [](const Texel &t) { return t[3]; });
-            bool crosses = false;
-            for (unsigned i = 0; i < fit.count; ++i)
-                crosses |= lo[3] < fit.cutoffs[i] && hi[3] >= fit.cutoffs[i];
-            if (!crosses) return false;
-            std::vector<Texel> quantized;
-            if (options_.format == AtlasFormat::BC3)
+            if (calibratedSource)
             {
-                quantized = mip;
-                quantizeAlphaForMeasurement(quantized, size);
+                // Anchor atlas mip 0 and every lower mip to the higher-resolution source mip 0
+                // so low-cutoff sheets (32..80) do not lock in 1.3x-1.7x downsampling bloat.
+                fit.targets = sourceTargets;
+                colorWeights.resize(mip.size());
+                for (size_t i = 0; i < mip.size(); ++i) colorWeights[i] = float(mip[i][3]);
+                topScale = fitCutoutAlpha(mip, colorWeights, size, options_.format, fit);
+                ++counts.sourceCalibrated;
             }
-            for (unsigned i = 0; i < fit.count; ++i)
-                fit.targets[i] = filteredCoverage(quantized.empty() ? mip : quantized, size, fit.cutoffs[i]);
+            else
+            {
+                // Authored cutouts can have no texels above the old 85% heuristic.
+                // Measure the same quantized mip zero and cutoffs that the shader sees.
+                const auto [lo, hi] = std::ranges::minmax(mip, {}, [](const Texel &t) { return t[3]; });
+                bool crosses = false;
+                for (unsigned i = 0; i < fit.count; ++i)
+                    crosses |= lo[3] < fit.cutoffs[i] && hi[3] >= fit.cutoffs[i];
+                if (!crosses) return false;
+                std::vector<Texel> quantized;
+                if (options_.format == AtlasFormat::BC3)
+                {
+                    quantized = mip;
+                    quantizeAlphaForMeasurement(quantized, size);
+                }
+                for (unsigned i = 0; i < fit.count; ++i)
+                    fit.targets[i] = filteredCoverage(quantized.empty() ? mip : quantized, size, fit.cutoffs[i]);
+            }
         }
         else
         {
@@ -1266,7 +1573,8 @@ class Baker
             filteredReference = filteredCoverage(mip, size);
         }
         std::vector<std::vector<Texel>> source;
-        if (!packed.empty() && !weightedFoliage(mip, packed, fit, source)) source.clear();
+        if (!packed.empty() && std::abs(topScale - 1.f) <= .05f && !weightedFoliage(mip, packed, fit, source))
+            source.clear();
         if (!source.empty())
         {
             // DDS 4x4 and smaller levels can turn most of a leaf card solid.
@@ -1279,7 +1587,6 @@ class Baker
             ++counts.foliage;
         }
         bleedEdges(mip, size);
-        std::vector<float> colorWeights;
         for (unsigned level = 0, n = size; ; ++level, n /= 2)
         {
             context_->UpdateSubresource(target_.Get(), level, nullptr, mip.data(), n * sizeof(Texel), 0);
@@ -1287,6 +1594,7 @@ class Baker
             if (level < source.size())
             {
                 mip = std::move(source[level]);
+                colorWeights.clear(); // mip-0 weights do not describe an authored level
                 bleedEdges(mip, n / 2);
             }
             else mip = downsampleCutout(mip, n, reference, filteredReference, options_.format, fit, colorWeights);
@@ -1298,10 +1606,11 @@ class Baker
   public:
     struct Counts
     {
-        unsigned preserved{}, cropped{}, foliage{}, grass{};
+        unsigned preserved{}, cropped{}, foliage{}, grass{}, sourceCalibrated{};
         Counts operator-(const Counts &o) const
         {
-            return {preserved - o.preserved, cropped - o.cropped, foliage - o.foliage, grass - o.grass};
+            return {preserved - o.preserved, cropped - o.cropped, foliage - o.foliage,
+                    grass - o.grass, sourceCalibrated - o.sourceCalibrated};
         }
     } counts;
     explicit Baker(AtlasOptions options, const AtlasAdapter &adapter = {}, bool announce = true)
@@ -1432,9 +1741,12 @@ class Baker
         {
             std::memcpy(header.data(), bytes.data(), sizeof(header));
             const auto width = header[4];
+            const uint32_t limit = (options_.kind == AtlasKind::Diffuse && fit.count > 0)
+                ? std::max(kCutoutReferenceMaxSize, options_.sliceSize)
+                : 2u * options_.sliceSize;
             if (width == header[3] && std::has_single_bit(width) && width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
-                width > 2 * options_.sliceSize && header[7] == unsigned(std::bit_width(width)))
-                maxSize = 2 * options_.sliceSize;
+                width > limit && header[7] == unsigned(std::bit_width(width)))
+                maxSize = limit;
         }
         auto hr = DirectX::CreateDDSTextureFromMemoryEx(device_.Get(), bytes.data(), bytes.size(), maxSize,
                                                         D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0,
@@ -1497,7 +1809,22 @@ class Baker
             probe = candidate && options_.sliceSize < grassProbeSize && desc.Height > options_.sliceSize;
             if (probe && !grassProbe_) createGrassProbe();
         }
-        draw(ps, probe);
+        bool calibratedSource = false;
+        std::array<double, 4> sourceTargets{};
+        if (!tail && options_.kind == AtlasKind::Diffuse && !grassCandidate && !city.salt &&
+            fit.count > 0 && options_.sliceSize >= 4 && view.Texture2D.MostDetailedMip == 0)
+        {
+            ComPtr<ID3D11Texture2D> tex;
+            check(resource.As(&tex), "Read cutout DDS dimensions");
+            D3D11_TEXTURE2D_DESC desc{};
+            tex->GetDesc(&desc);
+            if (desc.Width > options_.sliceSize || desc.Height > options_.sliceSize)
+                calibratedSource = measureSourceCutout(source.Get(), desc.Width, desc.Height, fit, sourceTargets);
+        }
+        if (calibratedSource)
+            drawCutoutDownsample(source.Get());
+        else
+            draw(ps, probe);
         if (city.salt && !drawCity(city))
             city.salt = 0; // Store the plain sheet under its plain digest.
         bool generated = false;
@@ -1565,8 +1892,8 @@ class Baker
                 uploadGrassChain(std::move(mip), packed, smallest);
                 generated = true;
             }
-            else generated = preserveCutout(std::move(mip), fit, packed);
-            if (!generated && !packed.empty()) draw(ps); // Restore mip 0 for ordinary GenerateMips.
+            else generated = preserveCutout(std::move(mip), fit, packed, calibratedSource, sourceTargets);
+            if (!generated && (!packed.empty() || calibratedSource)) draw(ps); // Restore mip 0 for ordinary GenerateMips.
         }
         if (!generated && options_.sliceSize > 1) context_->GenerateMips(targetSrv_.Get());
 
@@ -1762,7 +2089,7 @@ struct Previous
         if (version != 1 && version != 2)
             throw std::runtime_error("unsupported texture index version");
         recipe = reader.number<uint32_t>();
-        const bool canUpgrade = recipe >= 1 && recipe <= 4 && textureRecipe == 5;
+        const bool canUpgrade = recipe >= 1 && recipe <= 5 && textureRecipe == 6;
         if ((!canUpgrade && recipe != textureRecipe) || reader.number<uint32_t>() != atlas.sliceSize ||
             reader.number<uint32_t>() != uint32_t(atlas.kind) || reader.number<uint32_t>() != uint32_t(atlas.format))
             throw std::runtime_error("atlas recipe or dimensions changed");
@@ -1815,7 +2142,7 @@ struct Previous
 
     PriorSlice find(const std::string &path, size_t stride, bool cutout)
     {
-        if (header.paths.empty() || (recipe < 4 && cutout)) return {};
+        if (header.paths.empty() || (recipe < 6 && cutout)) return {};
         const auto i = header.FindSlice(path);
         if (!i || (!source.empty() && !(source[i] & kOwnSlice))) return {};
         const auto slot = source.empty() ? i : source[i] & ~kOwnSlice;
@@ -1886,7 +2213,8 @@ try
     const AtlasAdapter adapter;
     if (adapter.software) count = std::min(count, 1u);
     constexpr std::pair<const char *, const char *> entries[]{
-        {"csBC3", "cs_5_0"}, {"vs", "vs_5_0"}, {"ps", "ps_5_0"}, {"grassDiffuse", "ps_5_0"},
+        {"csBC3", "cs_5_0"}, {"csCutoutCoverage", "cs_5_0"}, {"vs", "vs_5_0"}, {"ps", "ps_5_0"},
+        {"cutoutDownsample", "ps_5_0"}, {"grassDiffuse", "ps_5_0"},
         {"normalBC5", "ps_5_0"}, {"signedNormalBC5", "ps_5_0"}, {"panelDiffuse", "ps_5_0"}};
     std::jthread shaders([&] {
         ParallelFor(std::size(entries), 3, [&](size_t i) {
@@ -2012,8 +2340,13 @@ SnanTextureAtlas BakeDistantTextureAtlas(const world::VirtualFileSystem &vfs, st
         };
         const auto [pixels, old] = job.old;
         // A registered sheet is known by the hash of its whole file, and grass is cropped from the full image.
+        // Authored diffuse cutouts keep up to 2K source mip 0 so top-mip alpha calibration measures the true mask.
         const auto smaller = UnusedLevels(options.sliceSize);
-        const auto *omit = job.sheet || job.grassCandidate ? nullptr : &smaller;
+        const auto cutoutSmaller = UnusedLevels(std::max(kCutoutReferenceMaxSize, options.sliceSize));
+        const bool calibrateCutout = options.kind == AtlasKind::Diffuse && !job.grassCandidate &&
+                                     !job.sheet && job.fit.count > 0 && options.sliceSize >= 4 &&
+                                     std::has_single_bit(options.sliceSize);
+        const auto *omit = job.sheet || job.grassCandidate ? nullptr : (calibrateCutout ? &cutoutSmaller : &smaller);
         auto &record = job.record;
         if (reuse)
         {
@@ -2184,12 +2517,13 @@ SnanTextureAtlas BakeDistantTextureAtlas(const world::VirtualFileSystem &vfs, st
         total.cropped += job->counts.cropped;
         total.foliage += job->counts.foliage;
         total.grass += job->counts.grass;
+        total.sourceCalibrated += job->counts.sourceCalibrated;
     }
     if (total.foliage) std::clog << std::format("New diffuse slices using weighted DDS leaf mips: {}\n", total.foliage);
     if (total.grass) std::clog << std::format("New diffuse slices using the grass DDS mips: {}\n", total.grass);
     if (options.kind == AtlasKind::Diffuse && bakers.Made())
-        std::clog << std::format("New diffuse slices with alpha-coverage preservation: {}, stacked grass crops: {}\n",
-                                 total.preserved, total.cropped);
+        std::clog << std::format("New diffuse slices with alpha-coverage preservation: {} (source-calibrated: {}), stacked grass crops: {}\n",
+                                 total.preserved, total.sourceCalibrated, total.cropped);
     return atlas;
 }
 

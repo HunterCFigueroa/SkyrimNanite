@@ -32,7 +32,7 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.3.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.5.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",
@@ -40,7 +40,7 @@ class PackageModTests(unittest.TestCase):
                            "ActiveCellWhitelistAllowTwoSided", "ActiveCellWhitelistCensus",
                            "EnableShadowCascadeBatching", "EnablePointSpotShadowBatching",
                            "ShadowBatchIncludeAlphaTest", "NaniteShadowLod", "NaniteShadowSwRaster",
-                           "NaniteVsmPageCache", "MultiViewCull"):
+                           "NaniteVsmPageCache", "MultiViewCull", "TightCityExteriorFootprint"):
                 settings = [line for line in ini.splitlines() if line.startswith(option + "=")]
                 self.assertEqual(settings, [option + "=false"])
             self.assertIn("ActiveCellStaticNanite=false", ini.splitlines())
@@ -52,6 +52,8 @@ class PackageModTests(unittest.TestCase):
             self.assertIn("TreeBrightness=1.0", ini.splitlines())
             self.assertIn("TreeSaturation=1.0", ini.splitlines())
             self.assertIn("GrassSaturation=1.0", ini.splitlines())
+            self.assertIn("ObjectBrightness=1.0", ini.splitlines())
+            self.assertIn("ObjectSaturation=1.0", ini.splitlines())
             self.assertIn("AutoCookInGame=true", ini.splitlines())
             shaders = "SKSE/Plugins/SkyrimNanite/Shaders/"
             for source in (package_mod.ROOT / "src/viewer/Shaders").iterdir():

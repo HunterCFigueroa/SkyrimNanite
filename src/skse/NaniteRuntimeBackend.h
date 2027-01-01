@@ -12,6 +12,7 @@
 #include "RuntimeBackend.h"
 #include "WorldLoader.h"
 #include "DistantHandoff.h"
+#include "NativeLodTileCoverage.h"
 #include "ObjectHandoff.h"
 #include "PhotoSourceSession.h"
 #include "pipeline/DistantTextureAtlas.h"
@@ -222,6 +223,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     void DiscardPhotoTextures() override { photoSources_.Reset(); }
     void RequestShaderReload() override { shaderReloadPending_.store(true, std::memory_order_release); }
     std::shared_ptr<const world::ParentCatalog> GetParentCatalog() const override { return parents_; }
+    std::shared_ptr<const NativeLodTileCoverage> GetNativeLodTileCoverage() const override {
+        return uploadedWorld_ && uploadedWorld_ == requestedWorld_ ? tileCoverage_ : nullptr;
+    }
     bool SetParentMask(const world::ParentCatalog& catalog, std::span<const std::uint32_t> words) override;
     std::span<const viewer::PersistentRefCandidate> GetPersistentRefCandidates() const override {
         return renderer_.PersistentRefCandidates();
@@ -348,6 +352,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         pipeline::GrassLod grassLod;
         std::vector<std::uint32_t> grassSlices;
         std::shared_ptr<const ExteriorUpload> upload;
+        std::shared_ptr<const NativeLodTileCoverage> tileCoverage;
         std::unique_ptr<viewer::D3D11NaniteRenderer> staged;
         pipeline::AtlasViews diffuseViews, normalViews, maskViews;
         std::unique_ptr<viewer::SurfaceMasks> masks;
@@ -437,11 +442,13 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::atomic<bool> shaderReloadPending_{};
     std::atomic<std::uint64_t> generation_{};
     std::uint32_t requestedWorld_{};
+    std::string requestedEditorId_;
     std::string season_, seasonNotice_;
     std::uint32_t uploadedWorld_{};
     // The renderer has a single scene. This is its verification record,
     // never a second copy of the geometry, grass or atlases.
     std::shared_ptr<const ExteriorUpload> upload_;
+    std::shared_ptr<const NativeLodTileCoverage> tileCoverage_;
     std::shared_ptr<const world::ParentCatalog> parents_;
     std::shared_ptr<const world::EmittanceCatalog> emittance_;
     std::array<DirectX::XMFLOAT4, 256> emittancePalette_{};

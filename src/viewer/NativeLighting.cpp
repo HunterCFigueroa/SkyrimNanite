@@ -651,6 +651,8 @@ namespace snan::viewer
         c.grassSaturationScale = m_grassSaturation;
         c.treeBrightnessScale = m_treeBrightness;
         c.treeSaturationScale = m_treeSaturation;
+        c.objectBrightnessScale = m_objectBrightness;
+        c.objectSaturationScale = m_objectSaturation;
         const bool snowReady = m_native.snowCoverCompiled && p.csSnowCover && in.textures[38] && in.textures[44];
         c.snowCoverFlags = snowReady ? 1u : 0u;
         m_native.snowCoverActive = snowReady;

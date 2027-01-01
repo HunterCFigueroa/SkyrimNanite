@@ -211,6 +211,64 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolde
 // All world folders of a build, with their seasons.
 std::vector<fs::path> WorldFolders(const fs::path& build);
 
+// Safe cache inspection and explicit stale-build cleanup (never deletes active, pending, unknown,
+// shared, or symlinked/junctioned entries; fails closed on any path escape, reparse point, concurrent
+// cook, or change since preview).
+struct CacheBuildEntry {
+    std::string name;
+    std::uint64_t bytes{};
+    bool active{};
+    bool temporary{};
+    bool stale{};
+    bool hasReparsePoint{};
+    std::string note;
+};
+struct CacheSpaceEstimate {
+    std::uint64_t lowBytes{};
+    std::uint64_t highBytes{};
+    std::string summary;
+};
+struct CacheInventory {
+    std::string profileId;
+    fs::path profilePath;
+    std::string activeBuildName;
+    std::uint64_t activeBuildBytes{};
+    std::uint64_t totalProfileBytes{};
+    std::uint64_t freeDiskBytes{};
+    std::uint64_t reclaimableBytes{};
+    CacheSpaceEstimate estimate;
+    std::vector<CacheBuildEntry> builds;
+    std::vector<std::string> staleNames;
+    std::uint32_t unknownEntries{};
+    std::uint32_t pendingBuilds{};
+    bool cookActive{};
+    bool sharedProfile{};
+    bool hasUnsafePath{};
+    std::string unsafeReason;
+    std::uint64_t snapshotToken{};
+};
+struct CacheCleanupResult {
+    bool ok{};
+    std::uint32_t removedCount{};
+    std::uint64_t reclaimedBytes{};
+    std::vector<std::string> removedNames;
+    std::string error;
+};
+
+std::string FormatByteSize(std::uint64_t bytes);
+CacheSpaceEstimate EstimateBuildSpace(Detail detail, std::size_t seasonCount = 0,
+                                      bool virtualTerrain = false, bool allWorlds = false);
+bool IsBuildActiveForProfile(std::string_view profileId);
+CacheInventory InspectCacheStorage(const fs::path& profileFolder, const fs::path& activeBuildPath,
+                                   Detail detail, std::string_view profileId,
+                                   bool inGameCookRunning = false, std::size_t seasonCount = 0,
+                                   bool virtualTerrain = false, bool allWorlds = false);
+CacheCleanupResult CleanStaleCacheBuilds(const fs::path& profileFolder, const fs::path& activeBuildPath,
+                                         std::string_view profileId,
+                                         std::span<const std::string> expectedNames,
+                                         std::uint64_t expectedSnapshotToken,
+                                         bool inGameCookRunning = false);
+
 std::string Utf8(const fs::path& path);
 fs::path FromUtf8(std::string_view text);
 std::string ReadText(const fs::path& file);

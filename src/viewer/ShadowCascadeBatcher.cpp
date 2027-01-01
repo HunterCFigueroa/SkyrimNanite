@@ -258,6 +258,26 @@ namespace snan::viewer
         constexpr std::uint32_t kSwFlagFrontCCW = 8u;
         constexpr std::uint32_t kSwFlagVsmPageMask = 16u;
 
+        constexpr std::uint32_t kVsmMaxQuadDim = 2048u;
+
+        // 16x16 (256-bit) VSM page grid: 64x64-texel pages up to 1024 px, 128x128-texel pages up to 2048 px.
+        constexpr std::uint32_t VsmPageShift(std::uint32_t quadDim) noexcept
+        {
+            return (quadDim > 1024u) ? 7u : 6u;
+        }
+
+        constexpr std::uint32_t VsmPageSize(std::uint32_t quadDim) noexcept
+        {
+            return 1u << VsmPageShift(quadDim);
+        }
+
+        constexpr std::uint32_t VsmGridDim(std::uint32_t quadDim) noexcept
+        {
+            const std::uint32_t shift = VsmPageShift(quadDim);
+            const std::uint32_t page = 1u << shift;
+            return std::clamp<std::uint32_t>((quadDim + page - 1u) >> shift, 1u, 16u);
+        }
+
         void VsmSetPageBit(std::array<std::uint32_t, 8>& mask, std::uint32_t gx, std::uint32_t gy) noexcept
         {
             if (gx < 16u && gy < 16u) {
@@ -353,10 +373,14 @@ namespace snan::viewer
             if (pxMax < 0.0f || pxMin >= static_cast<float>(quadW) || pyMax < 0.0f || pyMin >= static_cast<float>(quadH)) {
                 return;
             }
-            const auto gx0 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pxMin)) >> 6, 0, 15));
-            const auto gx1 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pxMax)) >> 6, 0, 15));
-            const auto gy0 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pyMin)) >> 6, 0, 15));
-            const auto gy1 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pyMax)) >> 6, 0, 15));
+            const std::uint32_t shiftX = VsmPageShift(quadW);
+            const std::uint32_t shiftY = VsmPageShift(quadH);
+            const int maxCol = static_cast<int>(VsmGridDim(quadW)) - 1;
+            const int maxRow = static_cast<int>(VsmGridDim(quadH)) - 1;
+            const auto gx0 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pxMin)) >> shiftX, 0, maxCol));
+            const auto gx1 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pxMax)) >> shiftX, 0, maxCol));
+            const auto gy0 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pyMin)) >> shiftY, 0, maxRow));
+            const auto gy1 = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::floor(pyMax)) >> shiftY, 0, maxRow));
             for (std::uint32_t gy = gy0; gy <= gy1; ++gy) {
                 for (std::uint32_t gx = gx0; gx <= gx1; ++gx) {
                     VsmSetPageBit(outMask, gx, gy);
@@ -371,14 +395,16 @@ namespace snan::viewer
             std::uint32_t quadOriginX, std::uint32_t quadOriginY, std::uint32_t quadW, std::uint32_t quadH,
             std::array<D3D11_RECT, 2>& outRects) noexcept
         {
-            const std::uint32_t numCols = std::min<std::uint32_t>((quadW + 63u) >> 6u, 16u);
-            const std::uint32_t numRows = std::min<std::uint32_t>((quadH + 63u) >> 6u, 16u);
+            const std::uint32_t pageW = VsmPageSize(quadW);
+            const std::uint32_t pageH = VsmPageSize(quadH);
+            const std::uint32_t numCols = VsmGridDim(quadW);
+            const std::uint32_t numRows = VsmGridDim(quadH);
             auto makeRect = [&](std::uint32_t c0, std::uint32_t r0, std::uint32_t c1, std::uint32_t r1) -> D3D11_RECT {
                 D3D11_RECT r{};
-                r.left = static_cast<LONG>(quadOriginX + std::min(c0 * 64u, quadW));
-                r.top = static_cast<LONG>(quadOriginY + std::min(r0 * 64u, quadH));
-                r.right = static_cast<LONG>(quadOriginX + std::min((c1 + 1u) * 64u, quadW));
-                r.bottom = static_cast<LONG>(quadOriginY + std::min((r1 + 1u) * 64u, quadH));
+                r.left = static_cast<LONG>(quadOriginX + std::min(c0 * pageW, quadW));
+                r.top = static_cast<LONG>(quadOriginY + std::min(r0 * pageH, quadH));
+                r.right = static_cast<LONG>(quadOriginX + std::min((c1 + 1u) * pageW, quadW));
+                r.bottom = static_cast<LONG>(quadOriginY + std::min((r1 + 1u) * pageH, quadH));
                 return r;
             };
             auto bboxOf = [&](const std::array<std::uint32_t, 8>& m, std::uint32_t& c0, std::uint32_t& r0,
@@ -680,7 +706,10 @@ namespace snan::viewer
         for (VsmQuadTarget& qt : m_vsmQuads) {
             qt = {};
         }
-        m_vsmScratch = {};
+        for (VsmQuadTarget& sc : m_vsmScratches) {
+            sc = {};
+        }
+        m_vsmScratchEvict = 0;
         m_vsmShadersCompiled = false;
         InvalidateVsmCache();
         m_csMvInstCull.Reset();
@@ -1974,8 +2003,10 @@ namespace snan::viewer
                 m2 += static_cast<std::uint64_t>(q.width) * q.height * 4u;
             }
         }
-        if (m_vsmScratch.tex) {
-            m2 += static_cast<std::uint64_t>(m_vsmScratch.width) * m_vsmScratch.height * 4u;
+        for (const VsmQuadTarget& sc : m_vsmScratches) {
+            if (sc.tex) {
+                m2 += static_cast<std::uint64_t>(sc.width) * sc.height * 4u;
+            }
         }
         if (m_vsmCB) {
             m2 += sizeof(ShadowVsmCB);
@@ -2316,39 +2347,67 @@ namespace snan::viewer
             m_vsmStates[cascadeIndex].valid = false;
             m_vsmStates[cascadeIndex].pendingDirtyMask.fill(0u);
         }
-        if (!m_vsmScratch.tex || m_vsmScratch.width != quadW || m_vsmScratch.height != quadH) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = quadW;
-            td.Height = quadH;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R32_TYPELESS;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-            ComPtr<ID3D11Texture2D> tex;
-            ComPtr<ID3D11DepthStencilView> dsv;
-            ComPtr<ID3D11ShaderResourceView> srv;
-            D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
-            dd.Format = DXGI_FORMAT_D32_FLOAT;
-            dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = DXGI_FORMAT_R32_FLOAT;
-            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            sd.Texture2D.MipLevels = 1;
-            if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) ||
-                FAILED(dev->CreateDepthStencilView(tex.Get(), &dd, dsv.GetAddressOf())) ||
-                FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf()))) {
-                return false;
-            }
-            m_vsmScratch.tex = std::move(tex);
-            m_vsmScratch.dsv = std::move(dsv);
-            m_vsmScratch.srv = std::move(srv);
-            m_vsmScratch.width = quadW;
-            m_vsmScratch.height = quadH;
-        }
         RecomputeAuxBytes();
         return true;
+    }
+
+    ShadowCascadeBatcher::VsmQuadTarget* ShadowCascadeBatcher::EnsureVsmScratch(
+        std::uint32_t quadW, std::uint32_t quadH)
+    {
+        if (!m_device || quadW == 0u || quadH == 0u) {
+            return nullptr;
+        }
+        if (m_forceVsmScratchFailure) {
+            return nullptr;
+        }
+        for (VsmQuadTarget& sc : m_vsmScratches) {
+            if (sc.tex && sc.width == quadW && sc.height == quadH) {
+                return &sc;
+            }
+        }
+        VsmQuadTarget* dst = nullptr;
+        for (VsmQuadTarget& sc : m_vsmScratches) {
+            if (!sc.tex) {
+                dst = &sc;
+                break;
+            }
+        }
+        if (!dst) {
+            dst = &m_vsmScratches[m_vsmScratchEvict & 1u];
+            m_vsmScratchEvict ^= 1u;
+        }
+        ID3D11Device* dev = m_device.Get();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = quadW;
+        td.Height = quadH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_TYPELESS;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) ||
+            FAILED(dev->CreateDepthStencilView(tex.Get(), &dd, dsv.GetAddressOf())) ||
+            FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf()))) {
+            return nullptr;
+        }
+        dst->tex = std::move(tex);
+        dst->dsv = std::move(dsv);
+        dst->srv = std::move(srv);
+        dst->width = quadW;
+        dst->height = quadH;
+        RecomputeAuxBytes();
+        return dst;
     }
 
     template <class AssetAccessor>
@@ -3209,12 +3268,16 @@ namespace snan::viewer
         evictMask.fill(0xFFFFFFFFu);
         std::array<std::uint32_t, 4> exposeRect0{ 0u, 0u, 0u, 0u };
         std::array<std::uint32_t, 4> exposeRect1{ 0u, 0u, 0u, 0u };
-        std::uint32_t evictPages = 256u;
-        std::uint32_t exposedPx = 0u;
-        std::uint32_t dirtyPages = 256u;
-        const std::uint32_t numCols = std::min<std::uint32_t>((quadW + 63u) >> 6u, 16u);
-        const std::uint32_t numRows = std::min<std::uint32_t>((quadH + 63u) >> 6u, 16u);
+        const std::uint32_t pageShiftX = VsmPageShift(quadW);
+        const std::uint32_t pageShiftY = VsmPageShift(quadH);
+        const std::uint32_t pageW = 1u << pageShiftX;
+        const std::uint32_t pageH = 1u << pageShiftY;
+        const std::uint32_t numCols = VsmGridDim(quadW);
+        const std::uint32_t numRows = VsmGridDim(quadH);
         const std::uint32_t totalPages = numCols * numRows;
+        std::uint32_t evictPages = totalPages;
+        std::uint32_t exposedPx = 0u;
+        std::uint32_t dirtyPages = totalPages;
 
         VsmCascadeState& vsmSt = m_vsmStates[cascade.cascadeIndex];
         VsmCascadeState nextVsmSt = vsmSt;
@@ -3226,7 +3289,7 @@ namespace snan::viewer
             nextVsmSt.accumShiftY = 0;
             nextVsmSt.pendingDirtyMask.fill(0u);
             commitVsmState = true;
-        } else if (isOrtho && !cascade.isParabolic && quadW <= 1024u && quadH <= 1024u) {
+        } else if (isOrtho && !cascade.isParabolic && quadW <= kVsmMaxQuadDim && quadH <= kVsmMaxQuadDim) {
             const double invCur = 1.0 / static_cast<double>(vp._44);
             const double curLin[9] = {
                 vp._11 * invCur, vp._12 * invCur, vp._13 * invCur,
@@ -3331,17 +3394,17 @@ namespace snan::viewer
                                         if (!VsmGetPageBit(vsmSt.pendingDirtyMask, gx, gy)) {
                                             continue;
                                         }
-                                        const int nx0 = static_cast<int>(gx * 64u) + vsmShiftX;
-                                        const int nx1 = static_cast<int>(std::min((gx + 1u) * 64u, quadW)) - 1 + vsmShiftX;
-                                        const int ny0 = static_cast<int>(gy * 64u) + vsmShiftY;
-                                        const int ny1 = static_cast<int>(std::min((gy + 1u) * 64u, quadH)) - 1 + vsmShiftY;
+                                        const int nx0 = static_cast<int>(gx * pageW) + vsmShiftX;
+                                        const int nx1 = static_cast<int>(std::min((gx + 1u) * pageW, quadW)) - 1 + vsmShiftX;
+                                        const int ny0 = static_cast<int>(gy * pageH) + vsmShiftY;
+                                        const int ny1 = static_cast<int>(std::min((gy + 1u) * pageH, quadH)) - 1 + vsmShiftY;
                                         if (nx1 < 0 || nx0 >= static_cast<int>(quadW) || ny1 < 0 || ny0 >= static_cast<int>(quadH)) {
                                             continue;
                                         }
-                                        const auto cgx0 = static_cast<std::uint32_t>(std::clamp(nx0 >> 6, 0, static_cast<int>(numCols) - 1));
-                                        const auto cgx1 = static_cast<std::uint32_t>(std::clamp(nx1 >> 6, 0, static_cast<int>(numCols) - 1));
-                                        const auto cgy0 = static_cast<std::uint32_t>(std::clamp(ny0 >> 6, 0, static_cast<int>(numRows) - 1));
-                                        const auto cgy1 = static_cast<std::uint32_t>(std::clamp(ny1 >> 6, 0, static_cast<int>(numRows) - 1));
+                                        const auto cgx0 = static_cast<std::uint32_t>(std::clamp(nx0 >> pageShiftX, 0, static_cast<int>(numCols) - 1));
+                                        const auto cgx1 = static_cast<std::uint32_t>(std::clamp(nx1 >> pageShiftX, 0, static_cast<int>(numCols) - 1));
+                                        const auto cgy0 = static_cast<std::uint32_t>(std::clamp(ny0 >> pageShiftY, 0, static_cast<int>(numRows) - 1));
+                                        const auto cgy1 = static_cast<std::uint32_t>(std::clamp(ny1 >> pageShiftY, 0, static_cast<int>(numRows) - 1));
                                         for (std::uint32_t r = cgy0; r <= cgy1; ++r)
                                             for (std::uint32_t c = cgx0; c <= cgx1; ++c)
                                                 VsmSetPageBit(evictMask, c, r);
@@ -3375,7 +3438,9 @@ namespace snan::viewer
                                 if (evictPages == 0u && exposedPx == 0u) {
                                     dirtyPages = 0u;
                                 } else {
-                                    const std::uint32_t stripPages = (exposedPx + 4095u) / 4096u;
+                                    const std::uint64_t pageArea = static_cast<std::uint64_t>(pageW) * pageH;
+                                    const std::uint32_t stripPages = static_cast<std::uint32_t>(
+                                        (static_cast<std::uint64_t>(exposedPx) + pageArea - 1ull) / pageArea);
                                     dirtyPages = std::clamp<std::uint32_t>(evictPages + stripPages, 1u, totalPages);
                                 }
                             }
@@ -3446,8 +3511,10 @@ namespace snan::viewer
             return true;
         };
 
+        VsmQuadTarget* vsmScratch = nullptr;
         auto runVsmPingPongShift = [&]() {
             VsmQuadTarget& qt = m_vsmQuads[cascade.cascadeIndex];
+            VsmQuadTarget& scratch = *vsmScratch;
             const D3D11_VIEWPORT localVp{ 0.0f, 0.0f, static_cast<float>(quadW), static_cast<float>(quadH), 0.0f, 1.0f };
             const D3D11_RECT localFull{ 0L, 0L, static_cast<LONG>(quadW), static_cast<LONG>(quadH) };
             ID3D11ShaderResourceView* nullSrv = nullptr;
@@ -3463,7 +3530,7 @@ namespace snan::viewer
             ctx->RSSetState(m_rsFullscreenScissor.Get());
             ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
             ctx->OMSetDepthStencilState(m_dssAlways.Get(), 0u);
-            ctx->OMSetRenderTargets(0, nullptr, m_vsmScratch.dsv.Get());
+            ctx->OMSetRenderTargets(0, nullptr, scratch.dsv.Get());
             ctx->VSSetShader(m_vsVsmFullscreen.Get(), nullptr, 0);
             ctx->PSSetShader(m_psVsmShift.Get(), nullptr, 0);
             ctx->PSSetConstantBuffers(0, 1, m_vsmCB.GetAddressOf());
@@ -3472,7 +3539,7 @@ namespace snan::viewer
             ctx->Draw(3u, 0u);
             ctx->PSSetShaderResources(0, 1, &nullSrv);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
-            std::swap(qt, m_vsmScratch);
+            std::swap(qt, scratch);
         };
 
         auto runVsmComposite = [&]() {
@@ -3506,6 +3573,20 @@ namespace snan::viewer
         }
 
         // ---- VSM-Lite Stationary Fast Path: 0 dirty XY pixels -> skip cull & raster completely! ----------
+        if (useVsm && vsmShiftNeeded) {
+            vsmScratch = EnsureVsmScratch(quadW, quadH);
+            if (!vsmScratch) {
+                useVsm = false;
+                vsmShiftNeeded = false;
+                dirtyPages = totalPages;
+                nextVsmSt.valid = false;
+                nextVsmSt.accumShiftX = 0;
+                nextVsmSt.accumShiftY = 0;
+                nextVsmSt.pendingDirtyMask.fill(0u);
+                m_vsmStates[cascade.cascadeIndex].valid = false;
+                m_vsmStates[cascade.cascadeIndex].pendingDirtyMask.fill(0u);
+            }
+        }
         if (useVsm && dirtyPages == 0u) {
             if (!uploadVsmCB(evictMask, vsmShiftX, vsmShiftY, 0.0f)) {
                 if (slot) {
@@ -3921,9 +4002,9 @@ namespace snan::viewer
                     for (std::uint32_t r = 0u; r < numRows; ++r) {
                         for (std::uint32_t c = 0u; c < numCols; ++c) {
                             if (VsmGetPageBit(evictMask, c, r)) {
-                                expand(static_cast<LONG>(c * 64u), static_cast<LONG>(r * 64u),
-                                       static_cast<LONG>(std::min((c + 1u) * 64u, quadW)),
-                                       static_cast<LONG>(std::min((r + 1u) * 64u, quadH)));
+                                expand(static_cast<LONG>(c * pageW), static_cast<LONG>(r * pageH),
+                                       static_cast<LONG>(std::min((c + 1u) * pageW, quadW)),
+                                       static_cast<LONG>(std::min((r + 1u) * pageH, quadH)));
                             }
                         }
                     }
@@ -4472,6 +4553,10 @@ namespace snan::viewer
             std::uint32_t exposedPx = 0u;
             std::uint32_t dirtyPages = 256u;
             std::uint32_t totalPages = 256u;
+            std::uint32_t pageShiftX = 6u;
+            std::uint32_t pageShiftY = 6u;
+            std::uint32_t pageW = 64u;
+            std::uint32_t pageH = 64u;
             std::uint32_t numCols = 16u;
             std::uint32_t numRows = 16u;
             VsmCascadeState nextVsmSt{};
@@ -4540,8 +4625,12 @@ namespace snan::viewer
             pv.quadOriginY = static_cast<std::uint32_t>(std::max(0L, static_cast<LONG>(std::lround(cascade.viewport.TopLeftY))));
             pv.quadW = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Width))));
             pv.quadH = static_cast<std::uint32_t>(std::max(1L, static_cast<LONG>(std::lround(cascade.viewport.Height))));
-            pv.numCols = std::min<std::uint32_t>((pv.quadW + 63u) >> 6u, 16u);
-            pv.numRows = std::min<std::uint32_t>((pv.quadH + 63u) >> 6u, 16u);
+            pv.pageShiftX = VsmPageShift(pv.quadW);
+            pv.pageShiftY = VsmPageShift(pv.quadH);
+            pv.pageW = 1u << pv.pageShiftX;
+            pv.pageH = 1u << pv.pageShiftY;
+            pv.numCols = VsmGridDim(pv.quadW);
+            pv.numRows = VsmGridDim(pv.quadH);
             pv.totalPages = pv.numCols * pv.numRows;
             pv.dirtyPages = pv.totalPages;
             pv.evictPages = pv.totalPages;
@@ -4558,7 +4647,7 @@ namespace snan::viewer
                 pv.nextVsmSt.accumShiftY = 0;
                 pv.nextVsmSt.pendingDirtyMask.fill(0u);
                 pv.commitVsmState = true;
-            } else if (pv.isOrtho && !cascade.isParabolic && pv.quadW <= 1024u && pv.quadH <= 1024u) {
+            } else if (pv.isOrtho && !cascade.isParabolic && pv.quadW <= kVsmMaxQuadDim && pv.quadH <= kVsmMaxQuadDim) {
                 const double invCur = 1.0 / static_cast<double>(vp._44);
                 const double curLin[9] = {
                     vp._11 * invCur, vp._12 * invCur, vp._13 * invCur,
@@ -4655,17 +4744,17 @@ namespace snan::viewer
                                             if (!VsmGetPageBit(vsmSt.pendingDirtyMask, gx, gy)) {
                                                 continue;
                                             }
-                                            const int nx0 = static_cast<int>(gx * 64u) + pv.vsmShiftX;
-                                            const int nx1 = static_cast<int>(std::min((gx + 1u) * 64u, pv.quadW)) - 1 + pv.vsmShiftX;
-                                            const int ny0 = static_cast<int>(gy * 64u) + pv.vsmShiftY;
-                                            const int ny1 = static_cast<int>(std::min((gy + 1u) * 64u, pv.quadH)) - 1 + pv.vsmShiftY;
+                                            const int nx0 = static_cast<int>(gx * pv.pageW) + pv.vsmShiftX;
+                                            const int nx1 = static_cast<int>(std::min((gx + 1u) * pv.pageW, pv.quadW)) - 1 + pv.vsmShiftX;
+                                            const int ny0 = static_cast<int>(gy * pv.pageH) + pv.vsmShiftY;
+                                            const int ny1 = static_cast<int>(std::min((gy + 1u) * pv.pageH, pv.quadH)) - 1 + pv.vsmShiftY;
                                             if (nx1 < 0 || nx0 >= static_cast<int>(pv.quadW) || ny1 < 0 || ny0 >= static_cast<int>(pv.quadH)) {
                                                 continue;
                                             }
-                                            const auto cgx0 = static_cast<std::uint32_t>(std::clamp(nx0 >> 6, 0, static_cast<int>(pv.numCols) - 1));
-                                            const auto cgx1 = static_cast<std::uint32_t>(std::clamp(nx1 >> 6, 0, static_cast<int>(pv.numCols) - 1));
-                                            const auto cgy0 = static_cast<std::uint32_t>(std::clamp(ny0 >> 6, 0, static_cast<int>(pv.numRows) - 1));
-                                            const auto cgy1 = static_cast<std::uint32_t>(std::clamp(ny1 >> 6, 0, static_cast<int>(pv.numRows) - 1));
+                                            const auto cgx0 = static_cast<std::uint32_t>(std::clamp(nx0 >> pv.pageShiftX, 0, static_cast<int>(pv.numCols) - 1));
+                                            const auto cgx1 = static_cast<std::uint32_t>(std::clamp(nx1 >> pv.pageShiftX, 0, static_cast<int>(pv.numCols) - 1));
+                                            const auto cgy0 = static_cast<std::uint32_t>(std::clamp(ny0 >> pv.pageShiftY, 0, static_cast<int>(pv.numRows) - 1));
+                                            const auto cgy1 = static_cast<std::uint32_t>(std::clamp(ny1 >> pv.pageShiftY, 0, static_cast<int>(pv.numRows) - 1));
                                             for (std::uint32_t r = cgy0; r <= cgy1; ++r)
                                                 for (std::uint32_t c = cgx0; c <= cgx1; ++c)
                                                     VsmSetPageBit(pv.evictMask, c, r);
@@ -4696,7 +4785,9 @@ namespace snan::viewer
                                     if (pv.evictPages == 0u && pv.exposedPx == 0u) {
                                         pv.dirtyPages = 0u;
                                     } else {
-                                        const std::uint32_t stripPages = (pv.exposedPx + 4095u) / 4096u;
+                                        const std::uint64_t pageArea = static_cast<std::uint64_t>(pv.pageW) * pv.pageH;
+                                        const std::uint32_t stripPages = static_cast<std::uint32_t>(
+                                            (static_cast<std::uint64_t>(pv.exposedPx) + pageArea - 1ull) / pageArea);
                                         pv.dirtyPages = std::clamp<std::uint32_t>(pv.evictPages + stripPages, 1u, pv.totalPages);
                                     }
                                 }
@@ -4742,6 +4833,18 @@ namespace snan::viewer
                         pv.nextVsmSt.activeListHash = activeHash;
                         pv.nextVsmSt.pendingDirtyMask.fill(0u);
                         pv.commitVsmState = true;
+                        if (pv.vsmShiftNeeded && !EnsureVsmScratch(pv.quadW, pv.quadH)) {
+                            pv.useVsm = false;
+                            pv.vsmShiftNeeded = false;
+                            pv.dirtyPages = pv.totalPages;
+                            pv.evictPages = pv.totalPages;
+                            pv.nextVsmSt.valid = false;
+                            pv.nextVsmSt.accumShiftX = 0;
+                            pv.nextVsmSt.accumShiftY = 0;
+                            pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                            m_vsmStates[cascade.cascadeIndex].valid = false;
+                            m_vsmStates[cascade.cascadeIndex].pendingDirtyMask.fill(0u);
+                        }
                     }
                 }
             }
@@ -5079,7 +5182,11 @@ namespace snan::viewer
             ctx->Unmap(m_vsmCB.Get(), 0);
             return true;
         };
-        auto runVsmShift = [&](std::uint32_t ci, const PerViewPrep& pv) {
+        auto runVsmShift = [&](std::uint32_t ci, const PerViewPrep& pv) -> bool {
+            VsmQuadTarget* scratch = EnsureVsmScratch(pv.quadW, pv.quadH);
+            if (!scratch) {
+                return false;
+            }
             VsmQuadTarget& qt = m_vsmQuads[ci];
             const D3D11_VIEWPORT localVp{ 0.0f, 0.0f, static_cast<float>(pv.quadW), static_cast<float>(pv.quadH), 0.0f, 1.0f };
             const D3D11_RECT localFull{ 0L, 0L, static_cast<LONG>(pv.quadW), static_cast<LONG>(pv.quadH) };
@@ -5096,7 +5203,7 @@ namespace snan::viewer
             ctx->RSSetState(m_rsFullscreenScissor.Get());
             ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
             ctx->OMSetDepthStencilState(m_dssAlways.Get(), 0u);
-            ctx->OMSetRenderTargets(0, nullptr, m_vsmScratch.dsv.Get());
+            ctx->OMSetRenderTargets(0, nullptr, scratch->dsv.Get());
             ctx->VSSetShader(m_vsVsmFullscreen.Get(), nullptr, 0);
             ctx->PSSetShader(m_psVsmShift.Get(), nullptr, 0);
             ctx->PSSetConstantBuffers(0, 1, m_vsmCB.GetAddressOf());
@@ -5105,7 +5212,8 @@ namespace snan::viewer
             ctx->Draw(3u, 0u);
             ctx->PSSetShaderResources(0, 1, &nullSrv);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
-            std::swap(qt, m_vsmScratch);
+            std::swap(qt, *scratch);
+            return true;
         };
         auto runVsmComposite = [&](const ShadowCascadeDesc& cascade, const PerViewPrep& pv) {
             ID3D11ShaderResourceView* nullSrv = nullptr;
@@ -5155,7 +5263,14 @@ namespace snan::viewer
                     return false;
                 }
                 if (pv.vsmShiftNeeded) {
-                    runVsmShift(ci, pv);
+                    if (!runVsmShift(ci, pv)) {
+                        for (std::uint32_t r = v; r < viewCount; ++r) {
+                            m_vsmStates[views[r].cascadeIndex].valid = false;
+                            if (slot) ctx->End(slot->afterView[r].Get());
+                        }
+                        if (slot) ctx->End(slot->disjoint.Get());
+                        return false;
+                    }
                     ++draws;
                 }
                 runVsmComposite(cascade, pv);
@@ -5182,7 +5297,14 @@ namespace snan::viewer
                     if (pv.dirtyPages >= pv.totalPages) {
                         ctx->ClearDepthStencilView(m_vsmQuads[ci].dsv.Get(), D3D11_CLEAR_DEPTH, pv.clearDepth, 0);
                     } else if (pv.vsmShiftNeeded) {
-                        runVsmShift(ci, pv);
+                        if (!runVsmShift(ci, pv)) {
+                            for (std::uint32_t r = v; r < viewCount; ++r) {
+                                m_vsmStates[views[r].cascadeIndex].valid = false;
+                                if (slot) ctx->End(slot->afterView[r].Get());
+                            }
+                            if (slot) ctx->End(slot->disjoint.Get());
+                            return false;
+                        }
                         ++draws;
                     } else {
                         ctx->IASetInputLayout(nullptr);
@@ -5244,9 +5366,9 @@ namespace snan::viewer
                             for (std::uint32_t r = 0u; r < pv.numRows; ++r) {
                                 for (std::uint32_t c = 0u; c < pv.numCols; ++c) {
                                     if (VsmGetPageBit(pv.evictMask, c, r)) {
-                                        expand(static_cast<LONG>(c * 64u), static_cast<LONG>(r * 64u),
-                                               static_cast<LONG>(std::min((c + 1u) * 64u, pv.quadW)),
-                                               static_cast<LONG>(std::min((r + 1u) * 64u, pv.quadH)));
+                                        expand(static_cast<LONG>(c * pv.pageW), static_cast<LONG>(r * pv.pageH),
+                                               static_cast<LONG>(std::min((c + 1u) * pv.pageW, pv.quadW)),
+                                               static_cast<LONG>(std::min((r + 1u) * pv.pageH, pv.quadH)));
                                     }
                                 }
                             }

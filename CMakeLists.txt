@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.4.3
+    VERSION 0.4.5
     LANGUAGES C CXX
 )
 
@@ -643,6 +643,7 @@ if(SNAN_BUILD_TESTS)
             tests/ActiveSourceTests.cpp
             tests/ActiveCoverageTests.cpp
             tests/ActiveTrialTests.cpp
+            tests/NativeLodTileCoverageTests.cpp
             src/skse/PhotoCapture.cpp
             src/skse/PhotoSourceSession.cpp
             src/skse/PhotoCaptureTests.cpp
@@ -652,7 +653,7 @@ if(SNAN_BUILD_TESTS)
         target_include_directories(SkyrimNaniteSkseUnitTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/skse")
         # Exercise the real NiPointer and pointer hash without loading the game allocator.
         target_include_directories(SkyrimNaniteSkseUnitTests SYSTEM PRIVATE "${SNAN_COMMONLIBSSE_NG_DIR}/include")
-        target_link_libraries(SkyrimNaniteSkseUnitTests PRIVATE SkyrimNaniteRuntime SkyrimNaniteViewerLib spdlog::spdlog d3dcompiler)
+        target_link_libraries(SkyrimNaniteSkseUnitTests PRIVATE SkyrimNaniteRuntime SkyrimNaniteViewerLib imgui::imgui spdlog::spdlog d3dcompiler)
         target_compile_definitions(SkyrimNaniteSkseUnitTests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
             target_compile_options(SkyrimNaniteSkseUnitTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS /external:W0)

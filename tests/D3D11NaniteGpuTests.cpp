@@ -9795,6 +9795,606 @@ TEST_CASE("Uncropped complex grass halves V and CS complex+sphere grass avoids B
     CHECK(r.DrainDebugMessages().empty());
 }
 
+TEST_CASE("ObjectBrightness and ObjectSaturation affect only distant non-foliage objects across forward and CS paths",
+          "[stage1][gpu][external][object-color]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    constexpr UINT kStrips = 7;
+    constexpr UINT kStripW = 48;
+    constexpr UINT w = kStrips * kStripW;
+    constexpr UINT h = 96;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    // White 1-slice diffuse atlas so material.baseColor controls exact RGB cleanly.
+    constexpr UINT s = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = s;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> white(s * s, 0xffffffffu);
+    const D3D11_SUBRESOURCE_DATA init{white.data(), s * 4, 0};
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, &init, &atlasTex)));
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(atlasTex.Get(), nullptr, &atlasSrv)));
+    r.SetDiffuseAtlas(atlasSrv.Get());
+
+    // Build 7 distinct assets placed side-by-side in X across the viewport (camera at origin looking +Y, y = 700):
+    // 0: Distant opaque non-foliage object (ADJUSTED)
+    // 1: Distant alpha-tested non-foliage object (ADJUSTED)
+    // 2: Distant tree bark/trunk (treePlacement=true, opaque) (PRESERVED)
+    // 3: Distant tree leaf (treePlacement=true, foliage) (PRESERVED)
+    // 4: Distant non-tree foliage (treePlacement=false, MATERIAL_FLAG_FOLIAGE) (PRESERVED)
+    // 5: Loaded active-cell object (CellMask bit=0, drawn via activeCellWhitelistForms) (PRESERVED)
+    // 6: Distant pure emissive object (MATERIAL_FLAG_OWN_EMIT, black diffuse vertex tint) (PRESERVED)
+    Scene sc;
+    const auto addQuadAsset = [&](std::uint32_t matFlags, std::uint32_t clusterFlags,
+                                  std::array<float, 3> rgb, std::uint32_t vertRgba = 0xffffffffu,
+                                  float emissiveMult = 0.0f) -> std::uint32_t {
+        SnanAsset asset{};
+        auto& mat = asset.materials.emplace_back();
+        mat.flags = matFlags;
+        mat.alphaThreshold = (matFlags & kMaterialFlagAlphaTest) ? 0.5f : 0.0f;
+        mat.baseColor[0] = rgb[0]; mat.baseColor[1] = rgb[1]; mat.baseColor[2] = rgb[2]; mat.baseColor[3] = 1.0f;
+        mat.emissiveMultiple = emissiveMult;
+        const auto addV = [&](float x, float z) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = vertRgba;
+            asset.vertices.push_back(v);
+        };
+        addV(-50.f, -60.f); addV(50.f, -60.f); addV(50.f, 60.f); addV(-50.f, 60.f);
+        asset.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+        SnanGpuGroup g{};
+        g.radius = 80.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        asset.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 80.f;
+        c.aabbMin[0] = -50.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -60.f;
+        c.aabbMax[0] =  50.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  60.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, static_cast<std::uint8_t>(clusterFlags));
+        c.packedCone = 0x7F000000u;
+        asset.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        asset.submeshes.push_back(sub);
+        std::memcpy(asset.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(asset.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        asset.boundingSphere[3] = 80.f;
+        const auto idx = static_cast<std::uint32_t>(sc.assets.size());
+        sc.assets.push_back(std::move(asset));
+        return idx;
+    };
+
+    const std::uint32_t aDistOpaque  = addQuadAsset(0u, 0u, {0.72f, 0.34f, 0.18f});
+    const std::uint32_t aDistAlpha   = addQuadAsset(kMaterialFlagAlphaTest | kMaterialFlagDoubleSided,
+                                                    kClusterFlagAlphaTest | kClusterFlagDoubleSided, {0.20f, 0.42f, 0.78f});
+    const std::uint32_t aTreeTrunk   = addQuadAsset(0u, 0u, {0.64f, 0.36f, 0.16f});
+    const std::uint32_t aTreeLeaf    = addQuadAsset(kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage,
+                                                    kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage,
+                                                    {0.20f, 0.72f, 0.22f});
+    const std::uint32_t aNonTreeFol  = addQuadAsset(kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage,
+                                                    kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage,
+                                                    {0.24f, 0.68f, 0.26f});
+    const std::uint32_t aLoadedObj   = addQuadAsset(0u, 0u, {0.72f, 0.34f, 0.18f});
+    // kMaterialFlagOwnEmit: black vertex tint (0xFF000000) gives zero diffuse and 100% emissive radiance.
+    const std::uint32_t aEmissive    = addQuadAsset(kMaterialFlagOwnEmit, 0u, {0.80f, 0.40f, 0.10f}, 0xff000000u, 1.0f);
+
+    const std::array<float, kStrips> xs{-382.1f, -254.8f, -127.4f, 0.f, 127.4f, 254.8f, 382.1f};
+    const auto addInst = [&](std::uint32_t assetIdx, float x, std::uint32_t cellIdx, bool tree, std::uint32_t formId) {
+        SceneInstance inst{};
+        inst.assetIndex = assetIdx;
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(x, 700.f, 0.f));
+        inst.cellIndex = cellIdx;
+        inst.treePlacement = tree;
+        inst.formId = formId;
+        sc.instances.push_back(inst);
+    };
+    const std::uint32_t distantCell = CellGridIndex(10, 10);
+    const std::uint32_t loadedCell = CellGridIndex(0, 0);
+    constexpr std::uint32_t kLoadedFormId = 0x12345u;
+    addInst(aDistOpaque, xs[0], distantCell, false, 0x1001u);
+    addInst(aDistAlpha,  xs[1], distantCell, false, 0x1002u);
+    addInst(aTreeTrunk,  xs[2], distantCell, true,  0x1003u);
+    addInst(aTreeLeaf,   xs[3], distantCell, true,  0x1004u);
+    addInst(aNonTreeFol, xs[4], distantCell, false, 0x1005u);
+    addInst(aLoadedObj,  xs[5], loadedCell,  false, kLoadedFormId);
+    addInst(aEmissive,   xs[6], distantCell, false, 0x1007u);
+    REQUIRE(UploadScene(r, sc, &error));
+
+    std::vector<std::uint32_t> cellMask(kCellMaskWords, 0xffffffffu);
+    cellMask[loadedCell >> 5u] &= ~(1u << (loadedCell & 31u));
+    const std::array<std::uint32_t, 1> whitelist{kLoadedFormId};
+
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    TempDir host("snan_object_color_cs");
+    WriteTestHostShaders(host.path / "Common");
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC cbd{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initCb{shared, 0, 0};
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&cbd, &initCb, &native.constants[5])));
+
+    ExternalRenderParams p{};
+    p.rtWidth = w; p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(.36f, float(w) / h, 15.f, 20000.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.sunColor = {};
+    p.skyAmbient = p.groundAmbient = {.6f, .6f, .6f};
+    p.fogNear = 50000.f; p.fogFar = 100000.f; p.fogClamp = 0.f;
+    p.enableHiZ = false;
+    p.enableGrass = false;
+    p.cellVisibleBitmask = cellMask;
+    p.activeCellWhitelistForms = whitelist;
+
+    const auto renderRaw = [&]() {
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        return std::pair{ReadTexels32(device.Get(), context.Get(), color.tex.Get()),
+                         ReadTexels32(device.Get(), context.Get(), depth.tex.Get())};
+    };
+    const auto sampleStrips = [&](const std::vector<std::uint32_t>& c, const std::vector<std::uint32_t>& d) {
+        std::array<std::array<float, 3>, kStrips> out{};
+        for (UINT sIdx = 0; sIdx < kStrips; ++sIdx) {
+            const UINT x0 = sIdx * kStripW + 8u;
+            const UINT x1 = (sIdx + 1u) * kStripW - 8u;
+            double sr = 0, sg = 0, sb = 0;
+            std::size_t n = 0;
+            for (UINT y = 16; y < h - 16; ++y) {
+                for (UINT x = x0; x < x1; ++x) {
+                    const std::size_t i = std::size_t(y) * w + x;
+                    if ((d[i] & 0xffffffu) < 0xffffffu) {
+                        sr += HalfAt(c, i, 0); sg += HalfAt(c, i, 1); sb += HalfAt(c, i, 2);
+                        ++n;
+                    }
+                }
+            }
+            CAPTURE(sIdx, n);
+            REQUIRE(n > 40u);
+            out[sIdx] = {float(sr / n), float(sg / n), float(sb / n)};
+        }
+        return out;
+    };
+    const auto maxDiff = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
+    };
+
+    for (const bool csMode : {false, true}) {
+        CAPTURE(csMode);
+        if (csMode) {
+            REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+            p.nativeLighting = &native;
+        } else {
+            p.nativeLighting = nullptr;
+        }
+
+        // Neutral default (1.0, 1.0) vs out-of-range/NaN fallback must be bit-exact identical.
+        r.SetFoliageColorAdjust(1.f, 1.f, 1.f, 1.f);
+        r.SetObjectColorAdjust(1.f, 1.f);
+        const auto [baseColor, baseDepth] = renderRaw();
+        const auto base = sampleStrips(baseColor, baseDepth);
+
+        r.SetObjectColorAdjust(99.f, -2.f);
+        const auto [clampedColor, clampedDepth] = renderRaw();
+        CHECK(clampedColor == baseColor);
+        r.SetObjectColorAdjust(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity());
+        const auto [nanColor, nanDepth] = renderRaw();
+        CHECK(nanColor == baseColor);
+
+        // Apply non-neutral ObjectBrightness=1.45, ObjectSaturation=0.0 (grayscale + brighter).
+        r.SetObjectColorAdjust(1.45f, 0.f);
+        const auto [adjColor, adjDepth] = renderRaw();
+        const auto adj = sampleStrips(adjColor, adjDepth);
+
+        // Strips 0 (distant opaque) and 1 (distant alpha-tested non-foliage) MUST desaturate and scale 1.45x once.
+        for (const UINT sIdx : {0u, 1u}) {
+            CAPTURE(sIdx);
+            const float luma = 0.2126f * base[sIdx][0] + 0.7152f * base[sIdx][1] + 0.0722f * base[sIdx][2];
+            CHECK(std::abs(adj[sIdx][0] - adj[sIdx][1]) < 0.01f);
+            CHECK(std::abs(adj[sIdx][1] - adj[sIdx][2]) < 0.01f);
+            CHECK(std::abs(adj[sIdx][1] - 1.45f * luma) < 0.025f);
+        }
+
+        // Strips 2 (tree trunk), 3 (tree leaf), 4 (non-tree foliage), 5 (active loaded-cell object),
+        // and 6 (emissive object) MUST remain unchanged!
+        for (const UINT sIdx : {2u, 3u, 4u, 5u, 6u}) {
+            CAPTURE(sIdx);
+            CHECK(maxDiff(adj[sIdx], base[sIdx]) < 0.003f);
+        }
+        // Emissive strip must actually be bright and non-zero.
+        CHECK(base[6][0] > 0.5f);
+        CHECK(base[6][0] > base[6][2] * 3.f);
+
+        // Reset back to neutral (1.0, 1.0) must restore exact bit-identical output.
+        r.SetObjectColorAdjust(1.f, 1.f);
+        const auto [resetColor, resetDepth] = renderRaw();
+        CHECK(resetColor == baseColor);
+    }
+
+    CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark and fog parity, and keeps CS SSGI crown shading",
+          "[stage1][gpu][external][foliage][tree-lighting]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    constexpr UINT w = 256, h = 192;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    constexpr UINT s = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = s;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> white(s * s, 0xffffffffu);
+    const D3D11_SUBRESOURCE_DATA init{white.data(), s * 4, 0};
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, &init, &atlasTex)));
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(atlasTex.Get(), nullptr, &atlasSrv)));
+    r.SetDiffuseAtlas(atlasSrv.Get());
+
+    // Synthetic conical pine crown spanning X in [-200, 200], Z in [-256, 256] (full density >=2048 tris):
+    //  - Apex spire:     x = 0,    z = +236 (q = (0, 0, +0.92))
+    //  - Upper sun:      x = +30,  z = +180 (q = (+0.15, 0, +0.70))
+    //  - Mid core:       x = 0,    z = 0    (q = (0, 0, 0))
+    //  - Low sun rim:    x = +170, z = -180 (q = (+0.85, 0, -0.70))
+    //  - Back spire card: x = -110, z = +180 with authored normal (0, +1, 0) away from camera
+    //  - Opaque bark:    x = -110, z = 0
+    // Plus a non-tree static reference on the right (x = +260) with identical albedo.
+    Scene sc;
+    {
+        SnanAsset pine{};
+        auto& leafMat = pine.materials.emplace_back();
+        leafMat.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+        leafMat.alphaThreshold = 0.5f;
+        leafMat.baseColor[0] = 0.45f; leafMat.baseColor[1] = 0.55f; leafMat.baseColor[2] = 0.40f; leafMat.baseColor[3] = 1.0f;
+        auto& barkMat = pine.materials.emplace_back();
+        barkMat.flags = 0u;
+        barkMat.baseColor[0] = 0.45f; barkMat.baseColor[1] = 0.35f; barkMat.baseColor[2] = 0.25f; barkMat.baseColor[3] = 1.0f;
+
+        const auto addQuad = [&](float cx, float cz, float hw, float hh, float ny, bool isBark, std::uint32_t repeats) {
+            const auto baseV = static_cast<std::uint32_t>(pine.vertices.size());
+            const auto addV = [&](float x, float z) {
+                SnanGpuVertex v{};
+                v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+                v.octNormal = EncodeOctahedralSnorm16(0.f, ny, 0.f);
+                v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+                v.uvHalf = PackHalf2(0.5f, 0.5f);
+                v.colorRgba8 = 0xffffffffu;
+                pine.vertices.push_back(v);
+            };
+            addV(cx - hw, cz - hh); addV(cx + hw, cz - hh); addV(cx + hw, cz + hh); addV(cx - hw, cz + hh);
+            const auto triOff = static_cast<std::uint32_t>(pine.packedTriangles.size());
+            for (std::uint32_t rep = 0; rep < repeats; ++rep) {
+                pine.packedTriangles.push_back(0u | (1u << 8) | (2u << 16));
+                pine.packedTriangles.push_back(0u | (2u << 8) | (3u << 16));
+            }
+            SnanGpuCluster c{};
+            c.vertexOffset = baseV;
+            c.triangleOffset = triOff;
+            c.aabbMin[0] = cx - hw; c.aabbMin[1] = -1.f; c.aabbMin[2] = cz - hh;
+            c.aabbMax[0] = cx + hw; c.aabbMax[1] =  1.f; c.aabbMax[2] = cz + hh;
+            c.center[0] = cx; c.center[2] = cz;
+            c.radius = std::hypot(hw, hh);
+            c.refinedGroup = -1;
+            c.packedCounts = PackClusterCounts(4u, static_cast<std::uint8_t>(repeats * 2u));
+            c.packedMeta = PackClusterMeta(isBark ? 1u : 0u, 0u,
+                                           isBark ? 0u : static_cast<std::uint8_t>(kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage));
+            c.packedCone = 0x7F000000u;
+            pine.clusters.push_back(c);
+        };
+
+        addQuad(0.f,    236.f, 20.f, 20.f, -1.f, false, 60u); // Apex spire
+        addQuad(30.f,   180.f, 20.f, 20.f, -1.f, false, 60u); // Upper sun spire
+        addQuad(0.f,      0.f, 28.f, 28.f, -1.f, false, 60u); // Mid core
+        addQuad(170.f, -180.f, 30.f, 30.f, -1.f, false, 60u); // Low sun rim (+X edge -> +200)
+        addQuad(-170.f,-180.f, 30.f, 30.f, -1.f, false, 60u); // Low back rim (-X edge -> -200)
+        // Reach full real-pine canopy density (>= 2048 leaf tris) at the bottom crown anchor (Z -> -256).
+        for (int rep = 0; rep < 12; ++rep)
+            addQuad(0.f, -246.f, 10.f, 10.f, -1.f, false, 60u);
+        addQuad(-110.f, 180.f, 24.f, 24.f, +1.f, false, 60u); // Back-facing vertical spire card (normal +Y away from cam)
+        addQuad(-110.f,   0.f, 24.f, 24.f, -1.f, true,  1u);  // Opaque tree bark trunk
+
+        SnanGpuGroup g{};
+        g.radius = 340.f;
+        g.error = FLT_MAX;
+        g.clusterCount = static_cast<std::uint32_t>(pine.clusters.size());
+        pine.groups.push_back(g);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = g.clusterCount;
+        sub.levelCount = 1u;
+        sub.aabbMin[0] = -200.f; sub.aabbMin[1] = -1.f; sub.aabbMin[2] = -256.f;
+        sub.aabbMax[0] =  200.f; sub.aabbMax[1] =  1.f; sub.aabbMax[2] =  256.f;
+        pine.submeshes.push_back(sub);
+        std::memcpy(pine.aabbMin, sub.aabbMin, sizeof(sub.aabbMin));
+        std::memcpy(pine.aabbMax, sub.aabbMax, sizeof(sub.aabbMax));
+        pine.boundingSphere[3] = 340.f;
+        sc.assets.push_back(std::move(pine));
+
+        SnanAsset ref{};
+        auto& rm = ref.materials.emplace_back();
+        rm.baseColor[0] = 0.45f; rm.baseColor[1] = 0.55f; rm.baseColor[2] = 0.40f; rm.baseColor[3] = 1.0f;
+        for (auto [x, z] : std::array<std::pair<float, float>, 4>{{{-30.f,-30.f},{30.f,-30.f},{30.f,30.f},{-30.f,30.f}}}) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = 0xffffffffu;
+            ref.vertices.push_back(v);
+        }
+        ref.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+        SnanGpuGroup rg{}; rg.radius = 50.f; rg.error = FLT_MAX; rg.clusterCount = 1u; ref.groups.push_back(rg);
+        SnanGpuCluster rc{};
+        rc.radius = 50.f; rc.refinedGroup = -1; rc.packedCounts = PackClusterCounts(4u, 2u); rc.packedCone = 0x7F000000u;
+        rc.aabbMin[0] = -30.f; rc.aabbMin[1] = -1.f; rc.aabbMin[2] = -30.f;
+        rc.aabbMax[0] =  30.f; rc.aabbMax[1] =  1.f; rc.aabbMax[2] =  30.f;
+        ref.clusters.push_back(rc);
+        SnanSubmeshRecord rs{}; rs.groupCount = 1u; rs.clusterCount = 1u; rs.levelCount = 1u;
+        std::memcpy(rs.aabbMin, rc.aabbMin, sizeof(rc.aabbMin));
+        std::memcpy(rs.aabbMax, rc.aabbMax, sizeof(rc.aabbMax));
+        ref.submeshes.push_back(rs);
+        std::memcpy(ref.aabbMin, rc.aabbMin, sizeof(rc.aabbMin));
+        std::memcpy(ref.aabbMax, rc.aabbMax, sizeof(rc.aabbMax));
+        ref.boundingSphere[3] = 50.f;
+        sc.assets.push_back(std::move(ref));
+
+        SceneInstance ti{};
+        ti.assetIndex = 0;
+        XMStoreFloat4x4(&ti.world, XMMatrixTranslation(-40.f, 1200.f, 0.f));
+        ti.treePlacement = true;
+        sc.instances.push_back(ti);
+
+        SceneInstance si{};
+        si.assetIndex = 1;
+        XMStoreFloat4x4(&si.world, XMMatrixTranslation(260.f, 1200.f, 0.f));
+        si.treePlacement = false;
+        sc.instances.push_back(si);
+    }
+    REQUIRE(UploadScene(r, sc, &error));
+
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto motionTarget = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16_FLOAT);
+    const auto normalTarget = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_UNORM);
+    const auto albedoTarget = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(.56f, float(w) / h, 15.f, 40000.f);
+    const auto vp = view * proj;
+
+    const auto projectPixel = [&](float wx, float wy, float wz) -> std::pair<UINT, UINT> {
+        const auto clip = XMVector4Transform(XMVectorSet(wx, wy, wz, 1.f), vp);
+        const float invW = 1.f / XMVectorGetW(clip);
+        const float ndcX = XMVectorGetX(clip) * invW;
+        const float ndcY = XMVectorGetY(clip) * invW;
+        return {static_cast<UINT>((ndcX * 0.5f + 0.5f) * w), static_cast<UINT>((0.5f - ndcY * 0.5f) * h)};
+    };
+    const auto pxApex     = projectPixel(-40.f +   0.f, 1200.f,  236.f);
+    const auto pxUpperSun = projectPixel(-40.f +  30.f, 1200.f,  180.f);
+    const auto pxCore     = projectPixel(-40.f +   0.f, 1200.f,    0.f);
+    const auto pxLowSun   = projectPixel(-40.f + 170.f, 1200.f, -180.f);
+    const auto pxBackCard = projectPixel(-40.f - 110.f, 1200.f,  180.f);
+    const auto pxBark     = projectPixel(-40.f - 110.f, 1200.f,    0.f);
+    const auto pxStatic   = projectPixel(260.f,         1200.f,    0.f);
+
+    ExternalRenderParams p{};
+    p.rtWidth = w; p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(vp);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.enableHiZ = false;
+    p.enableGrass = false;
+
+    const auto renderForward = [&]() {
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        return std::pair{ReadTexels32(device.Get(), context.Get(), color.tex.Get()),
+                         ReadTexels32(device.Get(), context.Get(), depth.tex.Get())};
+    };
+    const auto sampleRgb = [&](const std::vector<std::uint32_t>& buf, const std::vector<std::uint32_t>& d,
+                               std::pair<UINT, UINT> pt) {
+        const std::size_t idx = std::size_t(pt.second) * w + pt.first;
+        REQUIRE((d[idx] & 0xffffffu) < 0xffffffu);
+        return std::array<float, 3>{HalfAt(buf, idx, 0), HalfAt(buf, idx, 1), HalfAt(buf, idx, 2)};
+    };
+
+    // 1. Daylight conical pine test (Midday 35 deg + Golden hour 18 deg):
+    //    Exposed apex & upper sun-facing spire must NOT darken below the lower sun rim,
+    //    while mid-core self-shadowing contrast (core < apex, core < lowSun) remains strong.
+    p.fogNear = 50000.f; p.fogFar = 100000.f; p.fogClamp = 0.f;
+    p.sunColor = {1.0f, 0.95f, 0.85f};
+    p.skyAmbient = p.groundAmbient = {0.22f, 0.24f, 0.28f};
+    for (const XMFLOAT3 sun : {XMFLOAT3{0.72f, -0.40f, 0.57f}, XMFLOAT3{0.84f, -0.45f, 0.31f}}) {
+        p.sunDir = sun;
+        const auto [c, d] = renderForward();
+        const auto apex = sampleRgb(c, d, pxApex);
+        const auto upper = sampleRgb(c, d, pxUpperSun);
+        const auto core = sampleRgb(c, d, pxCore);
+        const auto lowSun = sampleRgb(c, d, pxLowSun);
+        const auto bark = sampleRgb(c, d, pxBark);
+        CHECK(apex[1] >= lowSun[1] - 0.015f);
+        CHECK(upper[1] >= lowSun[1] - 0.03f);
+        // Inner core retains clear canopy self-shadowing contrast (>18% darker than exposed apex/rim).
+        CHECK(core[1] < apex[1] - 0.05f);
+        CHECK(core[1] < lowSun[1] - 0.04f);
+        CHECK(bark[0] > bark[2]);
+    }
+
+    // 2. Heavy fog / overcast weather test: distant trees must converge cleanly to fog color
+    //    and never stick out brighter than an equal-albedo static surface in heavy fog.
+    p.sunColor = {0.05f, 0.05f, 0.05f};
+    p.skyAmbient = p.groundAmbient = {0.35f, 0.36f, 0.38f};
+    p.fogNear = 200.f; p.fogFar = 1600.f; p.fogPower = 1.0f; p.fogClamp = 0.90f;
+    p.fogNearColor = p.fogFarColor = {0.55f, 0.58f, 0.62f};
+    {
+        const auto [c, d] = renderForward();
+        const auto apexFog = sampleRgb(c, d, pxApex);
+        const auto coreFog = sampleRgb(c, d, pxCore);
+        const auto statFog = sampleRgb(c, d, pxStatic);
+        CHECK(apexFog[1] <= statFog[1] + 0.03f);
+        CHECK(coreFog[1] < apexFog[1]);
+        CHECK(std::abs(apexFog[1] - p.fogNearColor.y) < 0.25f);
+    }
+
+    // 3. Community Shaders Deferred + SSGI (ReplaceAmbient=1 vs ReplaceAmbient=0) + back-facing TREE_ANIM normal test:
+    TempDir host("snan_tree_cs_ssgi");
+    WriteTestHostShaders(host.path / "Common");
+    {
+        const auto sdPath = host.path / "Common/SharedData.hlsli";
+        std::ifstream in(sdPath);
+        std::string txt{std::istreambuf_iterator<char>(in), {}};
+        in.close();
+        const std::string oldCb = "cbuffer Shared : register(b5) { float3 DirLightDirection; float MipBias; LODBlendingSettings lodBlendingSettings; };";
+        REQUIRE(txt.contains(oldCb));
+        txt.replace(txt.find(oldCb), oldCb.size(),
+                    "struct SSGISettings { uint ReplaceAmbient; uint3 padSsgi; };\n"
+                    "    cbuffer Shared : register(b5) { float3 DirLightDirection; float MipBias; LODBlendingSettings lodBlendingSettings; SSGISettings ssgiSettings; };");
+        const std::string oldCam = "static const float3x3 CameraView = float3x3(1,0,0, 0,1,0, 0,0,1);";
+        REQUIRE(txt.contains(oldCam));
+        txt.replace(txt.find(oldCam), oldCam.size(),
+                    "static const float3x3 CameraView = float3x3(1,0,0, 0,0,1, 0,1,0);");
+        const std::string oldEnc = "namespace GBuffer { float2 EncodeNormal(float3 n) { return n.xy; } }";
+        REQUIRE(txt.contains(oldEnc));
+        txt.replace(txt.find(oldEnc), oldEnc.size(),
+                    "namespace GBuffer { float2 EncodeNormal(float3 n) { return float2(n.x * 0.5 + 0.5, n.z * 0.5 + 0.5); } }");
+        std::ofstream(sdPath, std::ios::trunc) << txt;
+    }
+    const bool loadedSsgi = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+    INFO(error);
+    REQUIRE(loadedSsgi);
+
+    for (const bool replaceAmbient : {true, false}) {
+        CAPTURE(replaceAmbient);
+        NativeLightingInputs native;
+        native.targets[0] = color.rtv.Get();
+        native.targets[1] = motionTarget.rtv.Get();
+        native.targets[2] = normalTarget.rtv.Get();
+        native.targets[3] = albedoTarget.rtv.Get();
+        // Layout of b5: float3 DirLightDirection (0..2), float MipBias (3),
+        // LODBlendingSettings (4..11 = 8 floats), SSGISettings.ReplaceAmbient (12 as uint32).
+        std::array<std::uint32_t, 37 * 4> sharedBits{};
+        auto putFloat = [&](std::size_t idx, float v) { std::memcpy(&sharedBits[idx], &v, sizeof(v)); };
+        putFloat(0, 0.72f); putFloat(1, -0.40f); putFloat(2, 0.57f);
+        sharedBits[12] = replaceAmbient ? 1u : 0u;
+        const D3D11_BUFFER_DESC cbd{sizeof(sharedBits), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA initCb{sharedBits.data(), 0, 0};
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&cbd, &initCb, &native.constants[5])));
+        p.nativeLighting = &native;
+        p.sunDir = {0.72f, -0.40f, 0.57f};
+        p.sunColor = {1.0f, 0.95f, 0.85f};
+        p.fogNear = 50000.f; p.fogFar = 100000.f; p.fogClamp = 0.f;
+
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearRenderTargetView(motionTarget.rtv.Get(), clear);
+        context->ClearRenderTargetView(normalTarget.rtv.Get(), clear);
+        context->ClearRenderTargetView(albedoTarget.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved());
+
+        const auto alb = ReadTexels32(device.Get(), context.Get(), albedoTarget.tex.Get());
+        const auto rawNrm = ReadTexels32(device.Get(), context.Get(), normalTarget.tex.Get());
+        const auto d = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+        const auto albGreen = [&](std::pair<UINT, UINT> pt) {
+            const std::size_t i = std::size_t(pt.second) * w + pt.first;
+            REQUIRE((d[i] & 0xffffffu) < 0xffffffu);
+            return float((alb[i] >> 8) & 255u) / 255.f;
+        };
+        const float apexAlb = albGreen(pxApex);
+        const float coreAlb = albGreen(pxCore);
+        const float statAlb = albGreen(pxStatic);
+        CAPTURE(apexAlb, coreAlb, statAlb);
+        if (replaceAmbient) {
+            // Under SSGI ReplaceAmbient=1, o.albedo carries p.crown.y sky occlusion once on tree leaves
+            // while leaving non-tree static albedo untouched.
+            CHECK(coreAlb < apexAlb - 0.10f);
+            CHECK(std::abs(apexAlb - statAlb) < 0.03f);
+        } else {
+            // When ambient is already shaded into o.diffuse, o.albedo must stay unoccluded (no double-apply).
+            CHECK(std::abs(coreAlb - apexAlb) < 0.02f);
+            CHECK(std::abs(apexAlb - statAlb) < 0.03f);
+        }
+
+        // Back-facing vertical spire card (authored normal +Y -> viewNormal.z == +1 before flip)
+        // MUST encode gbufViewNormal.z == -1 (encY ~ 0.0), matching the front-facing card in both modes!
+        const auto encodedViewZ = [&](std::pair<UINT, UINT> pt) {
+            const std::size_t i = std::size_t(pt.second) * w + pt.first;
+            REQUIRE((d[i] & 0xffffffu) < 0xffffffu);
+            const std::uint32_t rg = rawNrm[i * 2u];
+            const float encY = float((rg >> 16) & 0xffffu) / 65535.f;
+            return encY * 2.f - 1.f;
+        };
+        const float backCardViewZ = encodedViewZ(pxBackCard);
+        const float frontCardViewZ = encodedViewZ(pxUpperSun);
+        const float staticViewZ = encodedViewZ(pxStatic);
+        CAPTURE(backCardViewZ, frontCardViewZ, staticViewZ);
+        CHECK(backCardViewZ < -0.95f);
+        CHECK(frontCardViewZ < -0.95f);
+        CHECK(staticViewZ < -0.95f);
+    }
+
+    CHECK(r.DrainDebugMessages().empty());
+}
+
 // Community Shaders' TerrainBlending pushes active-cell terrain vertices back in SceneDepth while
 // keeping un-offset closer terrain depth in BlendedDepthTexture (t17). NativeDepthCS must preserve
 // closer foreground depth already in HostCopy while still merging distant Nanite surfaces over sky.

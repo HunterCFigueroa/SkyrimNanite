@@ -310,9 +310,10 @@ namespace snan::viewer
         DistantSun::Projection distantSunPrevious;
         DirectX::XMFLOAT4 treeWind;      // xy = normalized wind dir, z = amplitude (world units, 0 = off), w = time (s)
         DirectX::XMFLOAT4 foliageColorAdjust{ 1.f, 1.f, 1.f, 1.f }; // x = treeBright, y = treeSat, z = grassBright, w = grassSat
+        DirectX::XMFLOAT4 objectColorAdjust{ 1.f, 1.f, 0.f, 0.f };  // x = objectBright, y = objectSat, zw = unused
     };
     static_assert(sizeof(NaniteFrameConstants) % 16 == 0);
-    static_assert(sizeof(NaniteFrameConstants) == 720);
+    static_assert(sizeof(NaniteFrameConstants) == 736);
 
     // Captured from the same frame's unmodified BSFogProperty and standard-Z
     // projection. Inputs only live across the synchronous late draw.
@@ -1186,6 +1187,7 @@ namespace snan::viewer
         void SetGrassBrightness(float scale) noexcept;
         void SetFoliageColorAdjust(float grassBrightness, float grassSaturation,
                                     float treeBrightness, float treeSaturation) noexcept;
+        void SetObjectColorAdjust(float objectBrightness, float objectSaturation) noexcept;
         void SetGrassThinning(float pixels) noexcept { m_grassThinPixels = pixels; }
         [[nodiscard]] bool HasGrass() const noexcept { return m_grass.loaded; }
         [[nodiscard]] const GrassSummary& GrassInfo() const noexcept { return m_grassSummary; }
@@ -2012,6 +2014,8 @@ namespace snan::viewer
         float m_grassSaturation = 1.f;
         float m_treeBrightness = 1.f;
         float m_treeSaturation = 1.f;
+        float m_objectBrightness = 1.f;
+        float m_objectSaturation = 1.f;
         GrassSummary m_grassSummary{};
         GpuBuffer m_grassVertices;
         GpuBuffer m_grassIndices;

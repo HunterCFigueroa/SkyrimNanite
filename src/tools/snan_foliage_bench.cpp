@@ -4,6 +4,8 @@
 #include "core/NifLoader.h"
 #include "core/Quantization.h"
 #include "core/SnanFormat.h"
+#include "pipeline/CutoutCoverage.h"
+#include "pipeline/DistantTextureAtlas.h"
 #include "tools/ReferenceGeometry.h"
 #include "viewer/D3D11NaniteRenderer.h"
 #include "viewer/SceneBuilder.h"
@@ -137,6 +139,9 @@ namespace
         std::uint32_t rootTriTarget = 24u;
         bool negativeControls = false;
         fs::path compareJson;
+        fs::path atlasProbeTsv;
+        fs::path atlasProbeOut;
+        unsigned probeThreads = 2u;
     };
 
     const char* FoliageModeName(FoliageLodMode m) noexcept
@@ -213,6 +218,9 @@ namespace
             else if (a == "--root-tris") o.rootTriTarget = static_cast<std::uint32_t>(std::stoul(next()));
             else if (a == "--negative-controls") o.negativeControls = true;
             else if (a == "--compare") o.compareJson = next();
+            else if (a == "--atlas-probe") o.atlasProbeTsv = next();
+            else if (a == "--probe-out") o.atlasProbeOut = next();
+            else if (a == "--probe-threads") o.probeThreads = static_cast<unsigned>(std::stoul(next()));
             else throw std::runtime_error("Unknown argument: " + a);
         }
         return o;
@@ -967,9 +975,227 @@ namespace
         return out;
     }
 
+    int RunAtlasProbe(const Options& opt)
+    {
+        // Offline BC3 foliage atlas probe matching pondturtle's GH #12 methodology (strictly WARP, read-only).
+        std::ifstream in(opt.atlasProbeTsv);
+        if (!in) throw std::runtime_error("Failed opening --atlas-probe TSV: " + opt.atlasProbeTsv.string());
+        std::map<std::string, std::set<unsigned>> cuts;
+        std::vector<std::string> paths, leaves;
+        std::vector<std::pair<std::string, float>> tests;
+        std::map<std::string, fs::path> roots;
+        for (std::string line; std::getline(in, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const auto t = line.find('\t');
+            const auto u = (t == std::string::npos) ? std::string::npos : line.find('\t', t + 1);
+            if (t == std::string::npos || u == std::string::npos)
+                throw std::runtime_error("Malformed --atlas-probe TSV row: " + line);
+            const std::string key = world::NormalizeVirtualPath(line.substr(0, t));
+            const unsigned cut = static_cast<unsigned>(std::stoul(line.substr(t + 1, u - t - 1)));
+            const fs::path root = fs::path(std::u8string(
+                reinterpret_cast<const char8_t*>(line.data() + u + 1), line.size() - (u + 1)));
+            if (!cuts.contains(key)) paths.push_back(key);
+            cuts[key].insert(cut);
+            leaves.push_back(key);
+            tests.emplace_back(key, float(cut) / 255.f);
+            roots[key] = root;
+        }
+        if (paths.empty()) throw std::runtime_error("Empty --atlas-probe TSV");
+
+        world::VirtualFileSystem vfs;
+        std::set<fs::path> mounted;
+        for (const auto& [k, r] : roots) {
+            if (mounted.insert(r).second) vfs.MountLooseRoot(r);
+        }
+
+        // Non-debug WARP device for reading source DDS mip-0 alpha bytes (zero HW GPU).
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        const D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
+                                     D3D11_SDK_VERSION, &dev, nullptr, &ctx)))
+            throw std::runtime_error("Failed creating WARP device for atlas probe");
+
+        constexpr const char* kReadAlphaHlsl =
+            "Texture2D<float4> t:register(t0);RWTexture2D<uint> a:register(u0);"
+            "[numthreads(8,8,1)] void main(uint3 i:SV_DispatchThreadID){"
+            "uint w,h;t.GetDimensions(w,h);if(i.x<w&&i.y<h)a[i.xy]=uint(t.Load(int3(i.xy,0)).a*255.0+0.5);}";
+        ComPtr<ID3DBlob> code, err;
+        if (FAILED(D3DCompile(kReadAlphaHlsl, std::strlen(kReadAlphaHlsl), "probe_alpha.hlsl",
+                              nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err)))
+            throw std::runtime_error("Failed compiling probe alpha shader");
+        ComPtr<ID3D11ComputeShader> readCs;
+        if (FAILED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &readCs)))
+            throw std::runtime_error("Failed creating probe alpha shader");
+
+        auto readSourceAlpha = [&](const fs::path& fullPath, unsigned& outW, unsigned& outH) {
+            ComPtr<ID3D11Resource> res;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (FAILED(DirectX::CreateDDSTextureFromFileEx(dev.Get(), fullPath.c_str(), 0,
+                    D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+                    DirectX::DDS_LOADER_IGNORE_SRGB, &res, &srv)))
+                throw std::runtime_error("Failed reading source DDS: " + fullPath.string());
+            ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(res.As(&tex))) throw std::runtime_error("Source DDS is not Texture2D");
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            outW = td.Width;
+            outH = td.Height;
+            D3D11_TEXTURE2D_DESC od{};
+            od.Width = outW; od.Height = outH; od.MipLevels = 1; od.ArraySize = 1;
+            od.Format = DXGI_FORMAT_R32_UINT; od.SampleDesc.Count = 1;
+            od.Usage = D3D11_USAGE_DEFAULT; od.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            ComPtr<ID3D11Texture2D> outTex, stage;
+            ComPtr<ID3D11UnorderedAccessView> uav;
+            if (FAILED(dev->CreateTexture2D(&od, nullptr, &outTex)) ||
+                FAILED(dev->CreateUnorderedAccessView(outTex.Get(), nullptr, &uav)))
+                throw std::runtime_error("Failed creating alpha UAV");
+            od.Usage = D3D11_USAGE_STAGING; od.BindFlags = 0; od.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&od, nullptr, &stage)))
+                throw std::runtime_error("Failed creating alpha staging");
+            ctx->CSSetShader(readCs.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 1, srv.GetAddressOf());
+            ctx->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+            ctx->Dispatch((outW + 7u) / 8u, (outH + 7u) / 8u, 1u);
+            ctx->ClearState();
+            ctx->CopyResource(stage.Get(), outTex.Get());
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (FAILED(ctx->Map(stage.Get(), 0, D3D11_MAP_READ, 0, &map)))
+                throw std::runtime_error("Failed mapping alpha staging");
+            std::vector<std::uint8_t> out(std::size_t(outW) * outH);
+            for (unsigned y = 0; y < outH; ++y) {
+                const auto* row = reinterpret_cast<const unsigned*>(
+                    static_cast<const char*>(map.pData) + std::size_t(y) * map.RowPitch);
+                for (unsigned x = 0; x < outW; ++x)
+                    out[std::size_t(y) * outW + x] = static_cast<std::uint8_t>(row[x]);
+            }
+            ctx->Unmap(stage.Get(), 0);
+            return out;
+        };
+
+        auto decodeBc3Alpha = [](const std::uint8_t* p, unsigned n) {
+            std::vector<pipeline::cutout::Texel> out(std::size_t(n) * n);
+            for (unsigned y = 0; y < n; y += 4)
+                for (unsigned x = 0; x < n; x += 4, p += 16) {
+                    unsigned a[8]{p[0], p[1], 0, 0, 0, 0, 0, 255};
+                    const unsigned d = a[0] > a[1] ? 7u : 5u;
+                    for (unsigned i = 1; i < d; ++i)
+                        a[i + 1] = ((d - i) * a[0] + i * a[1] + d / 2u) / d;
+                    std::uint64_t bits = 0;
+                    std::memcpy(&bits, p + 2, 6);
+                    for (unsigned j = 0; j < 16; ++j, bits >>= 3)
+                        out[std::size_t(y + j / 4) * n + (x + j % 4)][3] = static_cast<std::uint8_t>(a[bits & 7u]);
+                }
+            return out;
+        };
+
+        // Pre-read source mip-0 alphas once across both 256 and 512 presets.
+        struct SourceAlpha { unsigned w{}, h{}; std::vector<std::uint8_t> alpha; };
+        std::map<std::string, SourceAlpha> srcCache;
+        for (const auto& k : paths) {
+            SourceAlpha sa;
+            const fs::path full = roots.at(k) / fs::path(std::u8string(
+                reinterpret_cast<const char8_t*>(k.data()), k.size()));
+            sa.alpha = readSourceAlpha(full, sa.w, sa.h);
+            srcCache.emplace(k, std::move(sa));
+        }
+
+        std::ofstream tsv;
+        if (!opt.atlasProbeOut.empty()) {
+            if (!opt.atlasProbeOut.parent_path().empty())
+                fs::create_directories(opt.atlasProbeOut.parent_path());
+            tsv.open(opt.atlasProbeOut, std::ios::trunc);
+            tsv << "path\tcutoff\tw\th\tpreset\tmip\toriginal\tbaked\tintersection\tarea_ratio\trecall\tiou\tfilt_ratio\n";
+        }
+
+        auto median = [](std::vector<double> v) {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            const std::size_t m = v.size() / 2;
+            return (v.size() & 1u) ? v[m] : 0.5 * (v[m - 1] + v[m]);
+        };
+
+        std::printf("[atlas-probe] %zu sheets, %zu leaf uses, threads=%u\n",
+                    paths.size(), leaves.size(), opt.probeThreads);
+        for (unsigned size : {256u, 512u}) {
+            pipeline::AtlasOptions aopt;
+            aopt.sliceSize = size;
+            aopt.maxSlices = 4096u;
+            aopt.format = pipeline::AtlasFormat::BC3;
+            aopt.diffuseTests = tests;
+            aopt.foliageUses = leaves;
+            aopt.threads = opt.probeThreads;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto atlas = pipeline::BakeDistantTextureAtlas(vfs, paths, aopt);
+            const double bakeMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const std::size_t stride = atlas.pixels.size() / atlas.paths.size();
+
+            struct Bucket { std::vector<double> ar, rec, iou, filtAr; };
+            std::map<unsigned, Bucket> byMip;
+
+            for (const auto& k : paths) {
+                const auto slot = atlas.FindSlice(k);
+                if (slot == 0 || slot >= atlas.paths.size())
+                    throw std::runtime_error("Atlas probe slice missing for " + k);
+                const auto& sa = srcCache.at(k);
+                const auto* p = atlas.pixels.data() + slot * stride;
+                for (unsigned n = size; n >= 32u; p += std::size_t(n) * n, n /= 2u) {
+                    if (n != size && n != 64u && n != 32u) continue;
+                    const auto mip = decodeBc3Alpha(p, n);
+                    for (unsigned cut : cuts.at(k)) {
+                        std::size_t orig = 0, common = 0, visible = 0;
+                        for (const auto& tx : mip) visible += tx[3] >= cut;
+                        for (unsigned y = 0; y < sa.h; ++y) {
+                            const unsigned my = (y * n) / sa.h;
+                            const std::uint8_t* srow = sa.alpha.data() + std::size_t(y) * sa.w;
+                            for (unsigned x = 0; x < sa.w; ++x)
+                                if (srow[x] >= cut) {
+                                    ++orig;
+                                    common += mip[std::size_t(my) * n + (x * n) / sa.w][3] >= cut;
+                                }
+                        }
+                        if (!orig) continue;
+                        const double totalSrc = double(sa.w) * double(sa.h);
+                        const double base = double(orig) / totalSrc;
+                        const double area = double(visible) / (double(n) * double(n));
+                        const double isect = double(common) / totalSrc;
+                        const double ar = area / base;
+                        const double rec = isect / base;
+                        const double iou = isect / (base + area - isect);
+                        const double filtAr = pipeline::cutout::filteredCoverage(mip, n, float(cut)) / base;
+                        auto& b = byMip[n];
+                        b.ar.push_back(ar);
+                        b.rec.push_back(rec);
+                        b.iou.push_back(iou);
+                        b.filtAr.push_back(filtAr);
+                        if (tsv.is_open()) {
+                            tsv << k << '\t' << cut << '\t' << sa.w << '\t' << sa.h << '\t'
+                                << size << '\t' << n << '\t' << base << '\t' << area << '\t'
+                                << isect << '\t' << ar << '\t' << rec << '\t' << iou << '\t' << filtAr << '\n';
+                        }
+                    }
+                }
+            }
+            std::printf("=== Preset %u (slices=%zu, bake=%.1f ms) ===\n",
+                        size, atlas.paths.size() - 1, bakeMs);
+            for (unsigned n : {size, 64u, 32u}) {
+                const auto& b = byMip[n];
+                std::printf("  mip=%3u (n=%zu): med_area_ratio=%.3f | med_recall=%5.1f%% | med_iou=%.3f | med_filt_ratio=%.3f | min_ar=%.3f | max_ar=%.3f\n",
+                            n, b.ar.size(), median(b.ar), median(b.rec) * 100.0, median(b.iou), median(b.filtAr),
+                            b.ar.empty() ? 0.0 : *std::min_element(b.ar.begin(), b.ar.end()),
+                            b.ar.empty() ? 0.0 : *std::max_element(b.ar.begin(), b.ar.end()));
+            }
+        }
+        return 0;
+    }
+
     int Run(int argc, char** argv)
     {
         const Options opt = ParseArgs(argc, argv);
+        if (!opt.atlasProbeTsv.empty())
+            return RunAtlasProbe(opt);
         fs::create_directories(opt.outDir);
 
         world::VirtualFileSystem vfs;

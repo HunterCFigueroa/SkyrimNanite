@@ -4398,6 +4398,7 @@ namespace snan::viewer
         f.windowGlow = { settings.windowGlowColor.x, settings.windowGlowColor.y, settings.windowGlowColor.z, 0.0f };
         f.treeWind = settings.treeWind;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
+        f.objectColorAdjust = { m_objectBrightness, m_objectSaturation, 0.f, 0.f };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() ? 0u : static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(settings.windowGlowColor, settings.emittancePalette);
     }
@@ -4447,6 +4448,7 @@ namespace snan::viewer
         f.streamGroupWords = m_stream.groupWords;
         f.assetResidentWordOffset = m_stream.groupWords;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
+        f.objectColorAdjust = { m_objectBrightness, m_objectSaturation, 0.f, 0.f };
 
         UploadFrameConstants(f);
     }
@@ -6269,6 +6271,7 @@ namespace snan::viewer
         f.windowGlow = { p.windowGlowColor.x, p.windowGlowColor.y, p.windowGlowColor.z, p.nativeShadowRange };
         f.treeWind = p.treeWind;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
+        f.objectColorAdjust = { m_objectBrightness, m_objectSaturation, 0.f, 0.f };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_activeXorInstances.empty() && m_objectDissolve.empty() ? 0u :
                                    static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(p.windowGlowColor, p.emittancePalette);
@@ -9528,6 +9531,14 @@ namespace snan::viewer
         m_grassSaturation = grassSaturation;
         m_treeBrightness = treeBrightness;
         m_treeSaturation = treeSaturation;
+    }
+
+    void D3D11NaniteRenderer::SetObjectColorAdjust(float objectBrightness, float objectSaturation) noexcept
+    {
+        if (!(objectBrightness >= 0.25f && objectBrightness <= 2.f)) objectBrightness = 1.f;
+        if (!(objectSaturation >= 0.f && objectSaturation <= 2.f)) objectSaturation = 1.f;
+        m_objectBrightness = objectBrightness;
+        m_objectSaturation = objectSaturation;
     }
 
     bool D3D11NaniteRenderer::GrassActive(const RenderSettings& settings) const noexcept

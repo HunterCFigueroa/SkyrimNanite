@@ -92,6 +92,7 @@ struct Startup {
     std::filesystem::path ini, own;     // The mod's settings and the player's choices for this mod list
     std::filesystem::path cache;        // Folder with 0000003C and so on. Empty reads the one in Data.
     std::filesystem::path profile;      // Folder of this mod list, for a new build
+    std::string profileId;              // Stable profile folder ID (matches Builder mutex & profile.filename())
     std::optional<autocook::Record> build;
     std::string status;                 // One line for the settings panel
     std::string winterRestartNotice;     // Applies to the build, even before entering an exterior

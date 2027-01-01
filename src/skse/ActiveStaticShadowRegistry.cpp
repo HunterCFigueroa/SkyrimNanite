@@ -7,6 +7,7 @@
 #include <chrono>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 #include <RE/B/bhkNiCollisionObject.h>
 #include <RE/B/bhkRigidBody.h>
 #include <RE/H/hkpRigidBody.h>
@@ -132,54 +133,24 @@ bool EligibleShape(RE::BSTriShape& geom, bool includeAlphaTest, const IRuntimeNa
     return material.atlasSlice != 0;
 }
 
-class Readback {
-    ID3D11Device* device_;
-    ID3D11DeviceContext* context_;
-    ComPtr<ID3D11Buffer> staging_;
-    ReadbackBudget budget_;
-    UINT capacity_{};
-
-  public:
-    Readback(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device), context_(context) {}
-    template <class Decode>
-    bool Read(ID3D11Buffer* src, UINT bytes, UINT binding, Decode decode, bool* outCacheable = nullptr) {
-        if (outCacheable)
-            *outCacheable = false;
-        D3D11_BUFFER_DESC desc{};
-        src->GetDesc(&desc);
-        if (!bytes || desc.ByteWidth < bytes || !(desc.BindFlags & binding))
-            return false;
-        ComPtr<ID3D11Device> owner;
-        src->GetDevice(&owner);
-        if (owner.Get() != device_)
-            return false;
-        if (outCacheable) {
-            const bool gpuWritable = (desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT)) != 0u;
-            *outCacheable = !gpuWritable &&
-                            ((desc.Usage == D3D11_USAGE_IMMUTABLE) ||
-                             (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0u));
-        }
-        if (bytes > capacity_) {
-            D3D11_BUFFER_DESC stage{};
-            stage.ByteWidth = bytes;
-            stage.Usage = D3D11_USAGE_STAGING;
-            stage.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            ComPtr<ID3D11Buffer> next;
-            if (FAILED(device_->CreateBuffer(&stage, nullptr, &next)))
-                return false;
-            staging_ = std::move(next);
-            capacity_ = bytes;
-        }
-        D3D11_BOX range{0, 0, 0, bytes, 1, 1};
-        context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, src, 0, &range);
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (!budget_.Map(context_, staging_.Get(), mapped))
-            return false;
-        const bool valid = decode(static_cast<const std::byte*>(mapped.pData));
-        context_->Unmap(staging_.Get(), 0);
-        return valid;
-    }
-};
+bool ValidateReadbackBuffer(ID3D11Device* device, ID3D11Buffer* src, UINT bytes, UINT binding, bool& outCacheable) {
+    outCacheable = false;
+    if (!src || !bytes)
+        return false;
+    D3D11_BUFFER_DESC desc{};
+    src->GetDesc(&desc);
+    if (desc.ByteWidth < bytes || !(desc.BindFlags & binding))
+        return false;
+    ComPtr<ID3D11Device> owner;
+    src->GetDevice(&owner);
+    if (owner.Get() != device)
+        return false;
+    const bool gpuWritable = (desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT)) != 0u;
+    outCacheable =
+        !gpuWritable &&
+        ((desc.Usage == D3D11_USAGE_IMMUTABLE) || (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0u));
+    return true;
+}
 
 struct Buffers {
     ID3D11Buffer *vertex{}, *index{};
@@ -220,82 +191,52 @@ struct CachedMesh {
     Layout layout;
     std::uint32_t index{UINT32_MAX};
 };
-bool Extract(Readback& reader, Buffers buffers, const Layout& layout, const RE::BSGraphics::VertexDesc& desc,
-             shadow::DecodedShadowGeometry& geo, unsigned& efVb, unsigned& efIb, bool& outCacheable) {
-    using V = RE::BSGraphics::Vertex;
-    outCacheable = false;
-    // BSGraphics::VertexDesc layout on Skyrim SE/AE (NIF stream 100):
-    //   bits 0..3: vertex stride in DWORDs (4-byte units)
-    //   VA_POSITION is ALWAYS at byte offset 0 and ALWAYS 32-bit float3 (16-byte float4 slot) on Skyrim SE/AE
-    //   even when VF_FULLPREC is not set (half4 positions are Fallout 4 stream 130 only; see nifly Geometry.cpp:1095).
-    const unsigned stride = static_cast<unsigned>(layout.descriptor & 15) * 4;
-    const unsigned pos = 0;
-    const bool needUV = layout.material.atlasSlice != 0 && desc.HasFlag(V::VF_UV);
-    const unsigned uv = desc.GetAttributeOffset(V::VA_TEXCOORD0);
-    if (!desc.HasFlag(V::VF_VERTEX) || desc.HasFlag(V::VF_SKINNED) || desc.HasFlag(V::VF_INSTANCEDATA) ||
-        !layout.vertices || !layout.triangles || stride < 12) {
-        ++efVb;
-        return false;
-    }
-    bool vbCacheable = false, ibCacheable = false;
-    geo.vertices.resize(layout.vertices);
-    if (!reader.Read(buffers.vertex, stride * layout.vertices, D3D11_BIND_VERTEX_BUFFER,
-                     [&](const std::byte* data) {
-                         for (auto& v : geo.vertices) {
-                             if (!shadow::DecodeVertex({data, stride}, pos, /*full=*/true, needUV, uv, v))
-                                 return false;
-                             data += stride;
-                         }
-                         return true;
-                     },
-                     &vbCacheable)) {
-        ++efVb;
-        return false;
-    }
-    const unsigned indices = 3 * layout.triangles;
-    geo.indices.resize(indices);
-    if (!reader.Read(buffers.index, indices * 2, D3D11_BIND_INDEX_BUFFER,
-                     [&](const std::byte* data) {
-                         for (auto& i : geo.indices) {
-                             std::uint16_t index;
-                             std::memcpy(&index, data, sizeof(index));
-                             if (index >= layout.vertices)
-                                 return false;
-                             i = index;
-                             data += sizeof(index);
-                         }
-                         return true;
-                     },
-                     &ibCacheable)) {
-        ++efIb;
-        return false;
-    }
-    auto lo = geo.vertices.front(), hi = lo;
-    for (const auto& v : geo.vertices) {
-        lo.x = std::min(lo.x, v.x);
-        hi.x = std::max(hi.x, v.x);
-        lo.y = std::min(lo.y, v.y);
-        hi.y = std::max(hi.y, v.y);
-        lo.z = std::min(lo.z, v.z);
-        hi.z = std::max(hi.z, v.z);
-    }
-    auto& s = geo.localSphere;
-    s = {std::midpoint(lo.x, hi.x), std::midpoint(lo.y, hi.y), std::midpoint(lo.z, hi.z), 0};
-    for (const auto& v : geo.vertices)
-        s[3] = std::max(s[3], std::hypot(v.x - s[0], v.y - s[1], v.z - s[2]));
-    outCacheable = vbCacheable && ibCacheable;
-    return std::isfinite(s[3]);
-}
+
+struct PendingMeshSlot {
+    ShadowMeshData mesh;
+    bool ready{false};
+};
+
+struct PendingMiss {
+    std::uint32_t slot{};
+    ComPtr<ID3D11Buffer> vbPin;
+    ComPtr<ID3D11Buffer> ibPin;
+    GeoCacheKey geoKey{};
+    unsigned stride{};
+    unsigned vertexCount{};
+    unsigned triangleCount{};
+    unsigned uvOffset{};
+    UINT vbBytes{};
+    UINT ibBytes{};
+    bool needUV{};
+    bool cacheable{};
+};
+
+struct PendingInstance {
+    RE::NiPointer<RE::TESObjectREFR> ref;
+    RE::NiPointer<RE::BSGeometry> geometry;
+    shadow::Transform transform;
+    std::uint32_t slot{};
+    std::uint32_t flags{};
+    bool isTree{};
+    bool isPrimaryHit{};
+};
 
 struct MeshCache {
-    Readback reader;
-    std::vector<ShadowMeshData>& meshes;
+    ID3D11Device* device{};
+    ID3D11DeviceContext* context{};
     PersistentGeoCache& persistent;
     std::unordered_map<Buffers, CachedMesh, BufferHash> byBuffers;
+    std::vector<PendingMeshSlot> slots;
+    std::vector<PendingMiss> misses;
     unsigned efNoRd{}, efVb{}, efIb{}, efCol{};
     unsigned geoHits{}, geoMisses{};
+    bool readbackTimedOut{};
+
     // A shared buffer pair can only be substituted when both the draw range and material agree.
-    std::uint32_t Resolve(RE::BSTriShape& shape, const ShadowMaterial& material) {
+    // Cache misses are validated purely on CPU here and batched into 1-2 staging Map/Flush calls in FlushMisses().
+    std::uint32_t Resolve(RE::BSTriShape& shape, const ShadowMaterial& material, bool& outPrimary) {
+        outPrimary = true;
         auto& data = shape.GetGeometryRuntimeData();
         auto* renderer = data.rendererData;
         if (!renderer || !renderer->vertexBuffer || !renderer->indexBuffer) {
@@ -310,41 +251,159 @@ struct MeshCache {
                         reinterpret_cast<ID3D11Buffer*>(renderer->indexBuffer)};
         auto [it, inserted] = byBuffers.try_emplace(buffers, CachedMesh{layout});
         auto& cached = it->second;
+        outPrimary = inserted;
         if (inserted) {
-            const bool needUV = material.atlasSlice != 0 &&
-                                renderer->vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_UV);
+            using V = RE::BSGraphics::Vertex;
+            const bool needUV = material.atlasSlice != 0 && renderer->vertexDesc.HasFlag(V::VF_UV);
             const GeoCacheKey geoKey{buffers.vertex, buffers.index, descBits, counts.vertexCount, counts.triangleCount,
                                      needUV};
-            ShadowMeshData mesh;
-            mesh.diffuseAtlasSlice = material.atlasSlice;
-            mesh.isAlphaTest = material.atlasSlice != 0;
-            mesh.alphaThreshold = material.alphaThreshold;
+            PendingMeshSlot slot;
+            slot.mesh.diffuseAtlasSlice = material.atlasSlice;
+            slot.mesh.isAlphaTest = material.atlasSlice != 0;
+            slot.mesh.alphaThreshold = material.alphaThreshold;
             if (const auto* hit = persistent.Find(geoKey)) {
                 ++geoHits;
-                mesh.vertices = hit->vertices;
-                mesh.indices = hit->indices;
-                mesh.localSphere = hit->localSphere;
+                slot.mesh.vertices = hit->vertices;
+                slot.mesh.indices = hit->indices;
+                slot.mesh.localSphere = hit->localSphere;
+                slot.ready = true;
+                cached.index = static_cast<std::uint32_t>(slots.size());
+                slots.push_back(std::move(slot));
             } else {
                 ++geoMisses;
-                shadow::DecodedShadowGeometry geo;
-                bool cacheable = false;
-                if (!Extract(reader, buffers, layout, renderer->vertexDesc, geo, efVb, efIb, cacheable))
+                // BSGraphics::VertexDesc layout on Skyrim SE/AE (NIF stream 100):
+                //   bits 0..3: vertex stride in DWORDs (4-byte units)
+                //   VA_POSITION is ALWAYS at byte offset 0 and ALWAYS 32-bit float3 (16-byte float4 slot) on Skyrim SE/AE.
+                const unsigned stride = static_cast<unsigned>(descBits & 15u) * 4u;
+                const unsigned uvOffset = renderer->vertexDesc.GetAttributeOffset(V::VA_TEXCOORD0);
+                if (!renderer->vertexDesc.HasFlag(V::VF_VERTEX) || renderer->vertexDesc.HasFlag(V::VF_SKINNED) ||
+                    renderer->vertexDesc.HasFlag(V::VF_INSTANCEDATA) || !counts.vertexCount || !counts.triangleCount ||
+                    stride < 12u) {
+                    ++efVb;
                     return UINT32_MAX;
-                mesh.vertices = geo.vertices;
-                mesh.indices = geo.indices;
-                mesh.localSphere = geo.localSphere;
-                if (cacheable) {
-                    persistent.Insert(geoKey, BufferPin{buffers.vertex, buffers.index}, std::move(geo));
                 }
+                const std::uint64_t vbBytes64 = static_cast<std::uint64_t>(stride) * counts.vertexCount;
+                const std::uint64_t ibBytes64 = static_cast<std::uint64_t>(counts.triangleCount) * 6ull;
+                if (vbBytes64 == 0u || vbBytes64 > UINT32_MAX - 32u) {
+                    ++efVb;
+                    return UINT32_MAX;
+                }
+                if (ibBytes64 == 0u || ibBytes64 > UINT32_MAX - 32u) {
+                    ++efIb;
+                    return UINT32_MAX;
+                }
+                const auto vbBytes = static_cast<UINT>(vbBytes64);
+                const auto ibBytes = static_cast<UINT>(ibBytes64);
+                bool vbCacheable = false;
+                if (!ValidateReadbackBuffer(device, buffers.vertex, vbBytes, D3D11_BIND_VERTEX_BUFFER, vbCacheable)) {
+                    ++efVb;
+                    return UINT32_MAX;
+                }
+                bool ibCacheable = false;
+                if (!ValidateReadbackBuffer(device, buffers.index, ibBytes, D3D11_BIND_INDEX_BUFFER, ibCacheable)) {
+                    ++efIb;
+                    return UINT32_MAX;
+                }
+                cached.index = static_cast<std::uint32_t>(slots.size());
+                slots.push_back(std::move(slot));
+                misses.push_back(PendingMiss{cached.index,
+                                             buffers.vertex,
+                                             buffers.index,
+                                             geoKey,
+                                             stride,
+                                             counts.vertexCount,
+                                             counts.triangleCount,
+                                             uvOffset,
+                                             vbBytes,
+                                             ibBytes,
+                                             needUV,
+                                             vbCacheable && ibCacheable});
             }
-            cached.index = static_cast<std::uint32_t>(meshes.size());
-            meshes.push_back(std::move(mesh));
         }
         if (cached.index == UINT32_MAX || layout != cached.layout) {
             ++efCol;
             return UINT32_MAX;
         }
         return cached.index;
+    }
+
+    void FlushMisses() {
+        if (misses.empty())
+            return;
+        std::vector<shadow::BatchReadbackSpan> spans;
+        spans.reserve(misses.size());
+        for (const auto& m : misses)
+            spans.push_back({m.vbBytes, m.ibBytes});
+
+        auto plan = shadow::PlanBatchedReadback(spans, shadow::kDefaultReadbackChunkBytes);
+        if (plan.chunks.empty()) {
+            efVb += static_cast<unsigned>(misses.size());
+            return;
+        }
+
+        auto makeStaging = [&](UINT bytes, ComPtr<ID3D11Buffer>& out) {
+            D3D11_BUFFER_DESC stage{};
+            stage.ByteWidth = bytes;
+            stage.Usage = D3D11_USAGE_STAGING;
+            stage.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            return SUCCEEDED(device->CreateBuffer(&stage, nullptr, out.ReleaseAndGetAddressOf()));
+        };
+
+        ComPtr<ID3D11Buffer> staging;
+        if (!makeStaging(plan.maxChunkBytes, staging)) {
+            // Fall back to smaller 1 MiB staging chunks under severe host/GPU memory pressure.
+            plan = shadow::PlanBatchedReadback(spans, 1024u * 1024u);
+            if (plan.chunks.empty() || !makeStaging(plan.maxChunkBytes, staging)) {
+                efVb += static_cast<unsigned>(misses.size());
+                return;
+            }
+        }
+
+        ReadbackBudget budget;
+        for (const auto& chunk : plan.chunks) {
+            for (std::size_t i = chunk.begin; i < chunk.end; ++i) {
+                const auto& m = misses[i];
+                const auto& pl = plan.placements[i];
+                const D3D11_BOX vbRange{0u, 0u, 0u, m.vbBytes, 1u, 1u};
+                context->CopySubresourceRegion(staging.Get(), 0u, pl.vbOffset, 0u, 0u, m.vbPin.Get(), 0u, &vbRange);
+                const D3D11_BOX ibRange{0u, 0u, 0u, m.ibBytes, 1u, 1u};
+                context->CopySubresourceRegion(staging.Get(), 0u, pl.ibOffset, 0u, 0u, m.ibPin.Get(), 0u, &ibRange);
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (!budget.Map(context, staging.Get(), mapped)) {
+                efVb += static_cast<unsigned>(misses.size() - chunk.begin);
+                readbackTimedOut = true;
+                break;
+            }
+            const auto* base = static_cast<const std::byte*>(mapped.pData);
+            for (std::size_t i = chunk.begin; i < chunk.end; ++i) {
+                const auto& m = misses[i];
+                const auto& pl = plan.placements[i];
+                shadow::DecodedShadowGeometry geo;
+                bool failedVb = false;
+                if (!shadow::DecodeShadowGeometryFromBytes(base + pl.vbOffset, m.stride, m.vertexCount, m.needUV,
+                                                           m.uvOffset, base + pl.ibOffset, m.triangleCount, geo,
+                                                           failedVb)) {
+                    if (failedVb)
+                        ++efVb;
+                    else
+                        ++efIb;
+                    continue;
+                }
+                auto& dst = slots[m.slot];
+                dst.mesh.localSphere = geo.localSphere;
+                if (m.cacheable) {
+                    dst.mesh.vertices = geo.vertices;
+                    dst.mesh.indices = geo.indices;
+                    persistent.Insert(m.geoKey, BufferPin{m.vbPin, m.ibPin}, std::move(geo));
+                } else {
+                    dst.mesh.vertices = std::move(geo.vertices);
+                    dst.mesh.indices = std::move(geo.indices);
+                }
+                dst.ready = true;
+            }
+            context->Unmap(staging.Get(), 0u);
+        }
     }
 };
 
@@ -373,9 +432,11 @@ struct ActiveStaticShadowRegistry::Impl {
     std::unordered_map<const RE::BSGeometry*, RegisteredEntry> entries;
     PersistentGeoCache geoCache;
     ID3D11Device* geoCacheDevice{};
+    bool lastRebuildTimedOut{};
 };
 ActiveStaticShadowRegistry::ActiveStaticShadowRegistry() : impl_(std::make_unique<Impl>()) {}
 ActiveStaticShadowRegistry::~ActiveStaticShadowRegistry() = default;
+bool ActiveStaticShadowRegistry::LastRebuildTimedOut() const noexcept { return impl_->lastRebuildTimedOut; }
 
 void ActiveStaticShadowRegistry::Clear() { impl_->entries.clear(); }
 void ActiveStaticShadowRegistry::ClearGeometryCache() {
@@ -398,6 +459,7 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
                                                         const IRuntimeNaniteBackend* atlas) {
     const auto start = std::chrono::steady_clock::now();
     Clear();
+    impl_->lastRebuildTimedOut = false;
     meshes.clear();
     instances.clear();
     if (!device || !context) {
@@ -426,7 +488,13 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
                     targetCells.push_back(cell);
     }
     impl_->geoCache.BeginGeneration();
-    MeshCache cache{{device, context}, meshes, impl_->geoCache, {}};
+    MeshCache cache{device, context, impl_->geoCache, {}, {}, {}};
+    cache.byBuffers.reserve(1024u);
+    cache.slots.reserve(1024u);
+    std::unordered_set<const RE::BSGeometry*> seenShapes;
+    seenShapes.reserve(8192u);
+    std::vector<PendingInstance> pendingInstances;
+    pendingInstances.reserve(6144u);
     RebuildStats rstats{};
     unsigned cells{};
     for (auto* cell : targetCells) {
@@ -454,37 +522,65 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
             RE::NiPointer<RE::NiAVObject> root(ref->Get3D());
             if (!root)
                 continue;
+            const bool isTree = ref->GetBaseObject() && ref->GetBaseObject()->GetFormType() == RE::FormType::Tree;
             auto visit = [&](RE::BSTriShape& shape) {
                 bool twoSided{};
                 ShadowMaterial material;
-                if (impl_->entries.contains(&shape))
+                if (!seenShapes.insert(&shape).second)
                     return;
                 if (!EligibleShape(shape, alphaTest, atlas, material, twoSided, rstats)) {
                     ++rstats.shapeRejected;
                     return;
                 }
-                const auto meshIndex = cache.Resolve(shape, material);
-                if (meshIndex == UINT32_MAX) {
+                bool isPrimary = true;
+                const auto slotIndex = cache.Resolve(shape, material, isPrimary);
+                if (slotIndex == UINT32_MAX) {
                     ++rstats.extractFailed;
                     return;
                 }
-                const auto transform = TransformOf(shape.world);
-                auto instance = shadow::MakeInstance(transform, meshes[meshIndex].localSphere);
-                if (!std::ranges::all_of(instance.worldSphere, [](float v) { return std::isfinite(v); }))
-                    return;
-                instance.meshIndex = meshIndex;
-                instance.flags = twoSided ? kShadowFlagDoubleSided : kShadowFlagNone;
+                std::uint32_t flags = twoSided ? kShadowFlagDoubleSided : kShadowFlagNone;
                 if (material.atlasSlice)
-                    instance.flags |= kShadowFlagAlphaTest;
-                if (auto* base = ref->GetBaseObject(); base && base->GetFormType() == RE::FormType::Tree)
-                    ++rstats.treeInstances;
-                const auto index = static_cast<std::uint32_t>(instances.size());
-                instances.push_back(instance);
-                impl_->entries.emplace(
-                    &shape, Impl::RegisteredEntry{ref, RE::NiPointer<RE::BSGeometry>(&shape), {transform, index}});
+                    flags |= kShadowFlagAlphaTest;
+                pendingInstances.push_back(PendingInstance{ref, RE::NiPointer<RE::BSGeometry>(&shape),
+                                                           TransformOf(shape.world), slotIndex, flags, isTree,
+                                                           isPrimary});
             };
             Walk(*root, visit, rstats);
         }
+    }
+    cache.FlushMisses();
+    impl_->lastRebuildTimedOut = cache.readbackTimedOut;
+
+    std::vector<std::uint32_t> slotToMeshIndex(cache.slots.size(), UINT32_MAX);
+    meshes.reserve(cache.slots.size());
+    for (std::size_t s = 0u; s < cache.slots.size(); ++s) {
+        if (!cache.slots[s].ready)
+            continue;
+        slotToMeshIndex[s] = static_cast<std::uint32_t>(meshes.size());
+        meshes.push_back(std::move(cache.slots[s].mesh));
+    }
+    instances.reserve(pendingInstances.size());
+    impl_->entries.reserve(pendingInstances.size());
+    for (auto& pi : pendingInstances) {
+        const auto meshIndex = slotToMeshIndex[pi.slot];
+        if (meshIndex == UINT32_MAX) {
+            if (!pi.isPrimaryHit)
+                ++cache.efCol;
+            ++rstats.extractFailed;
+            continue;
+        }
+        auto instance = shadow::MakeInstance(pi.transform, meshes[meshIndex].localSphere);
+        if (!std::ranges::all_of(instance.worldSphere, [](float v) { return std::isfinite(v); }))
+            continue;
+        instance.meshIndex = meshIndex;
+        instance.flags = pi.flags;
+        if (pi.isTree)
+            ++rstats.treeInstances;
+        const auto index = static_cast<std::uint32_t>(instances.size());
+        instances.push_back(instance);
+        const auto* geomKey = pi.geometry.get();
+        impl_->entries.emplace(geomKey,
+                               Impl::RegisteredEntry{std::move(pi.ref), std::move(pi.geometry), {pi.transform, index}});
     }
     const std::size_t pruned = impl_->geoCache.PruneUnseen();
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
